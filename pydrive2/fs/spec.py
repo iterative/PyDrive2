@@ -7,6 +7,7 @@ import re
 import tempfile
 import threading
 import warnings
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from weakref import WeakValueDictionary
@@ -28,6 +29,7 @@ _INFO_FIELDS = "mimeType,size,md5Checksum"
 _LIST_FIELDS = (
     f"nextPageToken,incompleteSearch,files(id,name,parents,{_INFO_FIELDS})"
 )
+_NAME_FIELDS = "nextPageToken,incompleteSearch,files(id,name,parents,mimeType)"
 _MAX_QUERY_TERMS = 50
 _DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
 _LIST_ALL_SCOPES = {
@@ -45,14 +47,46 @@ COMMON_SETTINGS = {
 }
 
 
+@dataclass(slots=True)
+class _ListedChild:
+    id: str
+    parent: str | None
+    name: str
+    is_folder: bool
+    ambiguous: bool
+    size: int | None
+    checksum: str | None
+
+    @classmethod
+    def from_drive(cls, parent, item):
+        size = item.get("size")
+        return cls(
+            id=item["id"],
+            parent=parent,
+            name=item["name"],
+            is_folder=item["mimeType"] == FOLDER_MIME_TYPE,
+            ambiguous=len(item.get("parents", ())) > 1,
+            size=int(size) if size is not None else None,
+            checksum=item.get("md5Checksum"),
+        )
+
+    def entry(self, name, detail=True):
+        if self.is_folder:
+            name = name.rstrip("/") + "/"
+            return _directory_entry(name) if detail else name
+        if detail:
+            return _regular_file_entry(name, self.size, self.checksum)
+        return name
+
+
 @dataclass
 class _PathMatch:
     folders: list[str]
-    files: list[dict] = field(default_factory=list)
+    files: list[_ListedChild] = field(default_factory=list)
 
     @property
     def ids(self):
-        return self.folders + [item["id"] for item in self.files]
+        return self.folders + [item.id for item in self.files]
 
 
 def _in_subtrees(path: str, roots: tuple[str, ...]) -> bool:
@@ -76,16 +110,19 @@ def _directory_entry(name):
     return {"name": name, "type": "directory", "size": 0}
 
 
-def _file_entry(name, item):
-    if item["mimeType"] == FOLDER_MIME_TYPE:
-        return _directory_entry(name.rstrip("/") + "/")
-    size = item.get("size")
+def _regular_file_entry(name, size, checksum):
     return {
         "name": name,
         "type": "file",
         "size": int(size) if size is not None else None,
-        "checksum": item.get("md5Checksum"),
+        "checksum": checksum,
     }
+
+
+def _file_entry(name, item):
+    if item["mimeType"] == FOLDER_MIME_TYPE:
+        return _directory_entry(name.rstrip("/") + "/")
+    return _regular_file_entry(name, item.get("size"), item.get("md5Checksum"))
 
 
 def _quote_query_value(value):
@@ -432,11 +469,11 @@ class GDriveFileSystem(AbstractFileSystem):
                         }
             return item.metadata
 
-    def _gdrive_list(self, query):
+    def _gdrive_list(self, query, fields=_LIST_FIELDS):
         param = {
             "q": query,
             "pageSize": 1000,
-            "fields": _LIST_FIELDS,
+            "fields": fields,
         }
         param.update(self._list_params)
         file_list = self.client.ListFile(param)
@@ -447,7 +484,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 raise OSError(errno.EIO, "Incomplete Drive listing")
             yield from (item.metadata for item in page)
 
-    def _query_children(self, parents, names=()):
+    def _query_children(self, parents, names=(), *, fields=_LIST_FIELDS):
         parent_query = " or ".join(
             f"{_quote_query_value(p)} in parents" for p in parents
         )
@@ -455,29 +492,35 @@ class GDriveFileSystem(AbstractFileSystem):
         if names:
             terms = " or ".join(f"name={_quote_query_value(n)}" for n in names)
             query += f" and {terms}" if len(names) == 1 else f" and ({terms})"
-        return self._gdrive_list(query)
+        return self._gdrive_list(query, fields)
 
-    def _list_children(self, listing, *, require_parent=False):
+    def _list_children(
+        self, listing, *, require_parent=False, fields=_LIST_FIELDS
+    ):
+        # A later page or batch may report a new location for the same ID.
+        rows = {}
         names = (listing.name,) if listing.name is not None else ()
-        # Drive can return the same ID on multiple pages or in different
-        # batches. Wait for the last attributable row before constructing paths.
-        rows: dict[str, tuple[str | None, dict]] = {}
         for batch in chunks(_MAX_QUERY_TERMS, listing.folders):
-            batch_ids = set(batch)
+            batch_ids = {parent: parent for parent in batch}
             unplaced = {}
-            for item in self._query_children(batch, names):
+            for item in self._query_children(batch, names, fields=fields):
                 if names and item["name"] != listing.name:
                     continue  # Drive matches case-insensitively.
                 file_id = item["id"]
-                parent = next(
-                    (p for p in item.get("parents", ()) if p in batch_ids),
-                    None,
-                )
-                if parent is None:
-                    if len(batch) == 1:
-                        parent = batch[0]
-                    elif (
-                        self.root in {"root", "appDataFolder"}
+                if len(batch) == 1:
+                    parent = batch[0]
+                else:
+                    parent = next(
+                        (
+                            batch_ids[p]
+                            for p in item.get("parents", ())
+                            if p in batch_ids
+                        ),
+                        None,
+                    )
+                    if (
+                        parent is None
+                        and self.root in {"root", "appDataFolder"}
                         and self.root in batch_ids
                         and item.get("parents")
                     ):
@@ -487,15 +530,16 @@ class GDriveFileSystem(AbstractFileSystem):
                     unplaced[file_id] = item["name"]
                     continue
                 unplaced.pop(file_id, None)
-                rows[file_id] = parent, item
+                rows[file_id] = _ListedChild.from_drive(parent, item)
 
-            if unplaced and not self._locate_children(batch, unplaced, rows):
-                # An item can move or disappear before the probes finish.
-                listing.complete = False
+            if unplaced:
+                self._locate_children(batch, unplaced, rows)
+                if unplaced:
+                    # An item can move or disappear before the probes finish.
+                    listing.complete = False
 
-        for parent, item in rows.values():
-            listing.add(parent, item)
-            yield parent, item
+        listing.observe(rows.values())
+        return deque(rows.values())
 
     def _locate_children(self, parents, missing, rows):
         """Place rows with hidden parent IDs using Drive's parent query."""
@@ -512,12 +556,11 @@ class GDriveFileSystem(AbstractFileSystem):
                 if size > 1:
                     parents = probe
                     break
-                rows[item_id] = probe[0], item
                 del missing[item_id]
+                rows[item_id] = _ListedChild.from_drive(probe[0], item)
             # For one remaining ID, narrow the search by halves. Only a
             # single-parent query can confirm where to place the item.
             size = (len(parents) + 1) // 2 if len(missing) == 1 else 1
-        return not missing
 
     def _match_child(
         self,
@@ -544,9 +587,9 @@ class GDriveFileSystem(AbstractFileSystem):
             with self._dirs.listing(
                 generation, parent_ids, name=name
             ) as listing:
-                for _, item in self._list_children(listing):
-                    if item["mimeType"] == FOLDER_MIME_TYPE:
-                        match.folders.append(item["id"])
+                for item in self._list_children(listing):
+                    if item.is_folder:
+                        match.folders.append(item.id)
                     else:
                         match.files.append(item)
                 if (
@@ -758,40 +801,41 @@ class GDriveFileSystem(AbstractFileSystem):
             )
 
         root_path = posixpath.join(bucket, base)
+        fields = _LIST_FIELDS if detail else _NAME_FIELDS
         contents = []
         with self._dirs.listing(generation, dir_ids) as listing:
-            for _, item in self._list_children(listing):
-                contents.append(
-                    _file_entry(posixpath.join(root_path, item["name"]), item)
-                )
-        if detail:
-            return contents
-        return [entry["name"] for entry in contents]
+            children = self._list_children(listing, fields=fields)
+            # Release each row as its public entry takes its place in memory.
+            while children:
+                child = children.popleft()
+                name = posixpath.join(root_path, child.name)
+                contents.append(child.entry(name, detail))
+        return contents
 
     def _walk_folders(self, base, start_ids, generation, maxdepth):
         frontier = dict.fromkeys(start_ids, base)
         to_list = self._dirs.warm_parents(frontier, maxdepth, generation)
         depth = 0
-        children: dict[str, list[dict]] = {}
+        children: dict[str, list[_ListedChild]] = {}
         visited: set[str] = set()
         while frontier:
             depth += 1
             if to_list:
                 with self._dirs.listing(generation, to_list) as listing:
                     children.update((parent, []) for parent in to_list)
-                    for parent, item in self._list_children(
+                    for item in self._list_children(
                         listing, require_parent=True
                     ):
-                        children[parent].append(item)
+                        children[item.parent].append(item)
                 generation = listing.generation
 
             visited.update(frontier)
             following = {}
             for parent, parent_path in frontier.items():
                 for item in children.pop(parent):
-                    path = posixpath.join(parent_path, item["name"])
-                    if item["mimeType"] == FOLDER_MIME_TYPE:
-                        item_id = item["id"]
+                    path = posixpath.join(parent_path, item.name)
+                    if item.is_folder:
+                        item_id = item.id
                         if item_id not in visited:
                             following[item_id] = path
                     yield path, item
@@ -824,7 +868,7 @@ class GDriveFileSystem(AbstractFileSystem):
             base, generation, mount, folders_only=True
         )
         file = (
-            min(match.files, key=lambda item: item["id"], default=None)
+            min(match.files, key=lambda item: item.id, default=None)
             if not match.folders
             else None
         )
@@ -843,9 +887,13 @@ class GDriveFileSystem(AbstractFileSystem):
                 if metadata.get("trashed"):
                     return {} if detail else []
                 if metadata["mimeType"] != FOLDER_MIME_TYPE:
-                    file = metadata
+                    return (
+                        {start: _file_entry(start, metadata)}
+                        if detail
+                        else [start]
+                    )
         if file is not None:
-            return {start: _file_entry(start, file)} if detail else [start]
+            return {start: file.entry(start)} if detail else [start]
         if not match.folders:
             return {} if detail else []
 
@@ -855,11 +903,11 @@ class GDriveFileSystem(AbstractFileSystem):
         ):
             check_empty_root = False
             name = posixpath.join(root, relative)
-            if item["mimeType"] == FOLDER_MIME_TYPE:
+            if item.is_folder:
                 if withdirs:
                     contents.append(_directory_entry(name))
             else:
-                contents.append(_file_entry(name, item))
+                contents.append(item.entry(name))
 
         if check_empty_root:
             try:

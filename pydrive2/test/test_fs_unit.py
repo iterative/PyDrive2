@@ -495,6 +495,57 @@ def test_ls_stops_before_the_next_batch_if_a_page_is_incomplete(mock_drive):
     assert query(second)["pageToken"] == ["second"]
 
 
+@pytest.mark.parametrize(
+    ("detail", "fields", "expected"),
+    [
+        (False, "id,name,parents,mimeType", ["root/final", "root/final/"]),
+        (
+            True,
+            "id,name,parents,mimeType,size,md5Checksum",
+            [
+                {
+                    "name": "root/final",
+                    "type": "file",
+                    "size": 2,
+                    "checksum": "new",
+                },
+                {"name": "root/final/", "type": "directory", "size": 0},
+            ],
+        ),
+    ],
+)
+def test_ls_requests_only_needed_fields_and_uses_the_latest_page(
+    mock_drive, detail, fields, expected
+):
+    file = {
+        "id": "A",
+        "name": "initial",
+        "mimeType": "text/plain",
+        "size": "1",
+        "md5Checksum": "old",
+    }
+    updated = dict(file, name="final", size="2", md5Checksum="new")
+    directory = folder("final", "Z")
+    drive, requests = mock_drive(
+        response({"files": [file, directory], "nextPageToken": "next"}),
+        listing(updated),
+        listing(updated, directory),
+        ({"status": "200", "content-length": "1"}, b"x"),
+    )
+    fs = filesystem(drive)
+    assert fs.ls("root", detail=detail) == expected
+    first, second = requests
+    assert (
+        query(first)["fields"]
+        == query(second)["fields"]
+        == [f"nextPageToken,incompleteSearch,files({fields})"]
+    )
+    assert query(second)["pageToken"] == ["next"]
+    with fs.open("root/final", "rb") as stream:
+        assert stream.read() == b"x"
+    assert urlsplit(requests[-1][0]).path.endswith("/files/A")
+
+
 def test_ls_deduplicates_a_file_shared_across_parent_batches(mock_drive):
     parents = [f"parent-{i}" for i in range(51)]
     shared = {

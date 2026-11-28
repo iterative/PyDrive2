@@ -28,17 +28,30 @@ class FolderListing:
         self.files: set[tuple[str, str]] = set()
         self.complete = True
 
-    def add(self, parent, item):
-        # Drive v3 defines one parent per item. An ambiguous response cannot
-        # establish which names are complete for either parent.
-        if parent is None or len(item.get("parents", ())) > 1:
-            self.complete = False
-        elif item["mimeType"] == FOLDER_MIME_TYPE:
-            self.folders[parent].setdefault(item["name"], []).append(
-                item["id"]
-            )
-        else:
-            self.files.add((parent, item["name"]))
+    def observe(self, children):
+        for child in children:
+            if child.parent is None or child.ambiguous:
+                self.complete = False
+            elif child.is_folder:
+                self.folders[child.parent].setdefault(child.name, []).append(
+                    child.id
+                )
+
+        if not any(self.folders.values()):
+            return
+
+        # A named lookup can find a folder under another same-name parent.
+        # For a full listing only names shared within one parent can collide.
+        for child in children:
+            if (
+                not child.is_folder
+                and child.parent is not None
+                and (
+                    self.name is not None
+                    or child.name in self.folders[child.parent]
+                )
+            ):
+                self.files.add((child.parent, child.name))
 
 
 class DirectoryCache:
