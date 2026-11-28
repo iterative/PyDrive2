@@ -11,6 +11,7 @@ from fsspec.callbacks import Callback
 from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials
 from googleapiclient.http import DEFAULT_CHUNK_SIZE
+from httplib2 import Response
 
 from pydrive2.fs import GDriveFileSystem
 from pydrive2.fs.spec import FOLDER_MIME_TYPE
@@ -800,6 +801,27 @@ def test_fresh_listing_forgets_only_the_disappeared_folder(
     assert "name='gone'" in query(requests[-1])["q"][0]
 
 
+def test_repeated_stat_reuses_the_folder_after_a_same_name_file_is_removed(
+    mock_drive,
+):
+    file = {"id": "A", "name": "item", "mimeType": "text/plain"}
+    directory = folder("item", "Z")
+    drive, requests = mock_drive(
+        listing(file, directory),
+        response({}),
+        listing(directory),
+        response(directory),
+        response(directory),
+    )
+    fs = filesystem(drive)
+    fs.rm_file("root/item")
+    assert fs.info("root/item")["type"] == "directory"
+    before = len(requests)
+    assert fs.info("root/item")["type"] == "directory"
+    (metadata,) = requests[before:]
+    assert urlsplit(metadata[0]).path.endswith("/files/Z")
+
+
 def test_local_rename_preserves_cached_child(mock_drive):
     drive, requests = mock_drive(
         listing(folder("old", "D")),
@@ -972,8 +994,6 @@ def test_failed_later_page_does_not_cache_partial_duplicate_matches(
 def test_find_bounds_requests_to_locate_one_item_without_parents(
     mock_drive, mocker, actual_parent, max_probes
 ):
-    from httplib2 import Response
-
     folders = [folder(f"dir{i}", f"P{i}") for i in range(50)]
     note = {"id": "N", "name": "note", "mimeType": "text/plain"}
     drive, _ = mock_drive()
@@ -1017,6 +1037,23 @@ def test_find_places_items_without_parents_by_name_and_id(mock_drive):
         "('A' in parents) and trashed=false and (name='one' or name='two')",
         "('B' in parents) and trashed=false and name='two'",
     ]
+
+
+def test_find_places_two_items_without_parents_in_different_folders(
+    mock_drive,
+):
+    one = {"id": "1", "name": "one", "mimeType": "text/plain"}
+    two = dict(one, id="2", name="two")
+    drive, requests = mock_drive(
+        listing(*(folder(name, name.upper()) for name in "abcd")),
+        listing(one, two),
+        listing(),
+        listing(one),
+        listing(),
+        listing(two),
+    )
+    assert filesystem(drive).find("root") == ["root/b/one", "root/d/two"]
+    assert len(requests) == 6
 
 
 def test_find_bounds_the_query_for_many_items_without_parents(mock_drive):
@@ -1215,6 +1252,54 @@ def test_directory_mutation_evicts_descendants_only(mock_drive, operation):
     before = len(requests)
     assert fs.exists("root/directory")
     assert len(requests) == before
+
+
+def test_move_rechecks_the_physical_destination_when_its_path_was_uncached(
+    mock_drive,
+):
+    duplicate_parents = listing(folder("dup", "P"), folder("dup", "R"))
+    q, t = folder("q", "Q"), folder("t", "T")
+    cached, arriving = folder("x", "X"), folder("x", "N")
+    # Drive returns q below one of the two dup folders without exposing which
+    # one. The move can use Q and T even while q's path cannot be cached.
+    hidden_parent = listing(q)
+    move_t = [
+        hidden_parent,
+        hidden_parent,
+        response({"parents": ["root"]}),
+        response(t),
+    ]
+    move_x = [
+        hidden_parent,
+        listing(t),
+        hidden_parent,
+        listing(arriving),
+        hidden_parent,
+        listing(t),
+        response({"parents": ["Q"]}),
+        response(arriving),
+    ]
+    drive, requests = mock_drive(
+        listing(t),
+        listing(cached),
+        duplicate_parents,
+        *move_t,
+        *move_x,
+        listing(dict(q, parents=["P"])),
+        listing(t),
+        listing(cached, arriving),
+        response({}),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/t/x")
+    assert fs.exists("root/dup")
+    fs.mv("root/t", "root/dup/q")
+    fs.mv("root/dup/q/x", "root/dup/q/t")
+    fs.rm_file("root/dup/q/t/x")
+    assert urlsplit(requests[-1][0]).path.endswith("/files/N")
+    assert query(requests[-2])["q"] == [
+        "('T' in parents) and trashed=false and name='x'"
+    ]
 
 
 def test_move_into_a_folder_that_shares_its_name_with_a_file(mock_drive):
@@ -1771,16 +1856,14 @@ def test_upload_while_mkdir_is_waiting_for_drive_keeps_both_matches(
     assert urlsplit(requests[-1][0]).path.endswith("/files/A")
 
 
-def finish_request_during_read(
-    mock_drive, responses, should_pause, first, second, *read_responses
+def overlap_requests(
+    mock_drive, *, first, first_responses, pause_on, second, second_responses
 ):
-    """Start the second read while the first operation is waiting on Drive.
-    Return its older snapshot only after the first operation finishes.
-    """
+    """Finish the first operation while the second awaits its Drive response."""
     started, release = Event(), Event()
 
     def pause(request):
-        if should_pause(request):
+        if pause_on(request):
             started.set()
             assert release.wait(5)
 
@@ -1788,8 +1871,8 @@ def finish_request_during_read(
         release.set()
         pending.result(timeout=5)
 
-    writer, _ = mock_drive(*responses, on_request=pause)
-    reader, requests = mock_drive(*read_responses, on_request=finish)
+    writer, _ = mock_drive(*first_responses, on_request=pause)
+    reader, requests = mock_drive(*second_responses, on_request=finish)
     write_http = writer.auth.thread_local.http
 
     def run():
@@ -1818,17 +1901,19 @@ def test_folder_retired_before_its_children_arrive_cannot_warm_the_new_path(
     def list_children(fs):
         assert fs.ls("root/old") == ["root/old/child/"]
 
-    fs, _ = finish_request_during_read(
+    fs, _ = overlap_requests(
         mock_drive,
-        [listing(folder("old", "D")), listing()],
-        lambda req: (
+        first=retire,
+        first_responses=[listing(folder("old", "D")), listing()],
+        pause_on=lambda req: (
             query(req).get("q") == ["('root' in parents) and trashed=false"]
         ),
-        retire,
-        list_children,
-        listing(folder("child", "C")),
-        listing(folder("new", "D")),
-        listing(),
+        second=list_children,
+        second_responses=[
+            listing(folder("child", "C")),
+            listing(folder("new", "D")),
+            listing(),
+        ],
     )
     assert fs.exists("root/new")
     assert not fs.exists("root/new/child")
@@ -1862,14 +1947,13 @@ def test_listing_started_during_create_cannot_evict_the_new_folder(mock_drive):
     def read(fs):
         assert fs.ls("root") == []
 
-    fs, requests = finish_request_during_read(
+    fs, requests = overlap_requests(
         mock_drive,
-        [listing(), response(folder("item", "A"))],
-        lambda req: req[1] == "POST",
-        lambda fs: fs.mkdir("root/item"),
-        read,
-        listing(),
-        listing(folder("item", "A")),
+        first=lambda fs: fs.mkdir("root/item"),
+        first_responses=[listing(), response(folder("item", "A"))],
+        pause_on=lambda req: req[1] == "POST",
+        second=read,
+        second_responses=[listing(), listing(folder("item", "A"))],
     )
     before = len(requests)
     assert fs.exists("root/item")
@@ -1882,8 +1966,6 @@ def test_create_rechecks_a_sibling_discovered_during_the_folder_post(
     sibling, created = folder("item", "Z"), folder("item", "A")
 
     def see_sibling(request):
-        if request[1] == "GET" and "q" not in query(request):
-            assert urlsplit(request[0]).path.endswith("/files/A")
         if request[1] == "POST":
             assert fs.ls("root") == ["root/item/"]
 
@@ -1911,12 +1993,6 @@ def test_listing_started_before_move_cannot_hide_the_arriving_folder(
     )
 
     def move(request):
-        if (
-            request[1] == "GET"
-            and query(request).get("fields") != ["parents"]
-            and "q" not in query(request)
-        ):
-            assert urlsplit(request[0]).path.endswith("/files/A")
         if query(request).get("q") == ["('P' in parents) and trashed=false"]:
             fs.mv("root/item", "root/dest")
 

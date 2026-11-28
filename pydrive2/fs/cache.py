@@ -214,15 +214,20 @@ class DirectoryCache:
             for parent in parents:
                 self._drop_subtrees(self._remove_name(parent, name))
 
-    def removed(self, item_id, paths):
+    def removed(self, item_id, paths, *, destination=None):
         """Discard this ID. Recheck affected names without evicting siblings."""
         with self.lock:
             self.generation += 1
             if item_id in self.parents:
                 self._unlink(item_id)
             self._drop_subtrees([item_id])
-            for path in paths:
-                parents, name = self._parents_of_path(path)
+            groups = [self._parents_of_path(path) for path in paths]
+            if destination is not None:
+                # A move can resolve its destination by ID even when part of
+                # the path could not be cached.
+                parent, name = destination
+                groups.append(((parent,), name))
+            for parents, name in groups:
                 for parent in parents:
                     if name in self.children.get(parent, {}):
                         self.incomplete.add((parent, name))
@@ -335,13 +340,6 @@ class DirectoryCache:
                 before = previous.get(key)
                 ids = tuple(names.get(key, ()))
                 edge = (parent, key)
-                if (
-                    before
-                    and ids
-                    and before != ids
-                    and set(before) == set(ids)
-                ):
-                    ids = before
                 if before and before != ids:
                     retired.extend(set(before).difference(ids))
                 # Remember an empty sibling only if this exact name matched

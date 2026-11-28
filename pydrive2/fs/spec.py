@@ -410,7 +410,9 @@ class GDriveFileSystem(AbstractFileSystem):
                 self._root_metadata = {}
             self._dirs.invalidate(base)
 
-    def _invalidate_folder(self, item_id, *paths, known_folder=False):
+    def _invalidate_folder(
+        self, item_id, *paths, known_folder=False, destination=None
+    ):
         with self._cache_lock:
             if item_id == self.root:
                 self.invalidate_cache(self.root)
@@ -418,7 +420,9 @@ class GDriveFileSystem(AbstractFileSystem):
                 for path in paths:
                     super().invalidate_cache(path)
                 self._dirs.removed(
-                    item_id, [self._split_mounted_path(p)[1] for p in paths]
+                    item_id,
+                    [self._split_mounted_path(p)[1] for p in paths],
+                    destination=destination,
                 )
 
     @property
@@ -1011,7 +1015,13 @@ class GDriveFileSystem(AbstractFileSystem):
                 super().invalidate_cache(destination)
             else:
                 self._invalidate_folder(
-                    file1_id, path1, destination, known_folder=True
+                    file1_id,
+                    path1,
+                    destination,
+                    known_folder=True,
+                    destination=(destination_parent, dst_name)
+                    if destination_parent is not None
+                    else None,
                 )
         else:
             _, parent_path = self._split_mounted_path(dst_parent)
