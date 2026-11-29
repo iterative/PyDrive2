@@ -5,9 +5,11 @@ import secrets
 import uuid
 from concurrent import futures
 from io import StringIO
+from urllib.parse import parse_qsl, urlsplit
 
 import fsspec
 import pytest
+from googleapiclient.http import HttpRequest
 
 from pydrive2.auth import GoogleAuth
 from pydrive2.fs import GDriveFileSystem
@@ -213,14 +215,24 @@ def test_ls(fs, remote_dir):
     assert dirs == expected
 
 
-def test_basic_ops_caching(fs, remote_dir, mocker):
-    # Count logical Drive listings. Transport retries and pages belong to
-    # the same ListFile call. The offline test counts individual requests.
-    lists = mocker.spy(fs.client, "ListFile")
+def test_basic_ops_caching(fs, remote_dir, monkeypatch):
+    queries = []
+    execute = HttpRequest.execute
+
+    def record_listing(request, *args, **kwargs):
+        result = execute(request, *args, **kwargs)
+        if request.methodId == "drive.files.list":
+            params = dict(parse_qsl(urlsplit(request.uri).query))
+            # Each successful first page starts one logical listing.
+            if "pageToken" not in params:
+                queries.append(params.get("q"))
+        return result
+
+    monkeypatch.setattr(HttpRequest, "execute", record_listing)
     leaf = remote_dir + "/a/b/c"
     path = leaf + "/test.txt"
     fs.touch(path)
-    assert lists.call_count == 5
+    assert len(queries) == 5
 
     for operation, target, expected in (
         (fs.exists, path, True),
@@ -229,9 +241,9 @@ def test_basic_ops_caching(fs, remote_dir, mocker):
         (fs.find, leaf, [path]),
         (fs.find, remote_dir, [path]),
     ):
-        before = lists.call_count
+        queries.clear()
         assert operation(target) == expected
-        assert lists.call_count - before == 1, (operation.__name__, target)
+        assert len(queries) == 1, (operation.__name__, target, queries)
 
 
 def test_ops_work_with_duplicate_names(fs_factory, remote_dir):
