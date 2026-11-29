@@ -5,6 +5,7 @@ import re
 import tempfile
 import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
+from itertools import pairwise
 from threading import Event
 from urllib.parse import urlsplit
 
@@ -305,9 +306,25 @@ def test_find_wide_directory(mock_drive, detail):
         ]
 
 
+@pytest.fixture
+def live_heap_bytes():
+    def measure():
+        gc.collect()
+        return tracemalloc.get_traced_memory()[0]
+
+    tracing = tracemalloc.is_tracing()
+    if not tracing:
+        tracemalloc.start()
+    try:
+        yield measure
+    finally:
+        if not tracing:
+            tracemalloc.stop()
+
+
 @pytest.mark.parametrize("operation", ["ls", "find"])
 def test_listing_a_hash_prefix_releases_file_names_and_ids(
-    mock_drive, operation
+    mock_drive, operation, live_heap_bytes
 ):
     # Either field alone takes about 1 MiB if retained for every file.
     page = listing(
@@ -326,22 +343,41 @@ def test_listing_a_hash_prefix_releases_file_names_and_ids(
     scan = getattr(fs, operation)
     assert scan("root/ab") == []
 
-    tracing = tracemalloc.is_tracing()
-    if not tracing:
-        tracemalloc.start()
-    try:
-        gc.collect()
-        before = tracemalloc.get_traced_memory()[0]
-        assert len(scan("root/ab")) == 1000
-        gc.collect()
-        retained = tracemalloc.get_traced_memory()[0] - before
-    finally:
-        if not tracing:
-            tracemalloc.stop()
-
-    assert retained < 256 * 1024
+    before = live_heap_bytes()
+    assert len(scan("root/ab")) == 1000
+    assert live_heap_bytes() - before < 256 * 1024
     assert fs.exists("root/ab")
     assert len(requests) == 3
+
+
+@pytest.mark.parametrize("operation", ["remove", "rename"])
+def test_folder_mutations_release_old_names_under_duplicate_parents(
+    mock_drive, live_heap_bytes, operation
+):
+    # Long names make a retained entry distinguishable from test overhead.
+    names = [f"folder-{i}-" + "x" * 1024 for i in range(65)]
+    replies = [listing(folder("dup", "A"), folder("dup", "B"))]
+    for i, (old, new) in enumerate(pairwise(names)):
+        if operation == "rename":
+            replies.append(listing())  # The destination does not exist.
+        item_id = "D" if operation == "rename" else f"D{i}"
+        replies.append(listing(dict(folder(old, item_id), parents=["A"])))
+        replies.append(
+            response(folder(new, item_id) if operation == "rename" else {})
+        )
+    drive, requests = mock_drive(*replies)
+    fs = filesystem(drive, trash_only=False)
+    fs.ls("root")
+    for old, new in pairwise(names):
+        if operation == "rename":
+            fs.mv(f"root/dup/{old}", f"root/dup/{new}")
+        else:
+            fs.rm_file(f"root/dup/{old}")
+    assert len(requests) == len(replies)
+
+    before = live_heap_bytes()
+    fs.invalidate_cache()
+    assert before - live_heap_bytes() < 32 * 1024
 
 
 @pytest.mark.parametrize("operation", ["find", "expand_path"])
@@ -1116,6 +1152,24 @@ def test_find_bounds_the_query_for_many_items_without_parents(mock_drive):
     )
     assert len(requests) == 3
     assert query(requests[-1])["q"] == ["('A' in parents) and trashed=false"]
+
+
+def test_find_omits_a_file_that_disappears_between_pages(mock_drive):
+    note = {"id": "N", "name": "note", "mimeType": "text/plain"}
+    drive, requests = mock_drive(
+        listing(folder("a", "A"), folder("b", "B")),
+        response(
+            {"files": [dict(note, parents=["A"])], "nextPageToken": "next"}
+        ),
+        listing(note),
+        listing(),
+        listing(),
+    )
+    assert filesystem(drive).find("root") == []
+    assert [query(req)["q"][0] for req in requests[-2:]] == [
+        "('A' in parents) and trashed=false and name='note'",
+        "('B' in parents) and trashed=false and name='note'",
+    ]
 
 
 def test_find_keeps_cached_folders_when_items_without_parents_disappear(

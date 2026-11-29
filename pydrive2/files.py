@@ -20,6 +20,7 @@ from .apiattr import (
 )
 from .auth import LoadAuth
 
+FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
 DEFAULT_FILE_FIELDS = (
     "id,name,mimeType,description,parents,trashed,size,md5Checksum,"
     "resourceKey,webViewLink,createdTime,modifiedTime"
@@ -99,22 +100,11 @@ def LoadMetadata(decoratee):
     return _decorated
 
 
-class GoogleDriveFileList(ApiResourceList):
-    """Google Drive FileList instance.
-
-    Equivalent to Files.list() in Drive APIs.
-    """
-
-    def __init__(self, auth=None, param=None):
-        """Create an instance of GoogleDriveFileList."""
-        super().__init__(auth=auth, metadata=param)
+class _FileMetadataPages(ApiResourceList):
+    """Drive file metadata, one API response per iteration."""
 
     @LoadAuth
     def _GetList(self):
-        """Overwritten method which actually makes API call to list files.
-
-        :returns: list -- list of pydrive2.files.GoogleDriveFile.
-        """
         params = dict(
             self, supportsAllDrives=True, includeItemsFromAllDrives=True
         )
@@ -130,9 +120,19 @@ class GoogleDriveFileList(ApiResourceList):
         except errors.HttpError as error:
             raise ApiRequestError(error)
 
+        return self.metadata.get("files", [])
+
+
+class GoogleDriveFileList(_FileMetadataPages):
+    """GoogleDriveFile objects returned by Drive's files.list API."""
+
+    def __init__(self, auth=None, param=None):
+        super().__init__(auth=auth, metadata=param)
+
+    def _GetList(self):
         return [
             GoogleDriveFile(self.auth, metadata, uploaded=True)
-            for metadata in self.metadata.get("files", [])
+            for metadata in super()._GetList()
         ]
 
 
@@ -485,7 +485,7 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
         if not self.uploaded and not self._SourceMimeType():
             self.FetchMetadata()
         if self._SourceMimeType() in {
-            "application/vnd.google-apps.folder",
+            FOLDER_MIME_TYPE,
             "application/vnd.google-apps.shortcut",
         }:
             raise FileNotDownloadableError(

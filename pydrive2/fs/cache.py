@@ -6,8 +6,6 @@ from itertools import count
 from threading import RLock
 from typing import NamedTuple
 
-FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
-
 
 class FolderLocation(NamedTuple):
     parent: str
@@ -28,11 +26,19 @@ class FolderListing:
         self.files: set[tuple[str, str]] = set()
         self.complete = True
 
+    def overlaps(self, parents, name):
+        return (
+            name is None or self.name is None or self.name == name
+        ) and not self.folders.keys().isdisjoint(parents)
+
     def observe(self, children):
+        if not self.complete:
+            return
         for child in children:
             if child.parent is None or child.ambiguous:
                 self.complete = False
-            elif child.is_folder:
+                return
+            if child.is_folder:
                 self.folders[child.parent].setdefault(child.name, []).append(
                     child.id
                 )
@@ -43,13 +49,9 @@ class FolderListing:
         # A named lookup can find a folder under another same-name parent.
         # For a full listing only names shared within one parent can collide.
         for child in children:
-            if (
-                not child.is_folder
-                and child.parent is not None
-                and (
-                    self.name is not None
-                    or child.name in self.folders[child.parent]
-                )
+            if not child.is_folder and (
+                self.name is not None
+                or child.name in self.folders[child.parent]
             ):
                 self.files.add((child.parent, child.name))
 
@@ -66,6 +68,7 @@ class DirectoryCache:
         self.lock = RLock()
         self.generation = 0
         self._revisions = count()
+        # Publication compares overlapping reads in their start order.
         self._pending: dict[FolderListing, None] = {}
         self.children: dict[str, dict[str, tuple[str, ...]]] = {}
         # Each child records its parent/name and the revision that placed it.
@@ -224,11 +227,27 @@ class DirectoryCache:
             self._drop_subtrees([item_id])
             self._recheck_path(path)
 
+    def _recheck_name(self, parent, name):
+        # An uncertain empty match tells us nothing. A surviving folder still
+        # anchors its cached descendants while Drive rechecks its siblings.
+        if self.children.get(parent, {}).get(name):
+            self.incomplete.add((parent, name))
+        else:
+            self._remove_name(parent, name)
+
     def _recheck_path(self, path):
         parents, name = self._parents_of_path(path)
         for parent in parents:
-            if name in self.children.get(parent, {}):
-                self.incomplete.add((parent, name))
+            self._recheck_name(parent, name)
+
+    def _discard_empty_siblings(self, path):
+        """An empty sibling is useful only while another parent has this folder."""
+        parents, name = self._parents_of_path(path)
+        if len(parents) > 1 and not any(
+            self.children.get(parent, {}).get(name) for parent in parents
+        ):
+            for parent in parents:
+                self._remove_name(parent, name)
 
     def moved(self, generation, item_id, parent, source, destination):
         """Relink the folder by ID, keeping its descendants warm."""
@@ -239,8 +258,8 @@ class DirectoryCache:
                 self.removed(item_id, source)
                 self._recheck_path(destination)
                 # A caller can resolve a physical parent through an uncached path.
-                if name in self.children.get(parent, {}):
-                    self.incomplete.add((parent, name))
+                if parent is not None:
+                    self._recheck_name(parent, name)
                 return
             self._unlink(old.parent, old.name, (item_id,))
             parent = old.parent if parent is None else parent
@@ -250,34 +269,23 @@ class DirectoryCache:
                 parent, name, next(self._revisions)
             )
             self.incomplete.add((parent, name))
+            self._discard_empty_siblings(source)
             self.generation += 1
 
     def created(self, listing, parent, item_id):
         # The empty name lookup and the folder POST share this listing. A
         # concurrent file write can supersede it until the POST has finished.
         with self.lock:
-            self._supersede((parent,), listing.name, exclude=listing)
-            if (
-                listing.generation != self.generation
-                and listing.name in self.children.get(parent, {})
-            ):
-                self.incomplete.add((parent, listing.name))
+            self._invalidate_pending_reads(
+                (parent,), listing.name, keep=listing
+            )
+            if listing.generation != self.generation:
+                self._recheck_name(parent, listing.name)
             listing.folders[parent][listing.name] = [item_id]
 
-    def _supersede(
-        self, parents, name, *, until=None, exclude=None, retired=False
-    ):
-        # A newer completed listing can confirm an absence before an older
-        # request has even published its first edge for that name.
+    def _invalidate_pending_reads(self, parents, name, *, keep=None):
         for pending in self._pending:
-            if pending is until:
-                break
-            if pending is exclude:
-                continue
-            same_name = name is None or pending.name in (None, name)
-            if retired or (
-                same_name and not pending.folders.keys().isdisjoint(parents)
-            ):
+            if pending is not keep and pending.overlaps(parents, name):
                 pending.generation = None
 
     def file_added(self, parent_id, name, *, parent_path=None):
@@ -289,7 +297,7 @@ class DirectoryCache:
                 if parent_id is None
                 else (parent_id,)
             )
-            self._supersede(parents, name)
+            self._invalidate_pending_reads(parents, name)
             for parent in parents:
                 if name in self.children.get(parent, {}):
                     self.file_collisions.add((parent, name))
@@ -305,12 +313,13 @@ class DirectoryCache:
             yield listing
             with self.lock:
                 if listing.complete and listing.generation == self.generation:
-                    self._observe(listing, name)
+                    self._publish(listing)
         finally:
             with self.lock:
                 del self._pending[listing]
 
-    def _observe(self, listing, name):
+    def _publish(self, listing):
+        name = listing.name
         # Only publish under parents that are still attached to this root.
         groups = {
             parent: names
@@ -352,7 +361,11 @@ class DirectoryCache:
         self._drop_subtrees(retired)
         # Retired IDs have no reverse entry left to check against an older
         # result. Only reads started before this observation need that barrier.
-        self._supersede(groups, name, until=listing, retired=bool(retired))
+        for older in self._pending:
+            if older is listing:
+                break
+            if retired or older.overlaps(groups, name):
+                older.generation = None
 
     def _relink(self, groups, revision):
         # Unlink moved IDs before pruning absent names. Their children stay

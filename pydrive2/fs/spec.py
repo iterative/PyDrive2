@@ -7,20 +7,21 @@ import re
 import tempfile
 import threading
 import warnings
-from collections import deque
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
+from itertools import islice
 from weakref import WeakValueDictionary
 
 import appdirs
 from fsspec.spec import AbstractFileSystem
-from funcy import chunks, retry
+from funcy import chunks, distinct, retry
 from google.oauth2 import service_account
 from tqdm.utils import CallbackIOWrapper
 
 from pydrive2.auth import GoogleAuth, InvalidCredentialsError
 from pydrive2.drive import GoogleDrive
-from pydrive2.fs.cache import FOLDER_MIME_TYPE, DirectoryCache
+from pydrive2.files import FOLDER_MIME_TYPE, _FileMetadataPages
+from pydrive2.fs.cache import DirectoryCache
 from pydrive2.fs.utils import IterStream
 
 logger = logging.getLogger(__name__)
@@ -31,6 +32,7 @@ _LIST_FIELDS = (
 )
 _NAME_FIELDS = "nextPageToken,incompleteSearch,files(id,name,parents,mimeType)"
 _MAX_QUERY_TERMS = 50
+_ROOT_ALIASES = {"root", "appDataFolder"}
 _DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
 _LIST_ALL_SCOPES = {
     _DRIVE_SCOPE + suffix
@@ -89,6 +91,92 @@ class _PathMatch:
     @property
     def ids(self):
         return self.folders + [item.id for item in self.files]
+
+
+class _PathResolver:
+    """Resolve paths for one operation. A superseded lookup finishes uncached."""
+
+    def __init__(self, fs, *, fresh=False):
+        self.fs = fs
+        self.fresh = fresh
+        self.generation = None if fresh else fs._dirs.generation
+        self.mount: _PathMatch | None = None
+
+    def child(self, parents, path, name, *, folders_only, create=False):
+        if path == self.fs.base and self.mount is not None:
+            return self.mount, False
+
+        cache = self.fs._dirs
+        # Hold the name lock across both the lookup and a possible creation.
+        parent = min(parents) if create else None
+        lock = (
+            self.fs._creation_lock(parent, name) if create else nullcontext()
+        )
+        with lock:
+            folders = cache.lookup(
+                parents, name, self.generation, folders_only=folders_only
+            )
+            if folders:
+                return _PathMatch(folders), False
+
+            match = _PathMatch([])
+            with cache.listing(self.generation, parents, name=name) as listing:
+                for item in self.fs._list_children(listing):
+                    if item.is_folder:
+                        match.folders.append(item.id)
+                    else:
+                        match.files.append(item)
+                created = create and not match
+                if created:
+                    item_id = self.fs._gdrive_create_dir(parent, name)["id"]
+                    cache.created(listing, parent, item_id)
+                    match.folders.append(item_id)
+            self.generation = listing.generation
+            return match, created
+
+    def _walk(self, path, *, folders_only, create=False):
+        parent, folders, remaining = self.fs._dirs.prefix(
+            path, self.generation, folders_only=folders_only
+        )
+        match = _PathMatch(folders)
+        for name in remaining:
+            parent = posixpath.join(parent, name)
+            match, _ = self.child(
+                match.folders,
+                parent,
+                name,
+                folders_only=folders_only or parent != path,
+                create=create,
+            )
+            if not match.folders:
+                break
+        return parent, match
+
+    def resolve(self, path, *, folders_only=False):
+        last, match = self._walk(path, folders_only=folders_only)
+        return match if last == path else _PathMatch([])
+
+    def directory(self, path, *, create=False):
+        last, match = self._walk(path, folders_only=True, create=create)
+        if match.folders:
+            return match
+        blocked = posixpath.join(self.fs.root, last)
+        if self.fresh:
+            self.fs.invalidate_cache(blocked)
+        if match:
+            raise NotADirectoryError(
+                errno.ENOTDIR, os.strerror(errno.ENOTDIR), blocked
+            )
+        raise FileNotFoundError(
+            errno.ENOENT, os.strerror(errno.ENOENT), blocked
+        )
+
+
+def _drain(items):
+    """Consume a list in order so each row can be freed as its result is built."""
+    items.reverse()
+    while items:
+        yield items.pop()
 
 
 def _select_item_id(path, ids):
@@ -381,20 +469,21 @@ class GDriveFileSystem(AbstractFileSystem):
         parent, name = posixpath.split(base)
         return posixpath.join(root, parent), name
 
-    def _resolve_mount(self):
-        generation = self._dirs.generation
-        if not self.base or self._dirs.contains(self.base, generation):
-            return generation, None
-        with self._mount_lock:
-            generation = self._dirs.generation
-            mount, generation = self._resolve_path(self.base, generation)
-            if not mount:
-                raise FileNotFoundError(
-                    errno.ENOENT,
-                    os.strerror(errno.ENOENT),
-                    f"Confirm {self.path} exists and you can access it",
-                )
-            return generation, mount
+    def _resolver(self):
+        resolver = _PathResolver(self)
+        if self.base and not self._dirs.contains(
+            self.base, resolver.generation
+        ):
+            with self._mount_lock:
+                resolver.generation = self._dirs.generation
+                resolver.mount = resolver.resolve(self.base)
+                if not resolver.mount:
+                    raise FileNotFoundError(
+                        errno.ENOENT,
+                        os.strerror(errno.ENOENT),
+                        f"Confirm {self.path} exists and you can access it",
+                    )
+        return resolver
 
     def invalidate_cache(self, path=None):
         base = self._split_mounted_path(path)[1] if path else ""
@@ -469,14 +558,15 @@ class GDriveFileSystem(AbstractFileSystem):
         if names:
             terms = " or ".join(f"name={_quote_query_value(n)}" for n in names)
             query += f" and {terms}" if len(names) == 1 else f" and ({terms})"
-        pages = self.client.ListFile(
-            dict(self._list_params, q=query, pageSize=1000, fields=fields)
+        pages = _FileMetadataPages(
+            self.client.auth,
+            dict(self._list_params, q=query, pageSize=1000, fields=fields),
         )
         get_page = _gdrive_retry(lambda: next(pages, None))
         for page in iter(get_page, None):
             if pages.metadata.get("incompleteSearch"):
                 raise OSError(errno.EIO, "Incomplete Drive listing")
-            yield from (item.metadata for item in page)
+            yield from page
 
     def _list_children(
         self, listing, *, require_parent=False, fields=_LIST_FIELDS
@@ -485,11 +575,12 @@ class GDriveFileSystem(AbstractFileSystem):
         rows = {}
         names = (listing.name,) if listing.name is not None else ()
         for batch in chunks(_MAX_QUERY_TERMS, listing.folders):
+            # Reuse the queried parent string for all children in a large folder.
             batch_ids = {parent: parent for parent in batch}
             # Drive may report the canonical ID instead of the requested root alias.
             root_alias = (
                 batch_ids.get(self.root)
-                if self.root in {"root", "appDataFolder"}
+                if self.root in _ROOT_ALIASES
                 else None
             )
             unplaced = {}
@@ -514,18 +605,24 @@ class GDriveFileSystem(AbstractFileSystem):
             if unplaced:
                 self._locate_children(batch, unplaced, rows, fields)
                 if unplaced:
-                    # An item can move or disappear before the probes finish.
+                    # Later observations supersede earlier pages, even if the
+                    # item disappeared before its new parent could be found.
                     listing.complete = False
+                    for file_id in unplaced:
+                        rows.pop(file_id, None)
 
         listing.observe(rows.values())
-        return deque(rows.values())
+        return list(rows.values())
 
     def _locate_children(self, parents, missing, rows, fields):
         """Place rows with hidden parent IDs using Drive's parent query."""
         size = 1
         while parents and missing:
             probe, parents = parents[:size], parents[size:]
-            names = dict.fromkeys(missing.values())
+            # Stop once the names no longer fit in a single Drive query.
+            names = list(
+                islice(distinct(missing.values()), _MAX_QUERY_TERMS + 1)
+            )
             if len(names) > _MAX_QUERY_TERMS:
                 names.clear()
             for item in self._query_children(probe, names, fields=fields):
@@ -549,113 +646,17 @@ class GDriveFileSystem(AbstractFileSystem):
                 lock = self._creation_locks[key] = threading.RLock()
             return lock
 
-    def _match_child(
-        self,
-        parents,
-        path,
-        name,
-        generation,
-        mount,
-        *,
-        folders_only,
-        create=False,
-    ):
-        if path == self.base and mount is not None:
-            return mount, generation, False
-
-        # A creator must check the cache and Drive under the same name lock.
-        parent = min(parents) if create else None
-        lock = self._creation_lock(parent, name) if create else nullcontext()
-        with lock:
-            folders = self._dirs.lookup(
-                parents, name, generation, folders_only=folders_only
-            )
-            if folders:
-                return _PathMatch(folders), generation, False
-
-            match = _PathMatch([])
-            with self._dirs.listing(generation, parents, name=name) as listing:
-                for item in self._list_children(listing):
-                    if item.is_folder:
-                        match.folders.append(item.id)
-                    else:
-                        match.files.append(item)
-                created = create and not match
-                if created:
-                    item_id = self._gdrive_create_dir(parent, name)["id"]
-                    self._dirs.created(listing, parent, item_id)
-                    match.folders.append(item_id)
-            return match, listing.generation, created
-
-    def _walk_path(
-        self, path, generation, mount, *, folders_only, create=False
-    ):
-        """Return the last component reached and its Drive matches."""
-        parent, folders, remaining = self._dirs.prefix(
-            path, generation, folders_only=folders_only
-        )
-        match = _PathMatch(folders)
-        for name in remaining:
-            parent = posixpath.join(parent, name)
-            match, generation, _ = self._match_child(
-                match.folders,
-                parent,
-                name,
-                generation,
-                mount,
-                folders_only=folders_only or parent != path,
-                create=create,
-            )
-            if not match.folders:
-                break
-        return parent, match, generation
-
-    def _resolve_path(
-        self, path, generation, mount=None, *, folders_only=False
-    ):
-        last, match, generation = self._walk_path(
-            path, generation, mount, folders_only=folders_only
-        )
-        return (match if last == path else _PathMatch([])), generation
-
-    def _resolve_directory(
-        self, path, generation=None, mount=None, *, create=False, fresh=False
-    ):
-        last, match, generation = self._walk_path(
-            path,
-            None if fresh else generation,
-            mount,
-            folders_only=True,
-            create=create,
-        )
-        if not match.folders:
-            blocked = posixpath.join(self.root, last)
-            if fresh:
-                self.invalidate_cache(blocked)
-            if match:
-                raise NotADirectoryError(
-                    errno.ENOTDIR, os.strerror(errno.ENOTDIR), blocked
-                )
-            raise FileNotFoundError(
-                errno.ENOENT, os.strerror(errno.ENOENT), blocked
-            )
-        return match, generation
-
     def _lookup_path(self, path, *, folders_only=False):
         if not path:
             return _PathMatch([self.root]), self._dirs.generation
-        generation, mount = self._resolve_mount()
-        return self._resolve_path(
-            path, generation, mount, folders_only=folders_only
-        )
+        resolver = self._resolver()
+        match = resolver.resolve(path, folders_only=folders_only)
+        return match, resolver.generation
 
     def _get_item_id(self, path, create=False):
         _, base = self._split_mounted_path(path)
         if create and base:
-            generation, mount = self._resolve_mount()
-            match, _ = self._resolve_directory(
-                base, generation, mount, create=True
-            )
+            match = self._resolver().directory(base, create=True)
             return _select_item_id(path, match.folders)
         match, _ = self._lookup_path(base)
         return _select_item_id(path, match.ids)
@@ -681,7 +682,7 @@ class GDriveFileSystem(AbstractFileSystem):
     def _mkdir(self, path, create_parents, exist_ok):
         root, base = self._split_mounted_path(path)
         cached = base and self._dirs.has_directory(base, self.base)
-        if not cached and root not in {"root", "appDataFolder"}:
+        if not cached and root not in _ROOT_ALIASES:
             metadata = self._get_root_metadata(fresh=True)
             if metadata.get("trashed"):
                 raise FileNotFoundError(
@@ -698,19 +699,11 @@ class GDriveFileSystem(AbstractFileSystem):
                 raise FileExistsError(path)
             return
 
-        generation, mount = self._resolve_mount()
+        resolver = self._resolver()
         parent, name = posixpath.split(base)
-        parent_match, generation = self._resolve_directory(
-            parent, generation, mount, create=create_parents
-        )
-        leaf, _, created = self._match_child(
-            parent_match.folders,
-            base,
-            name,
-            generation,
-            mount,
-            folders_only=True,
-            create=True,
+        parent_match = resolver.directory(parent, create=create_parents)
+        leaf, created = resolver.child(
+            parent_match.folders, base, name, folders_only=True, create=True
         )
         if not leaf.folders or (not exist_ok and not created):
             raise FileExistsError(path)
@@ -720,7 +713,7 @@ class GDriveFileSystem(AbstractFileSystem):
         if base and self._dirs.has_directory(base, self.base):
             return True
         try:
-            if not base and root not in {"root", "appDataFolder"}:
+            if not base and root not in _ROOT_ALIASES:
                 self.info(path)
             else:
                 with _translate_not_found(path):
@@ -732,7 +725,7 @@ class GDriveFileSystem(AbstractFileSystem):
 
     def info(self, path):
         bucket, base = self._split_mounted_path(path)
-        if not base and bucket not in {"root", "appDataFolder"}:
+        if not base and bucket not in _ROOT_ALIASES:
             gdrive_file = self._get_root_metadata(
                 fresh=True, fields=f"driveId,trashed,{_INFO_FIELDS}"
             )
@@ -766,9 +759,7 @@ class GDriveFileSystem(AbstractFileSystem):
         contents = []
         with self._dirs.listing(generation, dir_ids) as listing:
             children = self._list_children(listing, fields=fields)
-            # Release each row as its public entry takes its place in memory.
-            while children:
-                child = children.popleft()
+            for child in _drain(children):
                 name = posixpath.join(root_path, child.name)
                 if child.is_folder:
                     name = name.rstrip("/") + "/"
@@ -795,16 +786,10 @@ class GDriveFileSystem(AbstractFileSystem):
             visited.update(frontier)
             following = {}
             for parent, parent_path in frontier.items():
-                entries = children.pop(parent)
-                # Release each row in Drive order as its result is built.
-                entries.reverse()
-                while entries:
-                    item = entries.pop()
+                for item in _drain(children.pop(parent)):
                     path = posixpath.join(parent_path, item.name)
-                    if item.is_folder:
-                        item_id = item.id
-                        if item_id not in visited:
-                            following[item_id] = path
+                    if item.is_folder and item.id not in visited:
+                        following[item.id] = path
                     yield path, item
             if depth == maxdepth:
                 return
@@ -830,30 +815,20 @@ class GDriveFileSystem(AbstractFileSystem):
         root, base = self._split_mounted_path(path)
         if maxdepth is not None and maxdepth < 1:
             raise ValueError("maxdepth must be at least 1")
-        generation, mount = self._resolve_mount()
-        match, generation = self._resolve_path(
-            base, generation, mount, folders_only=True
-        )
+        resolver = self._resolver()
+        match = resolver.resolve(base, folders_only=True)
         start = posixpath.join(root, base).rstrip("/")
         check_empty_root = False
-        if not base and root not in {"root", "appDataFolder"}:
+        if not base and root not in _ROOT_ALIASES:
             if self._root_metadata.get("mimeType") == FOLDER_MIME_TYPE:
                 check_empty_root = withdirs
             else:
                 try:
-                    metadata = self._get_root_metadata(
-                        fresh=True, fields=f"driveId,trashed,{_INFO_FIELDS}"
-                    )
+                    entry = self.info(start)
                 except FileNotFoundError:
                     return {} if detail else []
-                if metadata.get("trashed"):
-                    return {} if detail else []
-                if metadata["mimeType"] != FOLDER_MIME_TYPE:
-                    return (
-                        {start: _file_entry(start, metadata)}
-                        if detail
-                        else [start]
-                    )
+                if entry["type"] == "file":
+                    return {start: entry} if detail else [start]
         if not match.folders:
             if match.files:
                 file = min(match.files, key=lambda item: item.id)
@@ -865,7 +840,7 @@ class GDriveFileSystem(AbstractFileSystem):
             contents.append(_directory_entry(start) if detail else start)
         fields = _LIST_FIELDS if detail else _NAME_FIELDS
         for name, item in self._walk_folders(
-            start, match.folders, generation, maxdepth, fields
+            start, match.folders, resolver.generation, maxdepth, fields
         ):
             check_empty_root = False
             if withdirs or not item.is_folder:
@@ -1039,14 +1014,15 @@ class GDriveFileSystem(AbstractFileSystem):
         """Remove one empty Drive folder, honoring the trash_only setting."""
         root, base = self._split_mounted_path(path)
         if base:
-            # Walking the target also checks the mount when it is an ancestor.
+            # Check uniqueness on Drive before removing a directory by name.
+            resolver = _PathResolver(self, fresh=True)
             if (
                 self.base
                 and base != self.base
                 and not base.startswith(self.base + "/")
             ):
-                self._resolve_directory(self.base, fresh=True)
-            match, _ = self._resolve_directory(base, fresh=True)
+                resolver.directory(self.base)
+            match = resolver.directory(base)
             if len(match.ids) != 1:
                 raise FileExistsError(
                     errno.EEXIST,
@@ -1055,7 +1031,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 )
             item_id = match.folders[0]
         else:
-            if root in {"root", "appDataFolder"}:
+            if root in _ROOT_ALIASES:
                 raise PermissionError(
                     errno.EPERM, "Cannot remove a Drive root", path
                 )
