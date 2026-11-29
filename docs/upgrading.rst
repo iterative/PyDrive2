@@ -15,9 +15,8 @@ during sign-in and provision the resulting token JSON. See :doc:`oauth`.
 
 The fsspec backend uses a separate default cache for 2.0. Its first
 interactive connection prompts for a login. If you pass an explicit user
-cache path, choose a new path. For DVC remotes that use
-``GDRIVE_CREDENTIALS_DATA`` for a user account, replace its value with the
-newly saved credentials.
+cache path, choose a new path. If you pass user credentials through
+``client_json``, use the newly saved token JSON.
 
 Service accounts use their configured JSON or PKCS12 signing key. Keep the
 key available to the application. Deployments that relied solely on a
