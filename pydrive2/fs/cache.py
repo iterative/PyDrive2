@@ -147,13 +147,14 @@ class DirectoryCache:
             del self.children[parent]
         return ids
 
-    def _unlink(self, item_id):
-        parent, name, _ = self.parents.pop(item_id)
+    def _unlink(self, parent, name, leaving):
         ids = self.children[parent][name]
-        if len(ids) == 1:
+        if len(ids) == len(leaving):
             self._remove_name(parent, name)
         else:
-            self.children[parent][name] = tuple(i for i in ids if i != item_id)
+            self.children[parent][name] = tuple(
+                i for i in ids if i not in leaving
+            )
 
     def _drop_subtrees(self, roots):
         pending = list(roots)
@@ -214,44 +215,42 @@ class DirectoryCache:
             for parent in parents:
                 self._drop_subtrees(self._remove_name(parent, name))
 
-    def removed(self, item_id, paths, *, destination=None):
-        """Discard this ID. Recheck affected names without evicting siblings."""
+    def removed(self, item_id, path):
+        """Discard this folder and recheck any same-name siblings."""
         with self.lock:
             self.generation += 1
-            if item_id in self.parents:
-                self._unlink(item_id)
+            if old := self.parents.get(item_id):
+                self._unlink(old.parent, old.name, (item_id,))
             self._drop_subtrees([item_id])
-            groups = [self._parents_of_path(path) for path in paths]
-            if destination is not None:
-                # A move can resolve its destination by ID even when part of
-                # the path could not be cached.
-                parent, name = destination
-                groups.append(((parent,), name))
-            for parents, name in groups:
-                for parent in parents:
-                    if name in self.children.get(parent, {}):
-                        self.incomplete.add((parent, name))
+            self._recheck_path(path)
 
-    def moved(self, generation, item_id, parent, name):
-        """Relink a known folder while retaining all edges below its ID."""
+    def _recheck_path(self, path):
+        parents, name = self._parents_of_path(path)
+        for parent in parents:
+            if name in self.children.get(parent, {}):
+                self.incomplete.add((parent, name))
+
+    def moved(self, generation, item_id, parent, source, destination):
+        """Relink the folder by ID, keeping its descendants warm."""
+        name = destination.rpartition("/")[2]
         with self.lock:
-            if generation != self.generation or item_id not in self.parents:
-                return False
-            old_parent = self.parents[item_id].parent
-            # A rename leaves the physical parent unchanged.
-            if parent is None:
-                parent = old_parent
-            self._unlink(item_id)
-            edge = (parent, name)
+            old = self.parents.get(item_id)
+            if generation != self.generation or old is None:
+                self.removed(item_id, source)
+                self._recheck_path(destination)
+                # A caller can resolve a physical parent through an uncached path.
+                if name in self.children.get(parent, {}):
+                    self.incomplete.add((parent, name))
+                return
+            self._unlink(old.parent, old.name, (item_id,))
+            parent = old.parent if parent is None else parent
             names = self.children.setdefault(parent, {})
             names[name] = (*names.get(name, ()), item_id)
             self.parents[item_id] = FolderLocation(
                 parent, name, next(self._revisions)
             )
-            # The destination can already contain same-name files or folders.
-            self.incomplete.add(edge)
+            self.incomplete.add((parent, name))
             self.generation += 1
-            return True
 
     def created(self, listing, parent, item_id):
         # The empty name lookup and the folder POST share this listing. A
@@ -312,50 +311,44 @@ class DirectoryCache:
                 del self._pending[listing]
 
     def _observe(self, listing, name):
-        groups = listing.folders
-        # Parents resolved by the caller can disappear while Drive is listing.
-        # Publishing children under detached IDs would create unreachable edges.
-        if any(p != self.root and p not in self.parents for p in groups):
-            groups = {
-                p: names
-                for p, names in groups.items()
-                if p == self.root or p in self.parents
-            }
-            if not groups:
-                listing.generation = None
-                return
-        if not self._relink(groups, listing.revision):
+        # Only publish under parents that are still attached to this root.
+        groups = {
+            parent: names
+            for parent, names in listing.folders.items()
+            if parent == self.root or parent in self.parents
+        }
+        if not groups or not self._relink(groups, listing.revision):
             listing.generation = None
             return
-        retired: list[str] = []
+
+        retired = []
         has_folder = any(groups.values())
         for parent, names in groups.items():
             previous = self.children.get(parent, {})
-            keys = (
-                (name,)
-                if name is not None
-                else dict.fromkeys((*names, *previous))
-            )
-            for key in keys:
+            if name is None:
+                for missing in previous.keys() - names.keys():
+                    retired.extend(self._remove_name(parent, missing))
+            elif has_folder:
+                # An empty sibling matters only when another parent has this folder.
+                names.setdefault(name, [])
+            else:
+                retired.extend(self._remove_name(parent, name))
+
+            for key, matches in names.items():
+                ids = tuple(matches)
                 before = previous.get(key)
-                ids = tuple(names.get(key, ()))
-                edge = (parent, key)
                 if before and before != ids:
                     retired.extend(set(before).difference(ids))
-                # Remember an empty sibling only if this exact name matched
-                # a folder under another queried parent. Never cache misses alone.
-                if ids or (name is not None and has_folder):
-                    self.children.setdefault(parent, {})[key] = ids
-                    location = FolderLocation(parent, key, listing.revision)
-                    for item_id in ids:
-                        self.parents[item_id] = location
-                    self.incomplete.discard(edge)
-                    if edge in listing.files:
-                        self.file_collisions.add(edge)
-                    else:
-                        self.file_collisions.discard(edge)
+                self.children.setdefault(parent, {})[key] = ids
+                location = FolderLocation(parent, key, listing.revision)
+                for item_id in ids:
+                    self.parents[item_id] = location
+                edge = (parent, key)
+                self.incomplete.discard(edge)
+                if edge in listing.files:
+                    self.file_collisions.add(edge)
                 else:
-                    self._remove_name(parent, key)
+                    self.file_collisions.discard(edge)
         self._drop_subtrees(retired)
         # Retired IDs have no reverse entry left to check against an older
         # result. Only reads started before this observation need that barrier.
@@ -376,11 +369,5 @@ class DirectoryCache:
                             return False
                         moved[old.parent, old.name].add(item_id)
         for (parent, name), leaving in moved.items():
-            remaining = tuple(
-                i for i in self.children[parent][name] if i not in leaving
-            )
-            if remaining:
-                self.children[parent][name] = remaining
-            else:
-                self._remove_name(parent, name)
+            self._unlink(parent, name, leaving)
         return True

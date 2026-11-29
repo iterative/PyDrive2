@@ -1,7 +1,9 @@
 import errno
+import gc
 import json
 import re
 import tempfile
+import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from urllib.parse import urlsplit
@@ -288,6 +290,10 @@ def test_find_wide_directory(mock_drive, detail):
             )
         calls = requests[before:]
         assert len(calls) == expected_calls
+        for req in calls:
+            fields = query(req)["fields"][0]
+            assert ("size" in fields) == detail
+            assert ("md5Checksum" in fields) == detail
         batches = [
             re.findall(r"'([^']+)' in parents", query(req)["q"][0])
             for req in calls
@@ -297,6 +303,45 @@ def test_find_wide_directory(mock_drive, detail):
             "root",
             *ids,
         ]
+
+
+@pytest.mark.parametrize("operation", ["ls", "find"])
+def test_listing_a_hash_prefix_releases_file_names_and_ids(
+    mock_drive, operation
+):
+    # Either field alone takes about 1 MiB if retained for every file.
+    page = listing(
+        *(
+            {
+                "id": f"{i:01024x}",
+                "name": f"{i:01024d}",
+                "mimeType": "text/plain",
+            }
+            for i in range(1000)
+        )
+    )
+    drive, requests = mock_drive(listing(folder("ab", "A")), listing(), page)
+    fs = filesystem(drive)
+    fs.ls("root")
+    scan = getattr(fs, operation)
+    assert scan("root/ab") == []
+
+    tracing = tracemalloc.is_tracing()
+    if not tracing:
+        tracemalloc.start()
+    try:
+        gc.collect()
+        before = tracemalloc.get_traced_memory()[0]
+        assert len(scan("root/ab")) == 1000
+        gc.collect()
+        retained = tracemalloc.get_traced_memory()[0] - before
+    finally:
+        if not tracing:
+            tracemalloc.stop()
+
+    assert retained < 256 * 1024
+    assert fs.exists("root/ab")
+    assert len(requests) == 3
 
 
 @pytest.mark.parametrize("operation", ["find", "expand_path"])

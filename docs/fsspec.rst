@@ -74,6 +74,11 @@ client moves, trashes, or deletes a folder, call
 The next lookup checks Drive for all folders with that name, including any
 same-name folder that still exists.
 
+The cache retains folder IDs between calls. For a DVC remote with 256 hash
+prefixes, adding files under those prefixes does not grow the directory
+index. Each ``ls()`` or ``find()`` call builds its result in memory, so its
+peak memory use depends on the number of entries it returns.
+
 Drive queries for directory entries exclude trashed items. For a bare file
 ID, ``exists()`` returns false and ``info()`` raises ``FileNotFoundError``
 when the item is in the trash. Opening or downloading by ID requests the
