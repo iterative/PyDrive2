@@ -293,7 +293,13 @@ reads require credentials, including files shared by link.</p>
 <code class="docutils literal notranslate"><span class="pre">find(path,</span> <span class="pre">detail=True)</span></code> to request metadata. The second positional
 argument specifies traversal depth. Directory names returned by <code class="docutils literal notranslate"><span class="pre">ls()</span></code>
 and <code class="docutils literal notranslate"><span class="pre">info()</span></code> end in a slash. <code class="docutils literal notranslate"><span class="pre">find(withdirs=True)</span></code> returns directory
-paths without a trailing slash, like fsspec’s other traversal methods.</p>
+paths without a trailing slash, like fsspec’s other traversal methods.
+When several Drive items share a path, detailed <code class="docutils literal notranslate"><span class="pre">find()</span></code> reports the
+matching file with the lowest Drive ID. With <code class="docutils literal notranslate"><span class="pre">withdirs=True</span></code>, folders
+also participate in that choice, as they do in <code class="docutils literal notranslate"><span class="pre">info()</span></code>. The search
+visits every matching folder. If a file and a folder both match the
+starting path, the default <code class="docutils literal notranslate"><span class="pre">withdirs=False</span></code> lists only files inside
+the folder.</p>
 <p>Named directory lookups reuse cached Drive IDs. Listing a parent refreshes
 the folders seen under that parent. If a listing discovers a folder under
 a new name, its cached children follow the folder’s Drive ID. If another
@@ -494,7 +500,7 @@ about and manipulating files, refer to fsspec docs on
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=74b49c46"></script>
+</div><script src="../_static/documentation_options.js?v=85718e11"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>
