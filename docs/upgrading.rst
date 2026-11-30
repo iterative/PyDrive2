@@ -30,6 +30,10 @@ The :doc:`fsspec filesystem <fsspec>` now caches folders returned by
 If another client moves or removes a folder, list its parent again or
 call ``fs.invalidate_cache("root/data")`` before checking the old path.
 
+Filesystem listings and path lookups read Drive metadata pages directly.
+If your application intercepts requests through ``GoogleDrive.ListFile()``,
+use the HTTP transport to observe those filesystem requests.
+
 Drive API fields and requests
 -----------------------------
 

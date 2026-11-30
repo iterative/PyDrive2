@@ -35,7 +35,9 @@ class FolderListing:
         if not self.complete:
             return
         for child in children:
-            if child.parent is None or child.ambiguous:
+            if child.parent is None or (
+                child.ambiguous and (child.is_folder or len(self.folders) > 1)
+            ):
                 self.complete = False
                 return
             if child.is_folder:
@@ -254,7 +256,16 @@ class DirectoryCache:
         name = destination.rpartition("/")[2]
         with self.lock:
             old = self.parents.get(item_id)
-            if generation != self.generation or old is None:
+            if parent is None and old is not None:
+                parent = old.parent
+            if (
+                generation != self.generation
+                or old is None
+                or (
+                    parent != old.parent
+                    and not self._rooted_moves({item_id: parent})
+                )
+            ):
                 self.removed(item_id, source)
                 self._recheck_path(destination)
                 # A caller can resolve a physical parent through an uncached path.
@@ -262,7 +273,6 @@ class DirectoryCache:
                     self._recheck_name(parent, name)
                 return
             self._unlink(old.parent, old.name, (item_id,))
-            parent = old.parent if parent is None else parent
             names = self.children.setdefault(parent, {})
             names[name] = (*names.get(name, ()), item_id)
             self.parents[item_id] = FolderLocation(
@@ -367,20 +377,45 @@ class DirectoryCache:
             if retired or older.overlaps(groups, name):
                 older.generation = None
 
+    def _rooted_moves(self, moves):
+        """Check proposed parent changes together, following each link once."""
+        rooted = {self.root}
+        for folder in moves:
+            path = set()
+            while folder not in rooted:
+                if folder in path:
+                    return False
+                path.add(folder)
+                if folder in moves:
+                    folder = moves[folder]
+                elif location := self.parents.get(folder):
+                    folder = location.parent
+                else:
+                    return False
+            rooted.update(path)
+        return self.root not in moves
+
     def _relink(self, groups, revision):
         # Unlink moved IDs before pruning absent names. Their children stay
         # attached to the same ID even when an ancestor changes name or parent.
         moved = defaultdict(set)
+        new_parents = {}
         for parent, names in groups.items():
             for name, ids in names.items():
                 for item_id in ids:
                     old = self.parents.get(item_id)
+                    if item_id == self.root or (old and old.parent != parent):
+                        new_parents[item_id] = parent
                     if old is not None and (
                         old.parent != parent or old.name != name
                     ):
                         if old.revision > revision:
                             return False
                         moved[old.parent, old.name].add(item_id)
+        if new_parents and not self._rooted_moves(new_parents):
+            # A partial view of an external move can put a folder below itself.
+            self.invalidate("")
+            return False
         for (parent, name), leaving in moved.items():
             self._unlink(parent, name, leaving)
         return True

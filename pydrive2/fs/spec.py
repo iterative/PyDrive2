@@ -193,19 +193,33 @@ def _directory_entry(name):
     return {"name": name, "type": "directory", "size": 0}
 
 
+@dataclass
+class _FileEntry:
+    """Instance dictionaries share their keys across a detailed listing."""
+
+    name: str
+    type: str
+    size: int | None
+    checksum: str | None
+
+
 def _regular_file_entry(name, size, checksum):
-    return {
-        "name": name,
-        "type": "file",
-        "size": int(size) if size is not None else None,
-        "checksum": checksum,
-    }
+    return vars(
+        _FileEntry(
+            name, "file", int(size) if size is not None else None, checksum
+        )
+    )
 
 
-def _file_entry(name, item):
+def _file_entry(name, item, detail=True):
     if item["mimeType"] == FOLDER_MIME_TYPE:
-        return _directory_entry(name.rstrip("/") + "/")
-    return _regular_file_entry(name, item.get("size"), item.get("md5Checksum"))
+        name = name.rstrip("/") + "/"
+        return _directory_entry(name) if detail else name
+    if detail:
+        return _regular_file_entry(
+            name, item.get("size"), item.get("md5Checksum")
+        )
+    return name
 
 
 def _quote_query_value(value):
@@ -612,7 +626,7 @@ class GDriveFileSystem(AbstractFileSystem):
                         rows.pop(file_id, None)
 
         listing.observe(rows.values())
-        return list(rows.values())
+        return rows.values()
 
     def _locate_children(self, parents, missing, rows, fields):
         """Place rows with hidden parent IDs using Drive's parent query."""
@@ -756,15 +770,47 @@ class GDriveFileSystem(AbstractFileSystem):
 
         root_path = posixpath.join(bucket, base)
         fields = _LIST_FIELDS if detail else _NAME_FIELDS
-        contents = []
+        if len(dir_ids) == 1:
+            with self._dirs.listing(generation, dir_ids) as listing:
+                entries = self._ls_folder(
+                    listing, dir_ids[0], root_path, fields, detail
+                )
+            return list(entries)
+
         with self._dirs.listing(generation, dir_ids) as listing:
-            children = self._list_children(listing, fields=fields)
-            for child in _drain(children):
-                name = posixpath.join(root_path, child.name)
-                if child.is_folder:
-                    name = name.rstrip("/") + "/"
-                contents.append(child.entry(name, detail))
+            children = list(self._list_children(listing, fields=fields))
+        contents = []
+        for child in _drain(children):
+            name = posixpath.join(root_path, child.name)
+            if child.is_folder:
+                name = name.rstrip("/") + "/"
+            contents.append(child.entry(name, detail))
         return contents
+
+    def _ls_folder(self, listing, parent, path, fields, detail):
+        """Build results as pages arrive. Only folders need cache metadata."""
+        entries = {}
+        folders = {}
+        for item in self._query_children([parent], fields=fields):
+            item_id = item["id"]
+            name = posixpath.join(path, item["name"])
+            entries[item_id] = _file_entry(name, item, detail)
+            if item["mimeType"] == FOLDER_MIME_TYPE:
+                folders[item_id] = _ListedChild.from_drive(parent, item)
+            else:
+                folders.pop(item_id, None)
+
+        listing.observe(folders.values())
+        if folders and listing.complete:
+            names = {
+                posixpath.join(path, name): name
+                for name in listing.folders[parent]
+            }
+            for item_id, entry in entries.items():
+                file_path = entry["name"] if detail else entry
+                if file_path in names and item_id not in folders:
+                    listing.files.add((parent, names[file_path]))
+        return entries.values()
 
     def _walk_folders(self, start, start_ids, generation, maxdepth, fields):
         frontier = dict.fromkeys(start_ids, start)
@@ -953,6 +999,15 @@ class GDriveFileSystem(AbstractFileSystem):
                 super().invalidate_cache(path1)
                 super().invalidate_cache(destination)
         else:
+            if destination_parent is None:
+                destination_parent = next(
+                    (
+                        item.parent
+                        for item in match.files
+                        if item.id == file1_id and not item.ambiguous
+                    ),
+                    None,
+                )
             self._dirs.file_added(
                 destination_parent, dst_name, parent_path=parent_path
             )

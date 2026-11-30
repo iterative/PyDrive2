@@ -1022,6 +1022,45 @@ def test_renamed_duplicate_keeps_each_parents_children_warm(mock_drive):
     ]
 
 
+@pytest.mark.parametrize("is_folder", [True, False], ids=["folder", "file"])
+def test_rename_rechecks_destination_after_parent_is_renamed(
+    mock_drive, is_folder
+):
+    parent = folder("parent", "P")
+    renamed_parent = dict(parent, name="renamed")
+    source = folder("before", "A")
+    if not is_folder:
+        source["mimeType"] = "text/plain"
+    renamed = dict(source, name="after")
+    sibling = folder("after", "Z")
+
+    def rename_parent(request):
+        if request[1] == "PATCH" and urlsplit(request[0]).path.endswith("/A"):
+            fs.mv("root/parent", "root/renamed")
+            fs.ls("root/renamed")
+
+    drive, requests = mock_drive(
+        listing(parent),
+        listing(),
+        listing(source),
+        listing(),
+        response(renamed_parent),
+        listing(renamed_parent),
+        listing(source, sibling),
+        response(renamed),
+        listing(sibling, renamed),
+        response(renamed),
+        on_request=rename_parent,
+    )
+    fs = filesystem(drive)
+    fs.mv("root/parent/before", "root/parent/after")
+    fs.info("root/renamed/after")
+    assert query(requests[-2])["q"] == [
+        "('P' in parents) and trashed=false and name='after'"
+    ]
+    assert urlsplit(requests[-1][0]).path.endswith("/files/A")
+
+
 def test_file_rename_rechecks_folder_discovered_during_the_move(mock_drive):
     def list_destination(request):
         if request[1] == "PATCH":
@@ -1294,6 +1333,22 @@ def test_find_matches_legacy_parent_before_assuming_root(mock_drive):
     assert fs.find("root") == ["root/sub/child"]
 
 
+def test_ls_warms_folders_alongside_a_shared_file(mock_drive):
+    sibling = folder("item", "Z")
+    shared = dict(WRITTEN_FILE, parents=["root", "another-parent"])
+    drive, requests = mock_drive(
+        listing(shared, sibling, folder("child", "C")),
+        listing(sibling, shared),
+        response(shared),
+    )
+    fs = filesystem(drive)
+    assert fs.ls("root") == ["root/item", "root/item/", "root/child/"]
+    assert fs.exists("root/child")
+    assert len(requests) == 1
+    assert fs.info("root/item")["type"] == "file"
+    assert urlsplit(requests[-1][0]).path.endswith("/files/A")
+
+
 def test_ambiguous_parent_row_cannot_hide_a_file_at_the_root_alias(mock_drive):
     sub = dict(folder("sub", "P"), parents=["canonical-root"])
     directory = dict(folder("item", "Z"), parents=["canonical-root"])
@@ -1399,6 +1454,72 @@ def test_move_rechecks_the_physical_destination_when_its_path_was_uncached(
     assert query(requests[-2])["q"] == [
         "('T' in parents) and trashed=false and name='x'"
     ]
+
+
+def test_invalidate_after_move_to_a_folder_with_hidden_parent(mock_drive):
+    parents = listing(folder("dup", "P"), folder("dup", "R"))
+    target = folder("q", "Q")
+    moved = folder("t", "T")
+    drive, requests = mock_drive(
+        listing(moved),
+        listing(folder("x", "X")),
+        parents,
+        listing(target),
+        listing(target),
+        response({"parents": ["root"]}),
+        response(moved),
+        parents,
+        listing(dict(target, parents=["P"])),
+        listing(moved),
+        listing(),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/t/x")
+    fs.mv("root/t", "root/dup/q")
+    # Another client deletes x before this branch is rediscovered.
+    fs.invalidate_cache("root/dup")
+    assert fs.exists("root/dup/q/t")
+    assert not fs.exists("root/dup/q/t/x")
+    assert query(requests[-1])["q"] == [
+        "('T' in parents) and trashed=false and name='x'"
+    ]
+
+
+def test_listing_after_parent_and_child_swap_places(mock_drive):
+    a, b = folder("a", "A"), folder("b", "B")
+    drive, requests = mock_drive(
+        listing(a),
+        listing(b, folder("gone", "X")),
+        listing(a),  # Drive now has root/b/a and has removed gone.
+        listing(b),
+        listing(a),
+        listing(),
+    )
+    fs = filesystem(drive)
+    fs.ls("root/a")
+    assert fs.ls("root/a/b") == ["root/a/b/a/"]
+    fs.invalidate_cache("root/a")
+    assert fs.ls("root/b") == ["root/b/a/"]
+    assert not fs.exists("root/b/a/gone")
+    assert query(requests[-1])["q"] == [
+        "('A' in parents) and trashed=false and name='gone'"
+    ]
+
+
+def test_find_keeps_folders_warm_after_observing_both_sides_of_a_move(
+    mock_drive,
+):
+    a, b = folder("a", "A"), folder("b", "B")
+    drive, requests = mock_drive(
+        listing(a),
+        listing(b),
+        listing(dict(a, parents=["B"]), dict(b, parents=["root"])),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/a/b")
+    assert fs.find("root", withdirs=True) == ["root", "root/b", "root/b/a"]
+    assert fs.exists("root/b/a")
+    assert len(requests) == 3
 
 
 def test_move_into_a_folder_that_shares_its_name_with_a_file(mock_drive):
