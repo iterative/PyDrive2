@@ -350,6 +350,31 @@ def test_listing_a_hash_prefix_releases_file_names_and_ids(
     assert len(requests) == 3
 
 
+def test_ls_releases_file_ids_between_pages(mock_drive, live_heap_bytes):
+    pages = []
+    for page in range(3):
+        items = [
+            {"id": f"{i:08192x}", "name": str(i), "mimeType": "text/plain"}
+            for i in range(page * 128, (page + 1) * 128)
+        ]
+        data = {"files": items}
+        if page < 2:
+            data["nextPageToken"] = str(page + 1)
+        pages.append(response(data))
+
+    samples = []
+
+    def measure(request):
+        if "pageToken" in query(request):
+            samples.append(live_heap_bytes())
+
+    drive, _ = mock_drive(*pages, on_request=measure)
+    assert len(filesystem(drive).ls("root")) == 384
+    first, second = samples
+    # Retaining another page of IDs would add 1 MiB.
+    assert second - first < 512 * 1024
+
+
 @pytest.mark.parametrize("operation", ["remove", "rename"])
 def test_folder_mutations_release_old_names_under_duplicate_parents(
     mock_drive, live_heap_bytes, operation
@@ -530,6 +555,65 @@ def test_ls_queries_each_duplicate_folder_once_in_batches(mock_drive, count):
     ] == batches
 
 
+@pytest.mark.parametrize("warmup", ["ls", "find"])
+def test_listed_duplicate_parents_reuse_their_child_folders(
+    mock_drive, warmup
+):
+    sub = dict(folder("sub", "S"), parents=["left"])
+    file = {
+        "name": "sub",
+        "id": "F",
+        "mimeType": "text/plain",
+        "parents": ["right"],
+    }
+    page = listing(sub, file)
+    drive, requests = mock_drive(
+        listing(folder("dup", "left"), folder("dup", "right")),
+        page,
+        listing(),
+        page,
+        listing(),
+        page,
+        response(file),
+    )
+    fs = filesystem(drive)
+    for _ in range(2):
+        if warmup == "ls":
+            fs.ls("root/dup")
+        else:
+            fs.find("root/dup", maxdepth=1)
+        before = len(requests)
+        assert fs.ls("root/dup/sub") == []
+        (children,) = requests[before:]
+        assert query(children)["q"] == ["('S' in parents) and trashed=false"]
+
+    assert fs.info("root/dup/sub")["type"] == "file"
+    assert "name='sub'" in query(requests[-2])["q"][0]
+    assert urlsplit(requests[-1][0]).path.endswith("/files/F")
+
+
+def test_incomplete_relisting_rechecks_children_of_duplicate_parents(
+    mock_drive,
+):
+    first = dict(folder("sub", "S"), parents=["left"])
+    second = folder("sub", "T")
+    drive, requests = mock_drive(
+        listing(folder("dup", "left"), folder("dup", "right")),
+        listing(first),
+        listing(first, second),  # Drive hides the second folder's parent.
+        listing(first, dict(second, parents=["right"])),
+        listing(),
+    )
+    fs = filesystem(drive)
+    fs.ls("root/dup")
+    fs.ls("root/dup")
+    assert fs.ls("root/dup/sub") == []
+    assert "name='sub'" in query(requests[-2])["q"][0]
+    assert query(requests[-1])["q"] == [
+        "('S' in parents or 'T' in parents) and trashed=false"
+    ]
+
+
 def test_ls_missing_folder_only_queries_its_name(mock_drive):
     drive, requests = mock_drive(listing())
     with pytest.raises(FileNotFoundError) as exc:
@@ -580,23 +664,33 @@ def test_ls_stops_before_the_next_batch_if_a_page_is_incomplete(mock_drive):
 @pytest.mark.parametrize(
     ("detail", "fields", "expected"),
     [
-        (False, "id,name,parents,mimeType", ["root/final", "root/final/"]),
+        (
+            False,
+            "id,name,parents,mimeType",
+            ["root/initial", "root/final/", "root/final"],
+        ),
         (
             True,
             "id,name,parents,mimeType,size,md5Checksum",
             [
+                {
+                    "name": "root/initial",
+                    "type": "file",
+                    "size": 1,
+                    "checksum": "old",
+                },
+                {"name": "root/final/", "type": "directory", "size": 0},
                 {
                     "name": "root/final",
                     "type": "file",
                     "size": 2,
                     "checksum": "new",
                 },
-                {"name": "root/final/", "type": "directory", "size": 0},
             ],
         ),
     ],
 )
-def test_ls_requests_only_needed_fields_and_uses_the_latest_page(
+def test_ls_requests_only_needed_fields_and_returns_rows_in_page_order(
     mock_drive, detail, fields, expected
 ):
     file = {
@@ -2975,6 +3069,22 @@ def test_missing_mount_discards_cached_children(
         fs.makedirs("FolderID/sub", exist_ok=True)
     assert len(requests) == 4
     assert all("q" not in query(req) for req in requests[2:])
+
+
+def test_exists_rechecks_a_removed_mount_before_using_a_cached_folder(
+    mock_drive,
+):
+    drive, requests = mock_drive(
+        listing(folder("mount", "M")),
+        listing(folder("other", "O")),
+        response({"trashed": True}),
+        listing(),
+    )
+    fs = filesystem(drive, "root/mount")
+    assert fs.exists("root/other")
+    fs.rm_file("root/mount")
+    assert not fs.exists("root/other")
+    assert "name='mount'" in query(requests[-1])["q"][0]
 
 
 def test_makedirs_after_trashing_and_restoring_the_mount(mock_drive):

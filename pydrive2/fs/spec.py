@@ -772,10 +772,9 @@ class GDriveFileSystem(AbstractFileSystem):
         fields = _LIST_FIELDS if detail else _NAME_FIELDS
         if len(dir_ids) == 1:
             with self._dirs.listing(generation, dir_ids) as listing:
-                entries = self._ls_folder(
+                return self._ls_folder(
                     listing, dir_ids[0], root_path, fields, detail
                 )
-            return list(entries)
 
         with self._dirs.listing(generation, dir_ids) as listing:
             children = list(self._list_children(listing, fields=fields))
@@ -789,16 +788,15 @@ class GDriveFileSystem(AbstractFileSystem):
 
     def _ls_folder(self, listing, parent, path, fields, detail):
         """Build results as pages arrive. Only folders need cache metadata."""
-        entries = {}
+        entries = []
         folders = {}
         for item in self._query_children([parent], fields=fields):
-            item_id = item["id"]
             name = posixpath.join(path, item["name"])
-            entries[item_id] = _file_entry(name, item, detail)
+            entries.append(_file_entry(name, item, detail))
             if item["mimeType"] == FOLDER_MIME_TYPE:
-                folders[item_id] = _ListedChild.from_drive(parent, item)
-            else:
-                folders.pop(item_id, None)
+                folders[item["id"]] = _ListedChild.from_drive(parent, item)
+            elif folders:
+                folders.pop(item["id"], None)
 
         listing.observe(folders.values())
         if folders and listing.complete:
@@ -806,11 +804,11 @@ class GDriveFileSystem(AbstractFileSystem):
                 posixpath.join(path, name): name
                 for name in listing.folders[parent]
             }
-            for item_id, entry in entries.items():
+            for entry in entries:
                 file_path = entry["name"] if detail else entry
-                if file_path in names and item_id not in folders:
+                if file_path in names:
                     listing.files.add((parent, names[file_path]))
-        return entries.values()
+        return entries
 
     def _walk_folders(self, start, start_ids, generation, maxdepth, fields):
         frontier = dict.fromkeys(start_ids, start)

@@ -73,6 +73,8 @@ class DirectoryCache:
         # Publication compares overlapping reads in their start order.
         self._pending: dict[FolderListing, None] = {}
         self.children: dict[str, dict[str, tuple[str, ...]]] = {}
+        # A full listing accounts for absent folder names under this parent.
+        self._listed_parents: set[str] = set()
         # Each child records its parent/name and the revision that placed it.
         self.parents: dict[str, FolderLocation] = {}
         # A mutation can leave the set of matching folders uncertain.
@@ -85,6 +87,8 @@ class DirectoryCache:
         result: list[str] = []
         for parent in parents:
             ids = self.children.get(parent, {}).get(name)
+            if ids is None and folders_only and parent in self._listed_parents:
+                continue
             edge = (parent, name)
             if (
                 ids is None
@@ -166,6 +170,7 @@ class DirectoryCache:
         while pending:
             parent = pending.pop()
             self.parents.pop(parent, None)
+            self._listed_parents.discard(parent)
             for name, ids in self.children.pop(parent, {}).items():
                 self.incomplete.discard((parent, name))
                 self.file_collisions.discard((parent, name))
@@ -212,12 +217,14 @@ class DirectoryCache:
             self.generation += 1
             if not path:
                 self.children.clear()
+                self._listed_parents.clear()
                 self.parents.clear()
                 self.incomplete.clear()
                 self.file_collisions.clear()
                 return
             parents, name = self._parents_of_path(path)
             for parent in parents:
+                self._listed_parents.discard(parent)
                 self._drop_subtrees(self._remove_name(parent, name))
 
     def removed(self, item_id, path):
@@ -235,6 +242,7 @@ class DirectoryCache:
         if self.children.get(parent, {}).get(name):
             self.incomplete.add((parent, name))
         else:
+            self._listed_parents.discard(parent)
             self._remove_name(parent, name)
 
     def _recheck_path(self, path):
@@ -291,6 +299,7 @@ class DirectoryCache:
             )
             if listing.generation != self.generation:
                 self._recheck_name(parent, listing.name)
+            self._listed_parents.discard(parent)
             listing.folders[parent][listing.name] = [item_id]
 
     def _invalidate_pending_reads(self, parents, name, *, keep=None):
@@ -322,8 +331,11 @@ class DirectoryCache:
         try:
             yield listing
             with self.lock:
-                if listing.complete and listing.generation == self.generation:
-                    self._publish(listing)
+                if listing.generation == self.generation:
+                    if listing.complete:
+                        self._publish(listing)
+                    else:
+                        self._listed_parents.difference_update(listing.folders)
         finally:
             with self.lock:
                 del self._pending[listing]
@@ -345,6 +357,7 @@ class DirectoryCache:
         for parent, names in groups.items():
             previous = self.children.get(parent, {})
             if name is None:
+                self._listed_parents.add(parent)
                 for missing in previous.keys() - names.keys():
                     retired.extend(self._remove_name(parent, missing))
             elif has_folder:

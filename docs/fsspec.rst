@@ -195,6 +195,9 @@ repeated lookups. After an external move or deletion, use
 ``fs.invalidate_cache(path)`` for the affected path or
 ``fs.invalidate_cache()`` to clear the whole cache.
 
+When listing a single Drive folder, ``ls()`` returns entries in page order.
+A file renamed during pagination can appear under both names.
+
 For sequential reads, pass a positive ``block_size`` to ``fs.open()`` to set
 the Drive download request size in bytes. A writer buffers data locally,
 using a temporary file for larger uploads. Calling ``flush()`` flushes the
