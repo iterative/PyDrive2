@@ -66,10 +66,17 @@ argument specifies traversal depth. Directory names returned by ``ls()``
 and ``info()`` end in a slash. ``find(withdirs=True)`` returns directory
 paths without a trailing slash, like fsspec's other traversal methods.
 
-Named directory lookups reuse cached Drive IDs. If another client moves,
-trashes, or deletes a folder, call ``fs.invalidate_cache("root/empty")``
-before looking up its old path again. The next lookup checks Drive for all
-folders with that name, including any same-name folder that still exists.
+Named directory lookups reuse cached Drive IDs. Listing a parent refreshes
+the folders seen under that parent. If a listing discovers a folder under
+a new name, its cached children follow the folder's Drive ID. If another
+client moves, trashes, or deletes a folder, call
+``fs.invalidate_cache("root/empty")`` before looking up its old path again.
+The next lookup checks Drive for all folders with that name, including any
+same-name folder that still exists.
+
+Only folder IDs are cached between calls. Both ``ls()`` and ``find()``
+build their results in memory, so larger listings use more memory during
+the call.
 
 Drive queries for directory entries exclude trashed items. For a bare file
 ID, ``exists()`` returns false and ``info()`` raises ``FileNotFoundError``
@@ -187,6 +194,9 @@ existing directory. The filesystem caches directory IDs to speed up
 repeated lookups. After an external move or deletion, use
 ``fs.invalidate_cache(path)`` for the affected path or
 ``fs.invalidate_cache()`` to clear the whole cache.
+
+When listing a single Drive folder, ``ls()`` returns entries in page order.
+A file renamed during pagination can appear under both names.
 
 For sequential reads, pass a positive ``block_size`` to ``fs.open()`` to set
 the Drive download request size in bytes. A writer buffers data locally,

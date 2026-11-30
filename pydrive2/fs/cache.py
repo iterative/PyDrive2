@@ -1,0 +1,434 @@
+"""Directory edges learned from Drive queries, scoped to one filesystem."""
+
+from collections import defaultdict
+from contextlib import contextmanager
+from itertools import count
+from threading import RLock
+from typing import NamedTuple
+
+
+class FolderLocation(NamedTuple):
+    parent: str
+    name: str
+    revision: int
+
+
+class FolderListing:
+    """Accumulate one logical listing across all pages and parent batches."""
+
+    def __init__(self, parents, name, generation, revision):
+        self.revision = revision
+        self.name = name
+        self.generation = generation
+        self.folders: dict[str, dict[str, list[str]]] = {
+            p: {} for p in parents
+        }
+        self.files: set[tuple[str, str]] = set()
+        self.complete = True
+
+    def overlaps(self, parents, name):
+        return (
+            name is None or self.name is None or self.name == name
+        ) and not self.folders.keys().isdisjoint(parents)
+
+    def observe(self, children):
+        if not self.complete:
+            return
+        for child in children:
+            if child.parent is None or (
+                child.ambiguous and (child.is_folder or len(self.folders) > 1)
+            ):
+                self.complete = False
+                return
+            if child.is_folder:
+                self.folders[child.parent].setdefault(child.name, []).append(
+                    child.id
+                )
+
+        if not any(self.folders.values()):
+            return
+
+        # A named lookup can find a folder under another same-name parent.
+        # For a full listing only names shared within one parent can collide.
+        for child in children:
+            if not child.is_folder and (
+                self.name is not None
+                or child.name in self.folders[child.parent]
+            ):
+                self.files.add((child.parent, child.name))
+
+
+class DirectoryCache:
+    """Keep children attached to Drive IDs across moves.
+
+    Mutations can invalidate an operation's generation. Reads are ordered by
+    when each listing started, including when an ID appears under a new name.
+    """
+
+    def __init__(self, root: str):
+        self.root = root
+        self.lock = RLock()
+        self.generation = 0
+        self._revisions = count()
+        # Publication compares overlapping reads in their start order.
+        self._pending: dict[FolderListing, None] = {}
+        self.children: dict[str, dict[str, tuple[str, ...]]] = {}
+        # A full listing accounts for absent folder names under this parent.
+        self._listed_parents: set[str] = set()
+        # Each child records its parent/name and the revision that placed it.
+        self.parents: dict[str, FolderLocation] = {}
+        # A mutation can leave the set of matching folders uncertain.
+        self.incomplete: set[tuple[str, str]] = set()
+
+        # A file with this name matters only when selecting the final item ID.
+        self.file_collisions: set[tuple[str, str]] = set()
+
+    def _folders(self, parents, name, *, folders_only):
+        result: list[str] = []
+        for parent in parents:
+            ids = self.children.get(parent, {}).get(name)
+            if ids is None and folders_only and parent in self._listed_parents:
+                continue
+            edge = (parent, name)
+            if (
+                ids is None
+                or edge in self.incomplete
+                or (not folders_only and edge in self.file_collisions)
+            ):
+                return None
+            result.extend(ids)
+        return result or None
+
+    def lookup(self, parents, name, generation, *, folders_only):
+        with self.lock:
+            if generation == self.generation:
+                return self._folders(parents, name, folders_only=folders_only)
+            return None
+
+    def prefix(self, path, generation, *, folders_only=False):
+        parts = path.split("/") if path else []
+        folders = [self.root]
+        with self.lock:
+            if generation != self.generation:
+                return "", folders, parts
+            for i, name in enumerate(parts):
+                found = self._folders(
+                    folders,
+                    name,
+                    folders_only=folders_only or i < len(parts) - 1,
+                )
+                if not found:
+                    return "/".join(parts[:i]), folders, parts[i:]
+                folders = found
+        return path, folders, []
+
+    def contains(self, path, generation):
+        return not self.prefix(path, generation, folders_only=True)[2]
+
+    def warm_parents(self, roots, maxdepth, generation):
+        """Include only parents whose contents can contribute to this walk."""
+        with self.lock:
+            parents = dict.fromkeys(roots)
+            if generation != self.generation:
+                return parents
+            frontier = list(parents)
+            depth = 1
+            while frontier and (maxdepth is None or depth < maxdepth):
+                following = []
+                for parent in frontier:
+                    for ids in self.children.get(parent, {}).values():
+                        for child in ids:
+                            if child not in parents:
+                                parents[child] = None
+                                following.append(child)
+                frontier = following
+                depth += 1
+            return parents
+
+    def _remove_name(self, parent, name):
+        self.incomplete.discard((parent, name))
+        self.file_collisions.discard((parent, name))
+        names = self.children.get(parent)
+        if not names:
+            return ()
+        ids = names.pop(name, ())
+        if not names:
+            del self.children[parent]
+        return ids
+
+    def _unlink(self, parent, name, leaving):
+        ids = self.children[parent][name]
+        if len(ids) == len(leaving):
+            self._remove_name(parent, name)
+        else:
+            self.children[parent][name] = tuple(
+                i for i in ids if i not in leaving
+            )
+
+    def _drop_subtrees(self, roots):
+        pending = list(roots)
+        while pending:
+            parent = pending.pop()
+            self.parents.pop(parent, None)
+            self._listed_parents.discard(parent)
+            for name, ids in self.children.pop(parent, {}).items():
+                self.incomplete.discard((parent, name))
+                self.file_collisions.discard((parent, name))
+                pending.extend(ids)
+
+    def _known_folder_ids(self, path, *, verified=False) -> tuple[str, ...]:
+        ids: tuple[str, ...] = (self.root,)
+        for part in path.split("/") if path else ():
+            if len(ids) == 1:
+                if verified and (ids[0], part) in self.incomplete:
+                    return ()
+                ids = self.children.get(ids[0], {}).get(part, ())
+            else:
+                ids = tuple(
+                    child
+                    for parent in ids
+                    if not verified or (parent, part) not in self.incomplete
+                    for child in self.children.get(parent, {}).get(part, ())
+                )
+            if not ids:
+                break
+        return ids
+
+    def has_directory(self, path, mount):
+        # One known folder suffices for exists and makedirs. Operations that
+        # select a specific Drive ID must resolve all same-name matches.
+        with self.lock:
+            if mount and not self._known_folder_ids(mount, verified=True):
+                return False
+            parent_path, _, name = path.rpartition("/")
+            parents = self._known_folder_ids(parent_path, verified=True)
+            return any(
+                (parent, name) not in self.incomplete
+                and self.children.get(parent, {}).get(name)
+                for parent in parents
+            )
+
+    def _parents_of_path(self, path):
+        parent, _, name = path.rpartition("/")
+        return self._known_folder_ids(parent), name
+
+    def invalidate(self, path):
+        with self.lock:
+            self.generation += 1
+            if not path:
+                self.children.clear()
+                self._listed_parents.clear()
+                self.parents.clear()
+                self.incomplete.clear()
+                self.file_collisions.clear()
+                return
+            parents, name = self._parents_of_path(path)
+            for parent in parents:
+                self._listed_parents.discard(parent)
+                self._drop_subtrees(self._remove_name(parent, name))
+
+    def removed(self, item_id, path):
+        """Discard this folder and recheck any same-name siblings."""
+        with self.lock:
+            self.generation += 1
+            if old := self.parents.get(item_id):
+                self._unlink(old.parent, old.name, (item_id,))
+            self._drop_subtrees([item_id])
+            self._recheck_path(path)
+
+    def _recheck_name(self, parent, name):
+        # An uncertain empty match tells us nothing. A surviving folder still
+        # anchors its cached descendants while Drive rechecks its siblings.
+        if self.children.get(parent, {}).get(name):
+            self.incomplete.add((parent, name))
+        else:
+            self._listed_parents.discard(parent)
+            self._remove_name(parent, name)
+
+    def _recheck_path(self, path):
+        parents, name = self._parents_of_path(path)
+        for parent in parents:
+            self._recheck_name(parent, name)
+
+    def _discard_empty_siblings(self, path):
+        """An empty sibling is useful only while another parent has this folder."""
+        parents, name = self._parents_of_path(path)
+        if len(parents) > 1 and not any(
+            self.children.get(parent, {}).get(name) for parent in parents
+        ):
+            for parent in parents:
+                self._remove_name(parent, name)
+
+    def moved(self, generation, item_id, parent, source, destination):
+        """Relink the folder by ID, keeping its descendants warm."""
+        name = destination.rpartition("/")[2]
+        with self.lock:
+            old = self.parents.get(item_id)
+            if parent is None and old is not None:
+                parent = old.parent
+            if (
+                generation != self.generation
+                or old is None
+                or (
+                    parent != old.parent
+                    and not self._rooted_moves({item_id: parent})
+                )
+            ):
+                self.removed(item_id, source)
+                self._recheck_path(destination)
+                # A caller can resolve a physical parent through an uncached path.
+                if parent is not None:
+                    self._recheck_name(parent, name)
+                return
+            self._unlink(old.parent, old.name, (item_id,))
+            names = self.children.setdefault(parent, {})
+            names[name] = (*names.get(name, ()), item_id)
+            self.parents[item_id] = FolderLocation(
+                parent, name, next(self._revisions)
+            )
+            self.incomplete.add((parent, name))
+            self._discard_empty_siblings(source)
+            self.generation += 1
+
+    def created(self, listing, parent, item_id):
+        # The empty name lookup and the folder POST share this listing. A
+        # concurrent file write can supersede it until the POST has finished.
+        with self.lock:
+            self._invalidate_pending_reads(
+                (parent,), listing.name, keep=listing
+            )
+            if listing.generation != self.generation:
+                self._recheck_name(parent, listing.name)
+            self._listed_parents.discard(parent)
+            listing.folders[parent][listing.name] = [item_id]
+
+    def _invalidate_pending_reads(self, parents, name, *, keep=None):
+        for pending in self._pending:
+            if pending is not keep and pending.overlaps(parents, name):
+                pending.generation = None
+
+    def file_added(self, parent_id, name, *, parent_path=None):
+        with self.lock:
+            # A rename can leave the physical parent unchanged without ever
+            # requesting its ID. Recheck the name under each possible parent.
+            parents = (
+                self._known_folder_ids(parent_path)
+                if parent_id is None
+                else (parent_id,)
+            )
+            self._invalidate_pending_reads(parents, name)
+            for parent in parents:
+                if name in self.children.get(parent, {}):
+                    self.file_collisions.add((parent, name))
+
+    @contextmanager
+    def listing(self, generation, parents, *, name=None):
+        with self.lock:
+            listing = FolderListing(
+                parents, name, generation, next(self._revisions)
+            )
+            self._pending[listing] = None
+        try:
+            yield listing
+            with self.lock:
+                if listing.generation == self.generation:
+                    if listing.complete:
+                        self._publish(listing)
+                    else:
+                        self._listed_parents.difference_update(listing.folders)
+        finally:
+            with self.lock:
+                del self._pending[listing]
+
+    def _publish(self, listing):
+        name = listing.name
+        # Only publish under parents that are still attached to this root.
+        groups = {
+            parent: names
+            for parent, names in listing.folders.items()
+            if parent == self.root or parent in self.parents
+        }
+        if not groups or not self._relink(groups, listing.revision):
+            listing.generation = None
+            return
+
+        retired = []
+        has_folder = any(groups.values())
+        for parent, names in groups.items():
+            previous = self.children.get(parent, {})
+            if name is None:
+                self._listed_parents.add(parent)
+                for missing in previous.keys() - names.keys():
+                    retired.extend(self._remove_name(parent, missing))
+            elif has_folder:
+                # An empty sibling matters only when another parent has this folder.
+                names.setdefault(name, [])
+            else:
+                retired.extend(self._remove_name(parent, name))
+
+            for key, matches in names.items():
+                ids = tuple(matches)
+                before = previous.get(key)
+                if before and before != ids:
+                    retired.extend(set(before).difference(ids))
+                self.children.setdefault(parent, {})[key] = ids
+                location = FolderLocation(parent, key, listing.revision)
+                for item_id in ids:
+                    self.parents[item_id] = location
+                edge = (parent, key)
+                self.incomplete.discard(edge)
+                if edge in listing.files:
+                    self.file_collisions.add(edge)
+                else:
+                    self.file_collisions.discard(edge)
+        self._drop_subtrees(retired)
+        # Retired IDs have no reverse entry left to check against an older
+        # result. Only reads started before this observation need that barrier.
+        for older in self._pending:
+            if older is listing:
+                break
+            if retired or older.overlaps(groups, name):
+                older.generation = None
+
+    def _rooted_moves(self, moves):
+        """Check proposed parent changes together, following each link once."""
+        rooted = {self.root}
+        for folder in moves:
+            path = set()
+            while folder not in rooted:
+                if folder in path:
+                    return False
+                path.add(folder)
+                if folder in moves:
+                    folder = moves[folder]
+                elif location := self.parents.get(folder):
+                    folder = location.parent
+                else:
+                    return False
+            rooted.update(path)
+        return self.root not in moves
+
+    def _relink(self, groups, revision):
+        # Unlink moved IDs before pruning absent names. Their children stay
+        # attached to the same ID even when an ancestor changes name or parent.
+        moved = defaultdict(set)
+        new_parents = {}
+        for parent, names in groups.items():
+            for name, ids in names.items():
+                for item_id in ids:
+                    old = self.parents.get(item_id)
+                    if item_id == self.root or (old and old.parent != parent):
+                        new_parents[item_id] = parent
+                    if old is not None and (
+                        old.parent != parent or old.name != name
+                    ):
+                        if old.revision > revision:
+                            return False
+                        moved[old.parent, old.name].add(item_id)
+        if new_parents and not self._rooted_moves(new_parents):
+            # A partial view of an external move can put a folder below itself.
+            self.invalidate("")
+            return False
+        for (parent, name), leaving in moved.items():
+            self._unlink(parent, name, leaving)
+        return True
