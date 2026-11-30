@@ -840,8 +840,6 @@ class GDriveFileSystem(AbstractFileSystem):
                         children[item.parent].append(item)
                 generation = listing.generation
 
-            visited.update(frontier)
-            following = {}
             # Several physical folders can have the same display path.
             by_path: dict[str, list[_ListedChild]] = {}
             for parent, parent_path in frontier.items():
@@ -849,6 +847,12 @@ class GDriveFileSystem(AbstractFileSystem):
                     by_path[parent_path].extend(children.pop(parent))
                 else:
                     by_path[parent_path] = children.pop(parent)
+            if depth == maxdepth:
+                yield from by_path.items()
+                return
+
+            visited.update(frontier)
+            following = {}
             for parent_path, siblings in by_path.items():
                 for item in siblings:
                     if item.is_folder and item.id not in visited:
@@ -856,8 +860,6 @@ class GDriveFileSystem(AbstractFileSystem):
                             parent_path, item.name
                         )
                 yield parent_path, siblings
-            if depth == maxdepth:
-                return
             frontier = following
             to_list = {
                 item_id: None

@@ -68,7 +68,9 @@ paths without a trailing slash, like fsspec's other traversal methods.
 When several Drive items share a path, detailed ``find()`` reports the
 matching file with the lowest Drive ID. With ``withdirs=True``, folders
 also participate in that choice, as they do in ``info()``. The search
-visits every matching folder.
+visits every matching folder. If a file and a folder both match the
+starting path, the default ``withdirs=False`` lists only files inside
+the folder.
 
 Named directory lookups reuse cached Drive IDs. Listing a parent refreshes
 the folders seen under that parent. If a listing discovers a folder under

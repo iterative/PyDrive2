@@ -361,22 +361,25 @@ def test_detailed_find_selects_the_lowest_file_id_across_pages(mock_drive):
     assert len(requests) == 3
 
 
-def test_detailed_find_includes_a_same_name_file_at_the_start(mock_drive):
+@pytest.mark.parametrize("folder_id", ["0", "Z"])
+def test_detailed_find_and_info_agree_at_the_start(mock_drive, folder_id):
     file = {"name": "x", "id": "A", "mimeType": "text/plain", "size": "7"}
-    both = listing(file, folder("x", "Z"))
+    directory = folder("x", folder_id)
+    winner = directory if folder_id == "0" else file
+    both = listing(file, directory)
     drive, requests = mock_drive(
         both,
         both,
         listing(dict(file, name="inside", id="N")),
         both,
-        response(file),
+        response(winner),
     )
     fs = filesystem(drive)
     fs.ls("root")
     found = fs.find("root/x", withdirs=True, detail=True)
     assert found["root/x/inside"]["type"] == "file"
-    assert found["root/x"] == fs.info("root/x")
-    assert urlsplit(requests[-1][0]).path.endswith("/files/A")
+    assert found["root/x"] == dict(fs.info("root/x"), name="root/x")
+    assert urlsplit(requests[-1][0]).path.endswith("/files/" + winner["id"])
 
 
 @pytest.fixture
@@ -846,9 +849,11 @@ def test_find_tracks_a_moved_file_that_now_shares_its_name_with_a_folder(
     assert urlsplit(requests[-1][0]).path.endswith("/files/A")
 
 
-@pytest.mark.parametrize("operation", ["ls", "find"])
+@pytest.mark.parametrize(
+    ("operation", "detail"), [("ls", False), ("find", False), ("find", True)]
+)
 def test_warm_directory_listing_uses_one_request_when_a_file_shares_its_name(
-    mock_drive, operation
+    mock_drive, operation, detail
 ):
     file = {"id": "A", "name": "data", "mimeType": "text/plain"}
     drive, requests = mock_drive(
@@ -857,7 +862,8 @@ def test_warm_directory_listing_uses_one_request_when_a_file_shares_its_name(
     )
     fs = filesystem(drive)
     fs.ls("root")
-    assert getattr(fs, operation)("root/data") == ["root/data/note"]
+    found = getattr(fs, operation)("root/data", detail=detail)
+    assert list(found) == ["root/data/note"]
     assert [query(r)["q"] for r in requests[1:]] == [
         ["('Z' in parents) and trashed=false"]
     ]
