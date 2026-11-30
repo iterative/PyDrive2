@@ -9,7 +9,8 @@ import threading
 import warnings
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
-from itertools import islice
+from itertools import islice, pairwise
+from operator import attrgetter
 from weakref import WeakValueDictionary
 
 import appdirs
@@ -177,6 +178,18 @@ def _drain(items):
     items.reverse()
     while items:
         yield items.pop()
+
+
+def _preferred_ids(children, withdirs):
+    """Only same-name siblings need a tie-breaker, as in info()."""
+    items = (item for item in children if withdirs or not item.is_folder)
+    preferred: dict[str, str] = {}
+    for left, right in pairwise(sorted(items, key=attrgetter("name"))):
+        if left.name == right.name:
+            preferred[left.name] = min(
+                preferred.get(left.name, left.id), right.id
+            )
+    return preferred
 
 
 def _select_item_id(path, ids):
@@ -829,12 +842,20 @@ class GDriveFileSystem(AbstractFileSystem):
 
             visited.update(frontier)
             following = {}
+            # Several physical folders can have the same display path.
+            by_path: dict[str, list[_ListedChild]] = {}
             for parent, parent_path in frontier.items():
-                for item in _drain(children.pop(parent)):
-                    path = posixpath.join(parent_path, item.name)
+                if parent_path in by_path:
+                    by_path[parent_path].extend(children.pop(parent))
+                else:
+                    by_path[parent_path] = children.pop(parent)
+            for parent_path, siblings in by_path.items():
+                for item in siblings:
                     if item.is_folder and item.id not in visited:
-                        following[item.id] = path
-                    yield path, item
+                        following[item.id] = posixpath.join(
+                            parent_path, item.name
+                        )
+                yield parent_path, siblings
             if depth == maxdepth:
                 return
             frontier = following
@@ -860,7 +881,7 @@ class GDriveFileSystem(AbstractFileSystem):
         if maxdepth is not None and maxdepth < 1:
             raise ValueError("maxdepth must be at least 1")
         resolver = self._resolver()
-        match = resolver.resolve(base, folders_only=True)
+        match = resolver.resolve(base, folders_only=not (withdirs and detail))
         start = posixpath.join(root, base).rstrip("/")
         check_empty_root = False
         if not base and root not in _ROOT_ALIASES:
@@ -873,21 +894,31 @@ class GDriveFileSystem(AbstractFileSystem):
                     return {} if detail else []
                 if entry["type"] == "file":
                     return {start: entry} if detail else [start]
+        file = min(match.files, key=lambda item: item.id, default=None)
         if not match.folders:
-            if match.files:
-                file = min(match.files, key=lambda item: item.id)
+            if file is not None:
                 return {start: file.entry(start)} if detail else [start]
             return {} if detail else []
 
         contents = []
         if withdirs:
-            contents.append(_directory_entry(start) if detail else start)
+            entry = _directory_entry(start) if detail else start
+            if detail and file is not None and file.id < min(match.folders):
+                entry = file.entry(start)
+            contents.append(entry)
         fields = _LIST_FIELDS if detail else _NAME_FIELDS
-        for name, item in self._walk_folders(
+        for parent, children in self._walk_folders(
             start, match.folders, resolver.generation, maxdepth, fields
         ):
-            check_empty_root = False
-            if withdirs or not item.is_folder:
+            if children:
+                check_empty_root = False
+            preferred = _preferred_ids(children, withdirs) if detail else {}
+            for item in _drain(children):
+                if item.is_folder and not withdirs:
+                    continue
+                if preferred and item.id != preferred.get(item.name, item.id):
+                    continue
+                name = posixpath.join(parent, item.name)
                 contents.append(item.entry(name, detail))
 
         if check_empty_root:
@@ -898,7 +929,7 @@ class GDriveFileSystem(AbstractFileSystem):
 
         if detail:
             contents.sort(key=lambda entry: entry["name"])
-            return {entry["name"]: entry for entry in contents}
+            return {entry["name"]: entry for entry in _drain(contents)}
         contents.sort()
         return contents
 
