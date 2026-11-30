@@ -306,6 +306,82 @@ def test_find_wide_directory(mock_drive, detail):
         ]
 
 
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("folder_id", ["A", "Z"])
+def test_detailed_find_and_info_agree_under_duplicate_folders(
+    mock_drive, warm, folder_id
+):
+    parents = listing(folder("dup", "P1"), folder("dup", "P2"))
+    subdirs = listing(
+        dict(folder("a", "A2"), parents=["P2"]),
+        dict(folder("a", "A1"), parents=["P1"]),
+    )
+    directory = dict(folder("x", folder_id), parents=["A1"])
+    file = {
+        "name": "x",
+        "id": "M",
+        "parents": ["A2"],
+        "mimeType": "text/plain",
+        "size": "7",
+        "md5Checksum": "original",
+    }
+    items = listing(directory, file)
+    child = dict(file, name="inside", id="N", parents=[folder_id])
+    winner = directory if folder_id < file["id"] else file
+    pages = [parents, subdirs, items, listing(child)]
+    if warm:
+        pages.append(listing(directory, file, child))
+    drive, requests = mock_drive(*pages, items, response(winner))
+    fs = filesystem(drive)
+    if warm:
+        fs.find("root")
+    start = "root/dup/a"
+    before = len(requests)
+    found = fs.find(start, withdirs=True, detail=True)
+    assert len(requests) - before == (1 if warm else 4)
+    assert found[start + "/x/inside"]["type"] == "file"
+    path = start + "/x"
+    stat = fs.info(path)
+    assert found[path] == dict(stat, name=path)
+    assert urlsplit(requests[-1][0]).path.endswith("/files/" + winner["id"])
+
+
+def test_detailed_find_selects_the_lowest_file_id_across_pages(mock_drive):
+    first = {"name": "x", "id": "A", "mimeType": "text/plain", "size": "5"}
+    middle = dict(first, id="M", size="7")
+    last = dict(first, id="Z", size="9")
+    drive, requests = mock_drive(
+        response({"files": [first], "nextPageToken": "next"}),
+        listing(middle, last, folder("x", "0")),
+        listing(first, middle, last, folder("x", "0")),
+    )
+    fs = filesystem(drive)
+    assert fs.find("root", maxdepth=1, detail=True)["root/x"]["size"] == 5
+    assert fs.find("root", maxdepth=1) == ["root/x"] * 3
+    assert len(requests) == 3
+
+
+@pytest.mark.parametrize("folder_id", ["0", "Z"])
+def test_detailed_find_and_info_agree_at_the_start(mock_drive, folder_id):
+    file = {"name": "x", "id": "A", "mimeType": "text/plain", "size": "7"}
+    directory = folder("x", folder_id)
+    winner = directory if folder_id == "0" else file
+    both = listing(file, directory)
+    drive, requests = mock_drive(
+        both,
+        both,
+        listing(dict(file, name="inside", id="N")),
+        both,
+        response(winner),
+    )
+    fs = filesystem(drive)
+    fs.ls("root")
+    found = fs.find("root/x", withdirs=True, detail=True)
+    assert found["root/x/inside"]["type"] == "file"
+    assert found["root/x"] == dict(fs.info("root/x"), name="root/x")
+    assert urlsplit(requests[-1][0]).path.endswith("/files/" + winner["id"])
+
+
 @pytest.fixture
 def live_heap_bytes():
     def measure():
@@ -773,9 +849,11 @@ def test_find_tracks_a_moved_file_that_now_shares_its_name_with_a_folder(
     assert urlsplit(requests[-1][0]).path.endswith("/files/A")
 
 
-@pytest.mark.parametrize("operation", ["ls", "find"])
+@pytest.mark.parametrize(
+    ("operation", "detail"), [("ls", False), ("find", False), ("find", True)]
+)
 def test_warm_directory_listing_uses_one_request_when_a_file_shares_its_name(
-    mock_drive, operation
+    mock_drive, operation, detail
 ):
     file = {"id": "A", "name": "data", "mimeType": "text/plain"}
     drive, requests = mock_drive(
@@ -784,7 +862,8 @@ def test_warm_directory_listing_uses_one_request_when_a_file_shares_its_name(
     )
     fs = filesystem(drive)
     fs.ls("root")
-    assert getattr(fs, operation)("root/data") == ["root/data/note"]
+    found = getattr(fs, operation)("root/data", detail=detail)
+    assert list(found) == ["root/data/note"]
     assert [query(r)["q"] for r in requests[1:]] == [
         ["('Z' in parents) and trashed=false"]
     ]
