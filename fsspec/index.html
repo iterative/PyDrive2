@@ -294,10 +294,16 @@ reads require credentials, including files shared by link.</p>
 argument specifies traversal depth. Directory names returned by <code class="docutils literal notranslate"><span class="pre">ls()</span></code>
 and <code class="docutils literal notranslate"><span class="pre">info()</span></code> end in a slash. <code class="docutils literal notranslate"><span class="pre">find(withdirs=True)</span></code> returns directory
 paths without a trailing slash, like fsspec’s other traversal methods.</p>
-<p>Named directory lookups reuse cached Drive IDs. If another client moves,
-trashes, or deletes a folder, call <code class="docutils literal notranslate"><span class="pre">fs.invalidate_cache(&quot;root/empty&quot;)</span></code>
-before looking up its old path again. The next lookup checks Drive for all
-folders with that name, including any same-name folder that still exists.</p>
+<p>Named directory lookups reuse cached Drive IDs. Listing a parent refreshes
+the folders seen under that parent. If a listing discovers a folder under
+a new name, its cached children follow the folder’s Drive ID. If another
+client moves, trashes, or deletes a folder, call
+<code class="docutils literal notranslate"><span class="pre">fs.invalidate_cache(&quot;root/empty&quot;)</span></code> before looking up its old path again.
+The next lookup checks Drive for all folders with that name, including any
+same-name folder that still exists.</p>
+<p>Only folder IDs are cached between calls. Both <code class="docutils literal notranslate"><span class="pre">ls()</span></code> and <code class="docutils literal notranslate"><span class="pre">find()</span></code>
+build their results in memory, so larger listings use more memory during
+the call.</p>
 <p>Drive queries for directory entries exclude trashed items. For a bare file
 ID, <code class="docutils literal notranslate"><span class="pre">exists()</span></code> returns false and <code class="docutils literal notranslate"><span class="pre">info()</span></code> raises <code class="docutils literal notranslate"><span class="pre">FileNotFoundError</span></code>
 when the item is in the trash. Opening or downloading by ID requests the
@@ -403,6 +409,8 @@ existing directory. The filesystem caches directory IDs to speed up
 repeated lookups. After an external move or deletion, use
 <code class="docutils literal notranslate"><span class="pre">fs.invalidate_cache(path)</span></code> for the affected path or
 <code class="docutils literal notranslate"><span class="pre">fs.invalidate_cache()</span></code> to clear the whole cache.</p>
+<p>When listing a single Drive folder, <code class="docutils literal notranslate"><span class="pre">ls()</span></code> returns entries in page order.
+A file renamed during pagination can appear under both names.</p>
 <p>For sequential reads, pass a positive <code class="docutils literal notranslate"><span class="pre">block_size</span></code> to <code class="docutils literal notranslate"><span class="pre">fs.open()</span></code> to set
 the Drive download request size in bytes. A writer buffers data locally,
 using a temporary file for larger uploads. Calling <code class="docutils literal notranslate"><span class="pre">flush()</span></code> flushes the
@@ -486,7 +494,7 @@ about and manipulating files, refer to fsspec docs on
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=813c3733"></script>
+</div><script src="../_static/documentation_options.js?v=74b49c46"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>

@@ -15,13 +15,24 @@ during sign-in and provision the resulting token JSON. See :doc:`oauth`.
 
 The fsspec backend uses a separate default cache for 2.0. Its first
 interactive connection prompts for a login. If you pass an explicit user
-cache path, choose a new path. For DVC remotes that use
-``GDRIVE_CREDENTIALS_DATA`` for a user account, replace its value with the
-newly saved credentials.
+cache path, choose a new path. If you pass user credentials through
+``client_json``, use the newly saved token JSON.
 
 Service accounts use their configured JSON or PKCS12 signing key. Keep the
 key available to the application. Deployments that relied solely on a
 saved service-account token need to provision the signing key.
+
+Filesystem directory lookups
+----------------------------
+
+The :doc:`fsspec filesystem <fsspec>` now caches folders returned by
+``ls()``. Later calls such as ``exists("root/data")`` can reuse those IDs.
+If another client moves or removes a folder, list its parent again or
+call ``fs.invalidate_cache("root/data")`` before checking the old path.
+
+Filesystem listings and path lookups read Drive metadata pages directly.
+If your application intercepts requests through ``GoogleDrive.ListFile()``,
+use the HTTP transport to observe those filesystem requests.
 
 Drive API fields and requests
 -----------------------------
