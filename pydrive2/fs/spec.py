@@ -295,7 +295,10 @@ def _wrap_errors():
         # It's hard to come up with a narrow exception, since PyDrive throws
         # a lot of different errors - broken credentials file, refresh token
         # expired, flow failed, etc.
-        raise GDriveAuthError("Failed to authenticate GDrive") from exc
+        detail = str(exc) or type(exc).__name__
+        raise GDriveAuthError(
+            f"Failed to authenticate GDrive: {detail}"
+        ) from exc
 
 
 def _client_auth(

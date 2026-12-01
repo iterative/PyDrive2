@@ -485,9 +485,9 @@ class GoogleAuth(ApiAttributeMixin):
         try:
             with open(client_config_file, encoding="utf-8") as stream:
                 config = json.load(stream)
+            if set(config) not in ({"web"}, {"installed"}):
+                raise ValueError("expected one 'web' or 'installed' client")
             (client_type,) = config
-            if client_type not in ("web", "installed"):
-                raise ValueError("Expected web or installed client")
             info = config[client_type]
             return {
                 "client_id": info["client_id"],
@@ -498,7 +498,15 @@ class GoogleAuth(ApiAttributeMixin):
                 "revoke_uri": info.get("revoke_uri"),
             }
         except (OSError, KeyError, IndexError, TypeError, ValueError) as exc:
-            raise InvalidConfigError("Invalid client secrets file") from exc
+            if isinstance(exc, OSError):
+                reason = exc.strerror or str(exc)
+            elif isinstance(exc, KeyError):
+                reason = f"missing {exc}"
+            else:
+                reason = str(exc)
+            raise InvalidConfigError(
+                f"Invalid client secrets file {client_config_file}: {reason}"
+            ) from exc
 
     def LoadServiceConfigSettings(self):
         """Loads client configuration from settings.
