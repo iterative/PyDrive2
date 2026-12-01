@@ -28,11 +28,19 @@ from ._credentials import (
 )
 from .apiattr import ApiAttribute, ApiAttributeMixin
 from .settings import (
+    SETTINGS_FILE,
     InvalidConfigError,
     LoadSettingsFile,
     SettingsError,
     ValidateSettings,
 )
+
+
+class _DefaultSettingsFile(str):
+    """The settings_file default, distinct from a path the caller passes."""
+
+
+_DEFAULT_SETTINGS_FILE = _DefaultSettingsFile(SETTINGS_FILE)
 
 
 class AuthError(Exception):
@@ -137,11 +145,15 @@ class GoogleAuth(ApiAttributeMixin):
     auth_method = ApiAttribute("auth_method")
 
     def __init__(
-        self, settings_file="settings.yaml", http_timeout=None, settings=None
+        self,
+        settings_file=_DEFAULT_SETTINGS_FILE,
+        http_timeout=None,
+        settings=None,
     ):
         """Create an instance of GoogleAuth.
 
-        :param settings_file: path of settings file. 'settings.yaml' by default.
+        :param settings_file: path of settings file. Without it,
+            'settings.yaml' is used when it exists.
         :type settings_file: str.
         :param settings: settings dict.
         :type settings: dict.
@@ -155,8 +167,14 @@ class GoogleAuth(ApiAttributeMixin):
         if settings is None and settings_file:
             try:
                 settings = LoadSettingsFile(settings_file)
-            except SettingsError:
-                pass
+            except SettingsError as exc:
+                # Without a path, a settings.yaml that does not exist is fine.
+                optional = settings_file is _DEFAULT_SETTINGS_FILE
+                missing = isinstance(
+                    exc.__cause__, FileNotFoundError
+                ) and not os.path.lexists(settings_file)
+                if not (optional and missing):
+                    raise
 
         if not settings:
             # Copy the defaults, but keep a credential dictionary set on them.

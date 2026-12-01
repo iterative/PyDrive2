@@ -5,6 +5,7 @@ import os
 import pickle
 import subprocess
 import sys
+import traceback
 import webbrowser
 from base64 import urlsafe_b64encode
 from concurrent.futures import ThreadPoolExecutor
@@ -12,6 +13,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from hashlib import sha256
 from http.client import HTTPConnection
+from pathlib import Path
 from threading import Barrier, Event
 from urllib.parse import parse_qs, urlencode, urlparse
 
@@ -35,7 +37,7 @@ from pydrive2.auth import (
 from pydrive2.drive import GoogleDrive
 from pydrive2.fs import GDriveFileSystem
 from pydrive2.fs.spec import GDriveAuthError, _client_auth
-from pydrive2.settings import InvalidConfigError
+from pydrive2.settings import InvalidConfigError, SettingsError
 
 TOKEN_URI = "https://oauth2.googleapis.com/token"
 EMAIL = "service@example.test"
@@ -1208,3 +1210,121 @@ def test_windows_compressed_cache(tmp_path):
     auth = GoogleAuth(settings_file=None)
     auth.LoadCredentialsFile(path)
     assert auth.credentials.token == "compressed"
+
+
+def test_missing_default_settings_file_gives_the_default_settings(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    assert GoogleAuth().settings["client_config_backend"] == "file"
+
+
+def test_empty_settings_file_gives_the_default_settings(tmp_path):
+    path = tmp_path / "settings.yaml"
+    path.write_text("")
+    assert GoogleAuth(path).settings["client_config_backend"] == "file"
+
+
+def test_settings_file_passed_by_path_is_used(tmp_path):
+    path = tmp_path / "custom.yaml"
+    path.write_text("save_credentials: false\nget_refresh_token: true\n")
+    assert GoogleAuth(path).settings["get_refresh_token"] is True
+
+
+def test_explicit_settings_file_that_does_not_exist_raises_with_its_path(
+    tmp_path,
+):
+    path = tmp_path / "typo.yaml"
+    with pytest.raises(SettingsError, match="No such file") as error:
+        GoogleAuth(path)
+    assert str(path) in str(error.value)
+
+
+def test_malformed_default_settings_file_raises_with_the_position(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    content = "client_config:\n  client_id: id\n bad_indent: 1\n"
+    (tmp_path / "settings.yaml").write_text(content)
+    with pytest.raises(SettingsError, match="(?s)settings.yaml.*line 3"):
+        GoogleAuth()
+
+
+def test_default_settings_file_that_cannot_be_read_raises(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "settings.yaml").mkdir()
+    with pytest.raises(SettingsError, match="Cannot read settings file"):
+        GoogleAuth()
+
+
+@pytest.mark.parametrize("content", ["- save_credentials\n", "text\n", "42\n"])
+def test_settings_file_that_is_not_a_mapping_raises_with_its_path(
+    tmp_path, content
+):
+    path = tmp_path / "settings.yaml"
+    path.write_text(content)
+    with pytest.raises(SettingsError, match="mapping") as error:
+        GoogleAuth(path)
+    assert str(path) in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "settings_file",
+    ["settings.yaml", Path("settings.yaml"), "./settings.yaml"],
+    ids=["name", "path-object", "relative-path"],
+)
+def test_default_settings_name_passed_explicitly_must_exist(
+    tmp_path, monkeypatch, settings_file
+):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SettingsError, match="No such file"):
+        GoogleAuth(settings_file)
+
+
+def test_dangling_default_settings_link_raises(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    try:
+        (tmp_path / "settings.yaml").symlink_to(tmp_path / "missing.yaml")
+    except OSError:
+        pytest.skip("Symlinks unavailable")
+    with pytest.raises(SettingsError, match="settings.yaml"):
+        GoogleAuth()
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["client_secret: !secret-value x", 'client_secret: !!int "secret-value"'],
+    ids=["unknown-tag", "failed-conversion"],
+)
+def test_settings_file_error_does_not_quote_the_file(tmp_path, line):
+    path = tmp_path / "settings.yaml"
+    path.write_text(f"client_config:\n  {line}\n")
+    with pytest.raises(SettingsError, match="invalid YAML") as error:
+        GoogleAuth(path)
+    assert str(path) in str(error.value)
+    shown = "".join(traceback.format_exception(error.value))
+    assert "secret-value" not in shown
+
+
+def test_settings_file_with_an_invalid_date_raises_with_its_path(tmp_path):
+    path = tmp_path / "settings.yaml"
+    path.write_text("client_config_file: 2026-02-31\n")
+    with pytest.raises(SettingsError, match="invalid YAML") as error:
+        GoogleAuth(path)
+    assert str(path) in str(error.value)
+
+
+def test_settings_file_with_invalid_bytes_raises_with_its_path(tmp_path):
+    path = tmp_path / "settings.yaml"
+    path.write_bytes(b"client_config_file: \xff\xfe.json\n")
+    with pytest.raises(SettingsError, match="invalid YAML") as error:
+        GoogleAuth(path)
+    assert str(path) in str(error.value)
+
+
+def test_settings_file_in_utf16_is_read(tmp_path):
+    path = tmp_path / "settings.yaml"
+    path.write_bytes("get_refresh_token: true\n".encode("utf-16"))
+    assert GoogleAuth(path).settings["get_refresh_token"] is True
