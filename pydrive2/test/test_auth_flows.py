@@ -634,6 +634,21 @@ def test_filesystem_error_for_1x_client_json_does_not_mention_a_dictionary():
     assert "save_credentials_key" not in str(error.value)
 
 
+def test_filesystem_error_for_an_unreachable_token_server_says_so(
+    monkeypatch, service_info
+):
+    def request(http, uri, method="GET", body=None, **kwargs):
+        raise httplib2.ServerNotFoundError("Unable to find the server")
+
+    monkeypatch.setattr(httplib2.Http, "request", request)
+    with pytest.raises(GDriveAuthError, match="could not reach Google"):
+        GDriveFileSystem(
+            "root",
+            use_service_account=True,
+            client_json=json.dumps(service_info),
+        )
+
+
 def test_filesystem_refresh_error_leaves_out_the_token_response(
     monkeypatch, service_info
 ):

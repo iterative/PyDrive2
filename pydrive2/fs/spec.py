@@ -16,6 +16,7 @@ from weakref import WeakValueDictionary
 import appdirs
 from fsspec.spec import AbstractFileSystem
 from funcy import chunks, distinct, retry
+from google.auth.exceptions import TransportError
 from google.oauth2 import service_account
 from tqdm.utils import CallbackIOWrapper
 
@@ -301,6 +302,8 @@ def _safe_reason(exc):
         return f"{exc.strerror}: {exc.filename}"
     if isinstance(exc, RefreshError):
         return "the access token could not be refreshed"
+    if isinstance(exc, TransportError):
+        return "could not reach Google to sign in"
     if isinstance(exc, AuthenticationRejected):
         return "the sign-in was rejected"
     # PyDrive2 wrote the message itself unless it re-raised a library's error.
