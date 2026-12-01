@@ -14,8 +14,9 @@ For unattended jobs, enable ``get_refresh_token`` and ``save_credentials``
 during sign-in and provision the resulting token JSON. See :doc:`oauth`.
 
 A settings file that cannot be read or parsed now raises ``SettingsError``.
-It used to be ignored, and the default settings were used. Only a missing
-``settings.yaml`` in the working directory is still ignored.
+It used to be ignored, and the default settings were used. A path that you
+pass must exist. Without a path, ``GoogleAuth()`` still looks for
+``settings.yaml`` in the working directory and ignores it when it is missing.
 
 The fsspec backend uses a separate default cache for 2.0. Its first
 interactive connection prompts for a login. If you pass an explicit user

@@ -110,16 +110,21 @@ def LoadSettingsFile(filename=SETTINGS_FILE):
     :raises: SettingsError
     """
     try:
-        with open(filename) as stream:
+        with open(filename, "rb") as stream:
             data = load(stream, Loader=SafeLoader)
     except OSError as exc:
         raise SettingsError(
             f"Cannot read settings file {filename}: {exc.strerror or exc}"
         ) from exc
-    except YAMLError as exc:
+    except (YAMLError, ValueError) as exc:
+        # The parser's own message can quote the file, which may hold secrets.
+        problem = type(exc).__name__
+        mark = getattr(exc, "problem_mark", None)
+        if mark is not None:
+            problem += f" at line {mark.line + 1}, column {mark.column + 1}"
         raise SettingsError(
-            f"Cannot read settings file {filename}: {exc}"
-        ) from exc
+            f"Cannot read settings file {filename}: invalid YAML ({problem})"
+        ) from None
     if data is not None and not isinstance(data, dict):
         raise SettingsError(
             f"Settings file {filename} must hold a mapping of settings"
