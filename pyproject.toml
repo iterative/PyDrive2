@@ -46,6 +46,7 @@ Changelog = "https://github.com/iterative/PyDrive2/releases"
 fsspec = ["fsspec>=2024.2.0"]
 tests = [
     "pytest>=4.6.0",
+    "appdirs",
     "timeout-decorator",
     "pytest-mock",
     "pyinstaller",
