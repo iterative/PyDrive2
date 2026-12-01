@@ -247,6 +247,10 @@ create new user credentials. If you configured a cache, choose a new
 <code class="docutils literal notranslate"><span class="pre">save_credentials_file</span></code> or <code class="docutils literal notranslate"><span class="pre">save_credentials_key</span></code> before signing in.
 For unattended jobs, enable <code class="docutils literal notranslate"><span class="pre">get_refresh_token</span></code> and <code class="docutils literal notranslate"><span class="pre">save_credentials</span></code>
 during sign-in and provision the resulting token JSON. See <a class="reference internal" href="../oauth/"><span class="doc">Authentication</span></a>.</p>
+<p>A settings file that cannot be read or parsed now raises <code class="docutils literal notranslate"><span class="pre">SettingsError</span></code>.
+It used to be ignored, and the default settings were used. A path that you
+pass must exist. Without a path, <code class="docutils literal notranslate"><span class="pre">GoogleAuth()</span></code> still looks for
+<code class="docutils literal notranslate"><span class="pre">settings.yaml</span></code> in the working directory and ignores it when it is missing.</p>
 <p>The fsspec backend uses a separate default cache for 2.0. Its first
 interactive connection prompts for a login. If you pass an explicit user
 cache path, choose a new path. If you pass user credentials through
@@ -404,7 +408,7 @@ custom selector when you will operate on the returned files.</p>
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=431c0a7b"></script>
+</div><script src="../_static/documentation_options.js?v=9518bac7"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>

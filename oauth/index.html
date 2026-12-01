@@ -283,7 +283,10 @@ from an earlier release, see <a class="reference internal" href="../upgrading/">
 <section id="settings-reference">
 <h2>Settings reference<a class="headerlink" href="#settings-reference" title="Link to this heading">¶</a></h2>
 <p>Pass a settings file path as <code class="docutils literal notranslate"><span class="pre">GoogleAuth(settings_file=&quot;path/to/settings.yaml&quot;)</span></code>
-or supply a Python dictionary with <code class="docutils literal notranslate"><span class="pre">GoogleAuth(settings=settings)</span></code>.</p>
+or supply a Python dictionary with <code class="docutils literal notranslate"><span class="pre">GoogleAuth(settings=settings)</span></code>. A file
+that is missing, unreadable or not valid YAML raises <code class="docutils literal notranslate"><span class="pre">SettingsError</span></code>.
+Without a path, <code class="docutils literal notranslate"><span class="pre">GoogleAuth()</span></code> looks for <code class="docutils literal notranslate"><span class="pre">settings.yaml</span></code> in the working
+directory and ignores it when it is missing.</p>
 <dl class="simple">
 <dt><code class="docutils literal notranslate"><span class="pre">client_config_backend</span></code></dt><dd><p>Use <code class="docutils literal notranslate"><span class="pre">file</span></code> (the default) to read <code class="docutils literal notranslate"><span class="pre">client_config_file</span></code>,
 <code class="docutils literal notranslate"><span class="pre">settings</span></code> to supply a <code class="docutils literal notranslate"><span class="pre">client_config</span></code> dictionary, or <code class="docutils literal notranslate"><span class="pre">service</span></code>
@@ -441,7 +444,7 @@ changes in PyDrive2 2.0.</p>
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=431c0a7b"></script>
+</div><script src="../_static/documentation_options.js?v=9518bac7"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>
