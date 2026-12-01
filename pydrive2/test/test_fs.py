@@ -490,6 +490,32 @@ def test_recursive_get_downloads_nested_files_and_empty_folders(
     assert (target / "empty").is_dir()
 
 
+def test_get_downloads_a_file_addressed_by_its_id(fs, tmp_path, remote_dir):
+    name = uuid.uuid4().hex
+    target = tmp_path / "target"
+    fs.pipe_file(f"{remote_dir}/{name}", b"data")
+    (item,) = fs.client.ListFile({"q": f"name = '{name}'"}).GetList()
+    by_id = GDriveFileSystem(item["id"], fs.client.auth)
+
+    by_id.get(item["id"], str(target))
+
+    assert target.read_bytes() == b"data"
+
+
+def test_recursive_get_downloads_a_folder_addressed_by_its_id(
+    fs, tmp_path, remote_dir
+):
+    name = uuid.uuid4().hex
+    target = tmp_path / "target"
+    fs.pipe_file(f"{remote_dir}/{name}/a.txt", b"a")
+    (item,) = fs.client.ListFile({"q": f"name = '{name}'"}).GetList()
+    by_id = GDriveFileSystem(item["id"], fs.client.auth)
+
+    by_id.get(item["id"], str(target), recursive=True)
+
+    assert (target / "a.txt").read_bytes() == b"a"
+
+
 def test_get_file_callback(fs, tmpdir, remote_dir):
     src_file = tmpdir / "a.txt"
     dest_file = tmpdir / "b.txt"
