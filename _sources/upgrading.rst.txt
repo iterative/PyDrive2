@@ -48,6 +48,8 @@ Drive v3 field names.
      - Drive API v3
    * - ``title``, ``fileSize``, ``alternateLink``
      - ``name``, ``size``, ``webViewLink``
+   * - ``createdDate``, ``modifiedDate``, ``lastViewedByMeDate``
+     - ``createdTime``, ``modifiedTime``, ``viewedByMeTime``
    * - ``labels.trashed``
      - Read ``trashed`` on the file itself.
    * - Parent objects
@@ -63,6 +65,13 @@ Drive v3 field names.
    * - Upload option ``convert``
      - Set the destination Workspace MIME type in the file metadata and
        pass the source MIME type as ``media_mime_type`` to ``Upload()``.
+
+Drive v3 ignores fields it does not know. A file uploaded with ``title``
+would be named "Untitled", and one uploaded with parent objects would land
+in the root of My Drive. ``Upload()`` and ``InsertPermission()`` raise an
+error instead when the metadata is still in the Drive v2 form: a renamed
+field such as ``title``, ``modifiedDate``, ``labels`` or ``withLink``,
+parent objects, or a list of ``properties``.
 
 File reads and listings request a subset of metadata by default. For
 additional file fields, use ``FetchMetadata(fields="owners,capabilities")``

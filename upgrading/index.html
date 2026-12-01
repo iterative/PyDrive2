@@ -284,29 +284,38 @@ Drive v3 field names.</p>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">title</span></code>, <code class="docutils literal notranslate"><span class="pre">fileSize</span></code>, <code class="docutils literal notranslate"><span class="pre">alternateLink</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">name</span></code>, <code class="docutils literal notranslate"><span class="pre">size</span></code>, <code class="docutils literal notranslate"><span class="pre">webViewLink</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">labels.trashed</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">createdDate</span></code>, <code class="docutils literal notranslate"><span class="pre">modifiedDate</span></code>, <code class="docutils literal notranslate"><span class="pre">lastViewedByMeDate</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">createdTime</span></code>, <code class="docutils literal notranslate"><span class="pre">modifiedTime</span></code>, <code class="docutils literal notranslate"><span class="pre">viewedByMeTime</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">labels.trashed</span></code></p></td>
 <td><p>Read <code class="docutils literal notranslate"><span class="pre">trashed</span></code> on the file itself.</p></td>
 </tr>
-<tr class="row-even"><td><p>Parent objects</p></td>
+<tr class="row-odd"><td><p>Parent objects</p></td>
 <td><p>Pass one parent ID as a string, e.g. <code class="docutils literal notranslate"><span class="pre">{&quot;parents&quot;:</span> <span class="pre">[folder_id]}</span></code>.
 Assign the new list and call <code class="docutils literal notranslate"><span class="pre">Upload()</span></code> to move an existing file.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">maxResults</span></code>, <code class="docutils literal notranslate"><span class="pre">items(...)</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">maxResults</span></code>, <code class="docutils literal notranslate"><span class="pre">items(...)</span></code></p></td>
 <td><p>Use <code class="docutils literal notranslate"><span class="pre">pageSize</span></code> and <code class="docutils literal notranslate"><span class="pre">files(id,name)</span></code>. See <a class="reference internal" href="../filelist/"><span class="doc">File listing made easy</span></a> for
 pagination and partial responses.</p></td>
 </tr>
-<tr class="row-even"><td><p>Permission <code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
+<tr class="row-odd"><td><p>Permission <code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p>Use <code class="docutils literal notranslate"><span class="pre">emailAddress</span></code> for a user or group. For link sharing, set
 <code class="docutils literal notranslate"><span class="pre">allowFileDiscovery=False</span></code>. The notification request parameter
 is now <code class="docutils literal notranslate"><span class="pre">sendNotificationEmail</span></code> (singular).</p></td>
 </tr>
-<tr class="row-odd"><td><p>Upload option <code class="docutils literal notranslate"><span class="pre">convert</span></code></p></td>
+<tr class="row-even"><td><p>Upload option <code class="docutils literal notranslate"><span class="pre">convert</span></code></p></td>
 <td><p>Set the destination Workspace MIME type in the file metadata and
 pass the source MIME type as <code class="docutils literal notranslate"><span class="pre">media_mime_type</span></code> to <code class="docutils literal notranslate"><span class="pre">Upload()</span></code>.</p></td>
 </tr>
 </tbody>
 </table>
 </div>
+<p>Drive v3 ignores fields it does not know. A file uploaded with <code class="docutils literal notranslate"><span class="pre">title</span></code>
+would be named “Untitled”, and one uploaded with parent objects would land
+in the root of My Drive. <code class="docutils literal notranslate"><span class="pre">Upload()</span></code> and <code class="docutils literal notranslate"><span class="pre">InsertPermission()</span></code> raise an
+error instead when the metadata is still in the Drive v2 form: a renamed
+field such as <code class="docutils literal notranslate"><span class="pre">title</span></code>, <code class="docutils literal notranslate"><span class="pre">modifiedDate</span></code>, <code class="docutils literal notranslate"><span class="pre">labels</span></code> or <code class="docutils literal notranslate"><span class="pre">withLink</span></code>,
+parent objects, or a list of <code class="docutils literal notranslate"><span class="pre">properties</span></code>.</p>
 <p>File reads and listings request a subset of metadata by default. For
 additional file fields, use <code class="docutils literal notranslate"><span class="pre">FetchMetadata(fields=&quot;owners,capabilities&quot;)</span></code>
 or <code class="docutils literal notranslate"><span class="pre">FetchMetadata(fetch_all=True)</span></code>. On listings, include <code class="docutils literal notranslate"><span class="pre">id</span></code> in a
@@ -386,7 +395,7 @@ custom selector when you will operate on the returned files.</p>
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=79d1c974"></script>
+</div><script src="../_static/documentation_options.js?v=6766af45"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>
