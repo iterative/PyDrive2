@@ -1214,6 +1214,27 @@ def test_windows_compressed_cache(tmp_path):
     assert auth.credentials.token == "compressed"
 
 
+def test_default_token_cache_is_under_the_user_cache_folder(
+    tmp_path, monkeypatch, mocker
+):
+    for name in ("XDG_CACHE_HOME", "LOCALAPPDATA", "HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(tmp_path))
+    monkeypatch.delenv("GDRIVE_NON_INTERACTIVE", raising=False)
+    mocker.patch(
+        "google_auth_oauthlib.flow.InstalledAppFlow.run_local_server",
+        return_value=Credentials("token"),
+    )
+    GDriveFileSystem(
+        "root",
+        client_id="client",
+        client_secret="secret",
+        skip_instance_cache=True,
+    )
+    (token,) = tmp_path.rglob("default.json")
+    assert "pydrive2fs" in token.parts
+    assert token.parts[-3:] == ("v2", "client", "default.json")
+
+
 def test_missing_default_settings_file_gives_the_default_settings(
     tmp_path, monkeypatch
 ):
