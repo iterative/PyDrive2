@@ -1086,5 +1086,133 @@ class GoogleDriveFileTest(unittest.TestCase):
             pydrive_retry(tmp_file.Delete)
 
 
+def probe_v2_fields(drive):
+    """Temporary: record what Drive v3 does with Drive v2 field names."""
+    observed = {}
+    created = []
+    stamp = "2001-02-03T04:05:06.000Z"
+
+    def outcome(call):
+        try:
+            return call()
+        except ApiRequestError as error:
+            reason = error.GetField("reason")
+            message = error.error.get("message")
+            return f"ApiRequestError {error.error['code']} {reason}: {message}"
+        except Exception as error:  # noqa: BLE001
+            return f"{type(error).__name__}: {error}"
+
+    def upload(metadata):
+        file = drive.CreateFile(metadata)
+        file.SetContentString("probe")
+        file.Upload()
+        created.append(file)
+        return file
+
+    def read(file, fields):
+        fresh = drive.CreateFile({"id": file["id"]})
+        fresh.FetchMetadata(fields=fields)
+        return {field: fresh.get(field) for field in fields.split(",")}
+
+    def create(metadata, fields):
+        return outcome(lambda: read(upload(metadata), fields))
+
+    def rename_with_title():
+        file = upload({"name": "probe-before"})
+        file["title"] = "probe-after"
+        file.Upload()
+        return read(file, "name")
+
+    def permission(body):
+        file = upload({"name": "probe-permission"})
+        granted = file.InsertPermission(body)
+        return {
+            key: granted.get(key)
+            for key in ("type", "role", "allowFileDiscovery")
+        }
+
+    def first_page(param):
+        return len(next(drive.ListFile(param)))
+
+    missing = test_util.CreateRandomFileName()
+    observed["create: title only"] = create({"title": "probe-title"}, "name")
+    observed["update: title"] = outcome(rename_with_title)
+    observed["create: modifiedTime (v3)"] = create(
+        {"name": "probe", "modifiedTime": stamp}, "modifiedTime"
+    )
+    observed["create: modifiedDate"] = create(
+        {"name": "probe", "modifiedDate": stamp}, "modifiedTime"
+    )
+    observed["create: createdDate"] = create(
+        {"name": "probe", "createdDate": stamp}, "createdTime"
+    )
+    observed["create: lastViewedByMeDate"] = create(
+        {"name": "probe", "lastViewedByMeDate": stamp}, "viewedByMeTime"
+    )
+    observed["create: labels.starred"] = create(
+        {"name": "probe", "labels": {"starred": True}}, "starred"
+    )
+    observed["create: indexableText"] = create(
+        {"name": "probe", "indexableText": {"text": "probe"}}, "name"
+    )
+    observed["create: unknown field"] = create(
+        {"name": "probe", "notADriveField": "x"}, "name"
+    )
+    observed["create: v2 parent objects"] = create(
+        {"name": "probe", "parents": [{"id": "root"}]}, "name"
+    )
+    observed["permission: withLink true"] = outcome(
+        lambda: permission(
+            {"type": "anyone", "role": "reader", "withLink": True}
+        )
+    )
+    observed["permission: withLink false"] = outcome(
+        lambda: permission(
+            {"type": "anyone", "role": "reader", "withLink": False}
+        )
+    )
+    observed["permission: additionalRoles"] = outcome(
+        lambda: permission(
+            {
+                "type": "anyone",
+                "role": "reader",
+                "additionalRoles": ["commenter"],
+            }
+        )
+    )
+    observed["permission: value"] = outcome(
+        lambda: permission(
+            {
+                "type": "user",
+                "role": "reader",
+                "value": "nobody@example.invalid",
+            }
+        )
+    )
+    observed["list: q with title"] = outcome(
+        lambda: first_page({"q": f"title = '{missing}'"})
+    )
+    observed["list: orderBy title"] = outcome(
+        lambda: first_page({"q": f"name = '{missing}'", "orderBy": "title"})
+    )
+    observed["list: maxResults"] = outcome(
+        lambda: first_page({"q": f"name = '{missing}'", "maxResults": 1})
+    )
+    for file in created:
+        outcome(file.Delete)
+    return observed
+
+
+@pytest.mark.drive
+def test_probe_how_drive_v3_treats_v2_fields(tmp_path):
+    setup_credentials()
+    auth = GoogleAuth(settings_file_path("default.yaml", tmp_path))
+    auth.ServiceAuth()
+    observed = probe_v2_fields(GoogleDrive(auth))
+    pytest.fail(
+        "Drive v3 and v2 field names:\n" + json.dumps(observed, indent=2)
+    )
+
+
 if __name__ == "__main__":
     unittest.main()
