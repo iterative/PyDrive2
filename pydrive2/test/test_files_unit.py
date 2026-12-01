@@ -9,6 +9,8 @@ from urllib.parse import urlsplit
 import pytest
 from googleapiclient.http import HttpMockSequence
 
+from pydrive2.auth import GoogleAuth
+from pydrive2.drive import GoogleDrive
 from pydrive2.files import (
     DEFAULT_FILE_FIELDS,
     ApiRequestError,
@@ -161,6 +163,133 @@ def test_upload_rejects_multiple_parents(mock_drive, metadata):
     drive, requests = mock_drive()
     with pytest.raises(ValueError, match="one parent"):
         drive.CreateFile(dict(metadata, parents=["A", "B"])).Upload()
+    assert not requests
+
+
+@pytest.mark.parametrize(
+    ("field", "replacement"),
+    [
+        ("title", "name"),
+        ("createdDate", "createdTime"),
+        ("modifiedDate", "modifiedTime"),
+        ("lastViewedByMeDate", "viewedByMeTime"),
+        ("labels", "starred"),
+        ("indexableText", "'contentHints': {'indexableText'"),
+        ("thumbnail", "'contentHints': {'thumbnail'"),
+    ],
+)
+@pytest.mark.parametrize(
+    "metadata", [{"name": "new"}, {"id": "existing"}], ids=["create", "update"]
+)
+def test_upload_rejects_a_drive_v2_field_and_names_its_replacement(
+    mock_drive, metadata, field, replacement
+):
+    drive, requests = mock_drive()
+    file = drive.CreateFile(dict(metadata, **{field: "value"}))
+    with pytest.raises(ValueError, match=f"'{field}'.*{replacement}"):
+        file.Upload()
+    assert not requests
+
+
+@pytest.mark.parametrize(
+    "parents",
+    [
+        [{"id": "folder"}],
+        [{"kind": "drive#parentReference", "id": "folder"}],
+        {"id": "folder"},
+        "folder",
+        None,
+    ],
+    ids=["id-object", "parent-reference", "bare-object", "bare-id", "none"],
+)
+@pytest.mark.parametrize(
+    "metadata", [{"name": "new"}, {"id": "existing"}], ids=["create", "update"]
+)
+def test_upload_rejects_parents_that_are_not_a_list_of_ids(
+    mock_drive, metadata, parents
+):
+    drive, requests = mock_drive()
+    file = drive.CreateFile(dict(metadata, parents=parents))
+    with pytest.raises(TypeError, match="list of parent ID strings"):
+        file.Upload()
+    assert not requests
+
+
+V2_PROPERTY = {"key": "k", "value": "v", "visibility": "PRIVATE"}
+
+
+@pytest.mark.parametrize(
+    "properties", [[V2_PROPERTY], (V2_PROPERTY,)], ids=["list", "tuple"]
+)
+@pytest.mark.parametrize(
+    "metadata", [{"name": "new"}, {"id": "existing"}], ids=["create", "update"]
+)
+def test_upload_rejects_drive_v2_properties(mock_drive, metadata, properties):
+    drive, requests = mock_drive()
+    file = drive.CreateFile(dict(metadata, properties=properties))
+    with pytest.raises(TypeError, match="appProperties"):
+        file.Upload()
+    assert not requests
+
+
+def test_upload_rejects_a_drive_v2_field_after_a_metadata_read(mock_drive):
+    drive, requests = mock_drive(
+        response({"id": "existing", "name": "original"})
+    )
+    file = drive.CreateFile({"id": "existing", "title": "renamed"})
+    assert file["name"] == "original"
+    with pytest.raises(ValueError, match="'title'.*'name'"):
+        file.Upload()
+    assert [request[1] for request in requests] == ["GET"]
+
+
+def test_upload_rejects_a_drive_v2_field_before_signing_in(monkeypatch):
+    monkeypatch.setenv("GDRIVE_NON_INTERACTIVE", "1")
+    drive = GoogleDrive(GoogleAuth(settings_file=None))
+    with pytest.raises(ValueError, match="'title'.*'name'"):
+        drive.CreateFile({"title": "new"}).Upload()
+
+
+def test_insert_permission_rejects_a_drive_v2_field_before_signing_in(
+    monkeypatch,
+):
+    monkeypatch.setenv("GDRIVE_NON_INTERACTIVE", "1")
+    drive = GoogleDrive(GoogleAuth(settings_file=None))
+    permission = {"type": "anyone", "role": "reader", "withLink": True}
+    with pytest.raises(ValueError, match="'withLink'.*allowFileDiscovery"):
+        drive.CreateFile({"id": "file"}).InsertPermission(permission)
+
+
+def test_upload_sends_drive_v3_parents_and_properties(mock_drive):
+    drive, requests = mock_drive(response({"id": "new"}))
+    metadata = {
+        "name": "new",
+        "parents": ["folder"],
+        "properties": {"k": "v"},
+        "appProperties": {"private": "v"},
+        "modifiedTime": "2001-02-03T04:05:06.000Z",
+    }
+    drive.CreateFile(metadata).Upload()
+    (create,) = requests
+    assert json.loads(create[2]) == metadata
+
+
+@pytest.mark.parametrize(
+    ("field", "replacement"),
+    [
+        ("value", "omit it for type 'anyone'"),
+        ("withLink", "allowFileDiscovery"),
+        ("additionalRoles", "role"),
+        ("expirationDate", "expirationTime"),
+    ],
+)
+def test_insert_permission_rejects_a_drive_v2_field_and_names_its_replacement(
+    mock_drive, field, replacement
+):
+    drive, requests = mock_drive()
+    permission = {"type": "anyone", "role": "reader", field: "value"}
+    with pytest.raises(ValueError, match=f"'{field}'.*{replacement}"):
+        drive.CreateFile({"id": "file"}).InsertPermission(permission)
     assert not requests
 
 
