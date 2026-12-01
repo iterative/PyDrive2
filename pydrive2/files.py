@@ -3,7 +3,6 @@ import io
 import json
 import mimetypes
 import os
-from functools import wraps
 
 from googleapiclient import errors
 from googleapiclient.http import (
@@ -128,21 +127,6 @@ class ApiRequestError(IOError):
 
 class FileNotDownloadableError(RuntimeError):
     """Error trying to download file that is not downloadable."""
-
-
-def LoadMetadata(decoratee):
-    """Decorator to check if the file has metadata and fetches it if not.
-
-    :raises: ApiRequestError, FileNotUploadedError
-    """
-
-    @wraps(decoratee)
-    def _decorated(self, *args, **kwargs):
-        if not self.uploaded:
-            self.FetchMetadata()
-        return decoratee(self, *args, **kwargs)
-
-    return _decorated
 
 
 class _FileMetadataPages(ApiResourceList):

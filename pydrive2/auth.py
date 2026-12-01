@@ -124,7 +124,6 @@ class GoogleAuth(ApiAttributeMixin):
         "client_secret",
         "auth_uri",
         "token_uri",
-        "revoke_uri",
         "redirect_uri",
     ]
     settings = ApiAttribute("settings")
@@ -509,7 +508,6 @@ class GoogleAuth(ApiAttributeMixin):
                 "auth_uri": info["auth_uri"],
                 "token_uri": info["token_uri"],
                 "redirect_uri": redirect_uris[0],
-                "revoke_uri": info.get("revoke_uri"),
             }
         except (OSError, KeyError, IndexError, TypeError, ValueError) as exc:
             if isinstance(exc, OSError):
@@ -569,7 +567,7 @@ class GoogleAuth(ApiAttributeMixin):
             except KeyError:
                 raise InvalidConfigError(
                     "Insufficient client config in settings"
-                )
+                ) from None
 
     def GetFlow(self):
         """Gets Flow object from client configuration.
@@ -677,17 +675,8 @@ class GoogleAuth(ApiAttributeMixin):
 
     def _build_http(self):
         http = httplib2.Http(timeout=self.http_timeout)
-        # 308's are used by several Google APIs (Drive, YouTube)
-        # for Resumable Uploads rather than Permanent Redirects.
-        # This asks httplib2 to exclude 308s from the status codes
-        # it treats as redirects
-        # See also: https://stackoverflow.com/a/59850170/298182
-        try:
-            http.redirect_codes = http.redirect_codes - {308}
-        except AttributeError:
-            # http.redirect_codes does not exist in previous versions
-            # of httplib2, so pass
-            pass
+        # Drive answers 308 to continue a resumable upload, not to redirect.
+        http.redirect_codes = http.redirect_codes - {308}
         return http
 
     def Authorize(self):

@@ -2,6 +2,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from pydrive2.auth import GoogleAuth
 from pydrive2.test.http_mock import query, response
 
 
@@ -39,3 +40,17 @@ def test_about_fields(mock_drive, fields, expected):
     (request,) = requests
     assert urlsplit(request[0]).path == "/drive/v3/about"
     assert query(request)["fields"] == [expected]
+
+
+def test_client_config_with_the_retired_revoke_uri_is_still_accepted():
+    auth = GoogleAuth(
+        settings={
+            "client_config_backend": "settings",
+            "client_config": {
+                "client_id": "id",
+                "client_secret": "secret",
+                "revoke_uri": "https://oauth2.googleapis.com/revoke",
+            },
+        }
+    )
+    assert "client_id=id" in auth.GetAuthUrl()

@@ -1,4 +1,4 @@
-from PyInstaller.utils.hooks import (  # pylint: disable=import-error
+from PyInstaller.utils.hooks import (
     collect_data_files,
     copy_metadata,
 )

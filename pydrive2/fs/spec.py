@@ -23,12 +23,17 @@ from tqdm.utils import CallbackIOWrapper
 from pydrive2.auth import (
     AuthenticationError,
     AuthenticationRejected,
+    AuthError,
     GoogleAuth,
     InvalidCredentialsError,
     RefreshError,
 )
 from pydrive2.drive import GoogleDrive
-from pydrive2.files import FOLDER_MIME_TYPE, _FileMetadataPages
+from pydrive2.files import (
+    FOLDER_MIME_TYPE,
+    ApiRequestError,
+    _FileMetadataPages,
+)
 from pydrive2.fs.cache import DirectoryCache
 from pydrive2.fs.utils import IterStream
 from pydrive2.settings import InvalidConfigError
@@ -206,7 +211,7 @@ def _select_item_id(path, ids):
     raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
 
 
-class GDriveAuthError(Exception):
+class GDriveAuthError(AuthError):
     pass
 
 
@@ -250,8 +255,6 @@ def _quote_query_value(value):
 
 def _gdrive_retry(func):
     def should_retry(exc):
-        from pydrive2.files import ApiRequestError
-
         if not isinstance(exc, ApiRequestError):
             return False
 
@@ -280,8 +283,6 @@ def _gdrive_retry(func):
 
 @contextmanager
 def _translate_not_found(path):
-    from pydrive2.files import ApiRequestError
-
     try:
         yield
     except ApiRequestError as exc:
@@ -374,7 +375,6 @@ def _client_auth(
             "client_secret": client_secret,
             "auth_uri": "https://accounts.google.com/o/oauth2/auth",
             "token_uri": "https://oauth2.googleapis.com/token",
-            "revoke_uri": "https://oauth2.googleapis.com/revoke",
             "redirect_uri": "",
         },
     }
@@ -1005,7 +1005,7 @@ class GDriveFileSystem(AbstractFileSystem):
             self.upload_fobj(stream, rpath, callback=callback)
 
     @_gdrive_retry
-    def _gdrive_upload_fobj(self, name, parent_id, stream, callback=None):
+    def _gdrive_upload_fobj(self, name, parent_id, stream):
         item = self.client.CreateFile({"name": name, "parents": [parent_id]})
         item.content = stream
         item.Upload()
@@ -1113,7 +1113,7 @@ class GDriveFileSystem(AbstractFileSystem):
             )
 
     @_gdrive_retry
-    def _gdrive_get_file(self, item_id, rpath, callback=None, block_size=None):
+    def _gdrive_get_file(self, item_id, lpath, callback=None, block_size=None):
         param = {"id": item_id}
         # it does not create a file on the remote
         gdrive_file = self.client.CreateFile(param)
@@ -1134,7 +1134,7 @@ class GDriveFileSystem(AbstractFileSystem):
 
             extra_args["callback"] = cb
 
-        gdrive_file.GetContentFile(rpath, **extra_args)
+        gdrive_file.GetContentFile(lpath, **extra_args)
 
     def _open(self, path, mode, block_size=None, **kwargs):
         assert mode in {"rb", "wb"}
@@ -1255,8 +1255,6 @@ class GDriveFileSystem(AbstractFileSystem):
 
     @_gdrive_retry
     def _gdrive_delete_file(self, item_id, *, empty_directory=None):
-        from pydrive2.files import ApiRequestError
-
         param = {"id": item_id}
         # it does not create a file on the remote
         item = self.client.CreateFile(param)

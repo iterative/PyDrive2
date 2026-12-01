@@ -55,24 +55,6 @@ class ApiResource(dict):
         self.update(*args, **kwargs)
         self.metadata = dict(self)
 
-    def __getitem__(self, key):
-        """Overwritten method of dictionary.
-
-        :param key: key of the query.
-        :type key: str.
-        :returns: value of the query.
-        """
-        return dict.__getitem__(self, key)
-
-    def __setitem__(self, key, val):
-        """Overwritten method of dictionary.
-
-        :param key: key of the query.
-        :type key: str.
-        :param val: value of the query.
-        """
-        dict.__setitem__(self, key, val)
-
     def __repr__(self):
         """Overwritten method of dictionary."""
         dict_representation = dict.__repr__(self)
