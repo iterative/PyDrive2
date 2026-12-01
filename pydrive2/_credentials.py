@@ -54,15 +54,18 @@ class CredentialStore:
         try:
             info = json.loads(serialized)
             if isinstance(info, dict) and (
-                "_class" in info or "access_token" in info
+                "_class" in info or "_module" in info
             ):
                 raise ValueError("they were saved by PyDrive2 1.x")
             if (
                 not isinstance(info, dict)
                 or info.get("type", "authorized_user") != "authorized_user"
+                or "access_token" in info
                 or not (info.get("token") or info.get("refresh_token"))
             ):
-                raise ValueError("they are not google-auth user credentials")
+                raise ValueError(
+                    "they are not in the format that PyDrive2 2.x saves"
+                )
             if not info.get("refresh_token"):
                 # The SDK requires these keys even for access-token-only JSON.
                 info.setdefault("refresh_token", None)
@@ -80,8 +83,8 @@ class CredentialStore:
                 where = f"in {self.destination}"
                 advice = "Use a new credential file and sign in again."
             else:
-                where = "stored in the dictionary"
-                advice = "Store new credentials and sign in again."
+                where = f"under save_credentials_key {self.destination[1]!r}"
+                advice = "Choose a new save_credentials_key and sign in again."
             reason = str(exc).rstrip(".")
             raise InvalidCredentialsError(
                 f"Cannot use the user credentials {where}: {reason}. {advice}"

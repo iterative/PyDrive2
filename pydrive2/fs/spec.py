@@ -19,11 +19,18 @@ from funcy import chunks, distinct, retry
 from google.oauth2 import service_account
 from tqdm.utils import CallbackIOWrapper
 
-from pydrive2.auth import GoogleAuth, InvalidCredentialsError
+from pydrive2.auth import (
+    AuthenticationError,
+    AuthenticationRejected,
+    GoogleAuth,
+    InvalidCredentialsError,
+    RefreshError,
+)
 from pydrive2.drive import GoogleDrive
 from pydrive2.files import FOLDER_MIME_TYPE, _FileMetadataPages
 from pydrive2.fs.cache import DirectoryCache
 from pydrive2.fs.utils import IterStream
+from pydrive2.settings import InvalidConfigError
 
 logger = logging.getLogger(__name__)
 
@@ -284,20 +291,42 @@ def _translate_not_found(path):
         ) from exc
 
 
+def _safe_reason(exc):
+    """Describe a login failure without quoting text from another library."""
+    if isinstance(exc, InvalidConfigError):
+        return str(exc)
+    if isinstance(exc, OSError) and exc.strerror:
+        if exc.filename is None:
+            return exc.strerror
+        return f"{exc.strerror}: {exc.filename}"
+    if isinstance(exc, RefreshError):
+        return "the access token could not be refreshed"
+    if isinstance(exc, AuthenticationRejected):
+        return "the sign-in was rejected"
+    # PyDrive2 wrote the message itself unless it re-raised a library's error.
+    if isinstance(exc, AuthenticationError) and exc.__cause__ is None:
+        return str(exc)
+    return None
+
+
 @contextmanager
-def _wrap_errors():
+def _wrap_errors(client_json=False):
     try:
         yield
     except InvalidCredentialsError as exc:
-        raise GDriveAuthError(str(exc)) from exc
+        message = str(exc)
+        if client_json and exc.__cause__ is not None:
+            reason = str(exc.__cause__).rstrip(".")
+            message = (
+                f"Cannot use the user credentials in client_json: {reason}. "
+                "Use the token JSON saved by a new sign-in with PyDrive2 2.x."
+            )
+        raise GDriveAuthError(message) from exc
     except Exception as exc:
-        # Handle AuthenticationError, RefreshError and other auth failures
-        # It's hard to come up with a narrow exception, since PyDrive throws
-        # a lot of different errors - broken credentials file, refresh token
-        # expired, flow failed, etc.
-        detail = str(exc) or type(exc).__name__
+        reason = _safe_reason(exc)
+        message = "Failed to authenticate GDrive"
         raise GDriveAuthError(
-            f"Failed to authenticate GDrive: {detail}"
+            f"{message}: {reason}" if reason else message
         ) from exc
 
 
@@ -349,7 +378,7 @@ def _client_auth(
 
     auth = GoogleAuth(settings=settings)
 
-    with _wrap_errors():
+    with _wrap_errors(client_json=bool(client_json)):
         auth.LocalWebserverAuth()
 
     return auth

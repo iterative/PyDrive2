@@ -302,24 +302,31 @@ class GoogleAuth(ApiAttributeMixin):
                     **options,
                 )
             else:
-                if "client_json_dict" in config:
-                    info = config["client_json_dict"]
-                elif "client_json" in config:
-                    info = json.loads(config["client_json"])
-                else:
-                    with open(
-                        config["client_json_file_path"], encoding="utf-8"
-                    ) as stream:
-                        info = json.load(stream)
-                info = {
-                    "token_uri": "https://oauth2.googleapis.com/token",
-                    **info,
-                }
-                self.credentials = (
-                    service_account.Credentials.from_service_account_info(
-                        info, **options
+                try:
+                    if "client_json_dict" in config:
+                        source = "in client_json_dict"
+                        info = config["client_json_dict"]
+                    elif "client_json" in config:
+                        source = "in client_json"
+                        info = json.loads(config["client_json"])
+                    else:
+                        path = config["client_json_file_path"]
+                        source = f"file {path}"
+                        with open(path, encoding="utf-8") as stream:
+                            info = json.load(stream)
+                    info = {
+                        "token_uri": "https://oauth2.googleapis.com/token",
+                        **info,
+                    }
+                    self.credentials = (
+                        service_account.Credentials.from_service_account_info(
+                            info, **options
+                        )
                     )
-                )
+                except (TypeError, ValueError) as exc:
+                    raise InvalidConfigError(
+                        f"Invalid service account key {source}: {exc}"
+                    ) from exc
         self._refresh_if_expired()
         if self.service is None:
             self.Authorize()
@@ -485,16 +492,23 @@ class GoogleAuth(ApiAttributeMixin):
         try:
             with open(client_config_file, encoding="utf-8") as stream:
                 config = json.load(stream)
-            if set(config) not in ({"web"}, {"installed"}):
+            if not isinstance(config, dict) or set(config) not in (
+                {"web"},
+                {"installed"},
+            ):
                 raise ValueError("expected one 'web' or 'installed' client")
-            (client_type,) = config
-            info = config[client_type]
+            (info,) = config.values()
+            if not isinstance(info, dict):
+                raise TypeError("expected one 'web' or 'installed' client")
+            redirect_uris = info["redirect_uris"]
+            if not isinstance(redirect_uris, list) or not redirect_uris:
+                raise ValueError("'redirect_uris' must be a non-empty list")
             return {
                 "client_id": info["client_id"],
                 "client_secret": info["client_secret"],
                 "auth_uri": info["auth_uri"],
                 "token_uri": info["token_uri"],
-                "redirect_uri": info["redirect_uris"][0],
+                "redirect_uri": redirect_uris[0],
                 "revoke_uri": info.get("revoke_uri"),
             }
         except (OSError, KeyError, IndexError, TypeError, ValueError) as exc:
