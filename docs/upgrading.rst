@@ -22,6 +22,11 @@ Service accounts use their configured JSON or PKCS12 signing key. Keep the
 key available to the application. Deployments that relied solely on a
 saved service-account token need to provision the signing key.
 
+Each ``GoogleAuth`` instance now has its own copy of
+``GoogleAuth.DEFAULT_SETTINGS``. Change a class default before you create
+the instance, or set ``gauth.settings[...]`` on the instance. A change to
+the class default no longer reaches instances that already exist.
+
 Filesystem directory lookups
 ----------------------------
 

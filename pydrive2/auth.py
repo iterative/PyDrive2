@@ -1,3 +1,4 @@
+import copy
 import errno
 import json
 import os
@@ -157,7 +158,11 @@ class GoogleAuth(ApiAttributeMixin):
             except SettingsError:
                 pass
 
-        self.settings = settings or self.DEFAULT_SETTINGS
+        if not settings:
+            # Copy the defaults, but keep a credential dictionary set on them.
+            store = self.DEFAULT_SETTINGS.get("save_credentials_dict")
+            settings = copy.deepcopy(self.DEFAULT_SETTINGS, {id(store): store})
+        self.settings = settings
         ValidateSettings(self.settings)
 
         self._configured_store = self._storage_from_settings()
