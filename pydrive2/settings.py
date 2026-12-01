@@ -112,8 +112,18 @@ def LoadSettingsFile(filename=SETTINGS_FILE):
     try:
         with open(filename) as stream:
             data = load(stream, Loader=SafeLoader)
-    except (YAMLError, OSError) as e:
-        raise SettingsError(e)
+    except OSError as exc:
+        raise SettingsError(
+            f"Cannot read settings file {filename}: {exc.strerror or exc}"
+        ) from exc
+    except YAMLError as exc:
+        raise SettingsError(
+            f"Cannot read settings file {filename}: {exc}"
+        ) from exc
+    if data is not None and not isinstance(data, dict):
+        raise SettingsError(
+            f"Settings file {filename} must hold a mapping of settings"
+        )
     return data
 
 

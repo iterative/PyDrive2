@@ -27,6 +27,7 @@ from ._credentials import (
 )
 from .apiattr import ApiAttribute, ApiAttributeMixin
 from .settings import (
+    SETTINGS_FILE,
     InvalidConfigError,
     LoadSettingsFile,
     SettingsError,
@@ -154,8 +155,11 @@ class GoogleAuth(ApiAttributeMixin):
         if settings is None and settings_file:
             try:
                 settings = LoadSettingsFile(settings_file)
-            except SettingsError:
-                pass
+            except SettingsError as exc:
+                # Most programs have no settings.yaml in the working directory.
+                missing = isinstance(exc.__cause__, FileNotFoundError)
+                if not (missing and settings_file == SETTINGS_FILE):
+                    raise
 
         self.settings = settings or self.DEFAULT_SETTINGS
         ValidateSettings(self.settings)

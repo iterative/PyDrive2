@@ -34,7 +34,7 @@ from pydrive2.auth import (
 from pydrive2.drive import GoogleDrive
 from pydrive2.fs import GDriveFileSystem
 from pydrive2.fs.spec import GDriveAuthError, _client_auth
-from pydrive2.settings import InvalidConfigError
+from pydrive2.settings import InvalidConfigError, SettingsError
 
 TOKEN_URI = "https://oauth2.googleapis.com/token"
 EMAIL = "service@example.test"
@@ -1121,3 +1121,61 @@ def test_windows_compressed_cache(tmp_path):
     auth = GoogleAuth(settings_file=None)
     auth.LoadCredentialsFile(path)
     assert auth.credentials.token == "compressed"
+
+
+def test_missing_default_settings_file_gives_the_default_settings(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    assert GoogleAuth().settings["client_config_backend"] == "file"
+
+
+def test_empty_settings_file_gives_the_default_settings(tmp_path):
+    path = tmp_path / "settings.yaml"
+    path.write_text("")
+    assert GoogleAuth(path).settings["client_config_backend"] == "file"
+
+
+def test_settings_file_passed_by_path_is_used(tmp_path):
+    path = tmp_path / "custom.yaml"
+    path.write_text("save_credentials: false\nget_refresh_token: true\n")
+    assert GoogleAuth(path).settings["get_refresh_token"] is True
+
+
+def test_explicit_settings_file_that_does_not_exist_raises_with_its_path(
+    tmp_path,
+):
+    path = tmp_path / "typo.yaml"
+    with pytest.raises(SettingsError, match="No such file") as error:
+        GoogleAuth(path)
+    assert str(path) in str(error.value)
+
+
+def test_malformed_default_settings_file_raises_with_the_position(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    content = "client_config:\n  client_id: id\n bad_indent: 1\n"
+    (tmp_path / "settings.yaml").write_text(content)
+    with pytest.raises(SettingsError, match="(?s)settings.yaml.*line 3"):
+        GoogleAuth()
+
+
+def test_default_settings_file_that_cannot_be_read_raises(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "settings.yaml").mkdir()
+    with pytest.raises(SettingsError, match="Cannot read settings file"):
+        GoogleAuth()
+
+
+@pytest.mark.parametrize("content", ["- save_credentials\n", "text\n", "42\n"])
+def test_settings_file_that_is_not_a_mapping_raises_with_its_path(
+    tmp_path, content
+):
+    path = tmp_path / "settings.yaml"
+    path.write_text(content)
+    with pytest.raises(SettingsError, match="mapping") as error:
+        GoogleAuth(path)
+    assert str(path) in str(error.value)

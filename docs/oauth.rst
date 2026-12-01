@@ -61,7 +61,9 @@ Settings reference
 ------------------
 
 Pass a settings file path as ``GoogleAuth(settings_file="path/to/settings.yaml")``
-or supply a Python dictionary with ``GoogleAuth(settings=settings)``.
+or supply a Python dictionary with ``GoogleAuth(settings=settings)``. A file
+that is missing, unreadable or not valid YAML raises ``SettingsError``. Only
+a missing ``settings.yaml`` in the working directory is ignored.
 
 ``client_config_backend``
     Use ``file`` (the default) to read ``client_config_file``,

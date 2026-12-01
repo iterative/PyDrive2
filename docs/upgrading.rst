@@ -13,6 +13,10 @@ create new user credentials. If you configured a cache, choose a new
 For unattended jobs, enable ``get_refresh_token`` and ``save_credentials``
 during sign-in and provision the resulting token JSON. See :doc:`oauth`.
 
+A settings file that cannot be read or parsed now raises ``SettingsError``.
+It used to be ignored, and the default settings were used. Only a missing
+``settings.yaml`` in the working directory is still ignored.
+
 The fsspec backend uses a separate default cache for 2.0. Its first
 interactive connection prompts for a login. If you pass an explicit user
 cache path, choose a new path. If you pass user credentials through
