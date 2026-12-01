@@ -1,3 +1,4 @@
+import copy
 import errno
 import json
 import os
@@ -666,6 +667,92 @@ def test_filesystem_refresh_error_leaves_out_the_token_response(
             client_json=json.dumps(service_info),
         )
     assert "secret-value" not in str(error.value)
+
+
+DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
+
+
+@pytest.fixture
+def default_settings(monkeypatch):
+    settings = copy.deepcopy(GoogleAuth.DEFAULT_SETTINGS)
+    monkeypatch.setattr(GoogleAuth, "DEFAULT_SETTINGS", settings)
+    return settings
+
+
+def test_settings_changed_on_one_instance_do_not_reach_the_next(
+    default_settings,
+):
+    first = GoogleAuth(settings_file=None)
+    first.settings["client_config_file"] = "first.json"
+    first.settings["oauth_scope"].append("extra")
+    second = GoogleAuth(settings_file=None)
+    assert second.settings["client_config_file"] == "client_secrets.json"
+    assert second.settings["oauth_scope"] == [DRIVE_SCOPE]
+    assert default_settings["oauth_scope"] == [DRIVE_SCOPE]
+
+
+def test_default_scopes_are_not_shared_between_settings_dictionaries():
+    first = GoogleAuth(settings={"client_config_backend": "file"})
+    first.settings["oauth_scope"].append("extra")
+    second = GoogleAuth(settings={"client_config_backend": "file"})
+    assert second.settings["oauth_scope"] == [DRIVE_SCOPE]
+
+
+def test_class_default_set_before_creating_an_instance_is_used(
+    default_settings,
+):
+    default_settings["client_config_file"] = "custom.json"
+    auth = GoogleAuth(settings_file=None)
+    assert auth.settings["client_config_file"] == "custom.json"
+
+
+def test_class_default_set_after_creating_an_instance_does_not_reach_it(
+    default_settings,
+):
+    auth = GoogleAuth(settings_file=None)
+    default_settings["client_config_file"] = "late.json"
+    assert auth.settings["client_config_file"] == "client_secrets.json"
+
+
+def test_credential_dictionary_on_the_class_default_receives_the_token(
+    default_settings,
+):
+    saved = {}
+    default_settings.update(
+        save_credentials=True,
+        save_credentials_backend="dictionary",
+        save_credentials_dict=saved,
+        save_credentials_key="user",
+    )
+    auth = GoogleAuth(settings_file=None)
+    auth.credentials = Credentials("token")
+    auth.SaveCredentials()
+    assert json.loads(saved["user"])["token"] == "token"
+
+
+def test_filesystems_do_not_share_their_scope_list():
+    first, second = (
+        GDriveFileSystem(
+            "root",
+            client_id="id",
+            client_secret="secret",
+            client_json=Credentials("token").to_json(),
+            skip_instance_cache=True,
+        )
+        for _ in range(2)
+    )
+    first.client.auth.settings["oauth_scope"].append("extra")
+    assert "extra" not in second.client.auth.settings["oauth_scope"]
+
+
+def test_empty_settings_dictionary_becomes_the_settings_of_the_instance(
+    default_settings,
+):
+    settings = {}
+    auth = GoogleAuth(settings=settings)
+    assert auth.settings is settings
+    assert settings["client_config_file"] == "client_secrets.json"
+    assert settings["oauth_scope"] is not default_settings["oauth_scope"]
 
 
 def test_credentials_file_rejects_symlinks(tmp_path):

@@ -1,3 +1,5 @@
+import copy
+
 import yaml
 from yaml import YAMLError, load
 
@@ -162,7 +164,7 @@ def _ValidateSettingsElement(data, struct, key):
         except KeyError:
             raise InvalidConfigError(f"Missing required setting {key}")
         else:
-            data[key] = default
+            data[key] = copy.deepcopy(default)
     # If data exists, Check type of the data
     elif not isinstance(value, data_type):
         raise InvalidConfigError(f"Setting {key} should be type {data_type}")

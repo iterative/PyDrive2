@@ -1,3 +1,4 @@
+import copy
 import errno
 import io
 import logging
@@ -365,7 +366,7 @@ def _client_auth(
         }
 
     settings = {
-        **COMMON_SETTINGS,
+        **copy.deepcopy(COMMON_SETTINGS),
         "save_credentials": True,
         **save_settings,
         "client_config_backend": "settings",
@@ -393,7 +394,7 @@ def _service_auth(
     client_json_file_path=None,
 ):
     settings = {
-        **COMMON_SETTINGS,
+        **copy.deepcopy(COMMON_SETTINGS),
         "client_config_backend": "service",
         "service_config": {
             "client_user_email": client_user_email,
