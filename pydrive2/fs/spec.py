@@ -688,6 +688,20 @@ class GDriveFileSystem(AbstractFileSystem):
         match, _ = self._lookup_path(base)
         return _select_item_id(path, match.ids)
 
+    def _lookup_item(self, path):
+        """Return the ID at a path and whether it is a folder."""
+        _, base = self._split_mounted_path(path)
+        match, _ = self._lookup_path(base)
+        item_id = _select_item_id(path, match.ids)
+        if base or self.root in _ROOT_ALIASES:
+            return item_id, item_id in match.folders
+        metadata = self._get_root_metadata()
+        if metadata.get("trashed"):
+            raise FileNotFoundError(
+                errno.ENOENT, os.strerror(errno.ENOENT), path
+            )
+        return item_id, metadata.get("mimeType") == FOLDER_MIME_TYPE
+
     @_gdrive_retry
     def _gdrive_create_dir(self, parent_id, name):
         item = self.client.CreateFile(
@@ -947,6 +961,9 @@ class GDriveFileSystem(AbstractFileSystem):
         return item
 
     def put_file(self, lpath, rpath, callback=None, **kwargs):
+        if os.path.isdir(lpath):
+            self.makedirs(rpath, exist_ok=True)
+            return
         if callback:
             callback.set_size(os.path.getsize(lpath))
         with open(lpath, "rb") as stream:
@@ -961,8 +978,12 @@ class GDriveFileSystem(AbstractFileSystem):
 
     def cp_file(self, lpath, rpath, **kwargs):
         """Ask Drive to copy the file directly into the destination folder."""
+        self._split_mounted_path(rpath)
+        source_id, is_folder = self._lookup_item(lpath)
+        if is_folder:
+            self.makedirs(rpath, exist_ok=True)
+            return
         parent, name = self._split_file_path(rpath)
-        source_id = self._get_item_id(lpath)
         parent_id = self._get_item_id(parent, create=True)
         self._gdrive_copy_file(source_id, parent_id, name)
         self._dirs.file_added(parent_id, name)
@@ -1045,7 +1066,13 @@ class GDriveFileSystem(AbstractFileSystem):
 
     def get_file(self, rpath, lpath, callback=None, block_size=None, **kwargs):
         with _translate_not_found(rpath):
-            item_id = self._get_item_id(rpath)
+            item_id, is_folder = self._lookup_item(rpath)
+            if is_folder:
+                os.makedirs(lpath, exist_ok=True)
+                return None
+            parent = os.path.dirname(os.fspath(lpath))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
             return self._gdrive_get_file(
                 item_id, lpath, callback=callback, block_size=block_size
             )

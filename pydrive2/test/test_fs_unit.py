@@ -2857,6 +2857,129 @@ def test_download_progress_uses_media_responses(
     assert dest.read_bytes() == b"xyz"
 
 
+TEXT_FILE = {"name": "a.txt", "id": "A", "mimeType": "text/plain"}
+DOWNLOAD = ({"status": "200"}, b"data")
+
+
+def test_recursive_get_makes_one_lookup_and_one_download_per_file(
+    mock_drive, tmp_path
+):
+    drive, requests = mock_drive(
+        listing(folder("source", "S")),
+        listing(TEXT_FILE),
+        listing(TEXT_FILE),
+        DOWNLOAD,
+    )
+    filesystem(drive).get("root/source", str(tmp_path / "out"), recursive=True)
+    assert (tmp_path / "out" / "a.txt").read_bytes() == b"data"
+    assert len(requests) == 4
+
+
+def test_recursive_put_uploads_files_and_creates_empty_folders(
+    mock_drive, tmp_path
+):
+    (tmp_path / "source" / "empty").mkdir(parents=True)
+    (tmp_path / "source" / "a.txt").write_bytes(b"data")
+    drive, requests = mock_drive(
+        listing(),
+        listing(),
+        response({"id": "U"}),
+        ({"status": "200", "location": "https://example.test/upload"}, ""),
+        response({"id": "A"}),
+        listing(),
+        response({"id": "E"}),
+    )
+    filesystem(drive).put(str(tmp_path / "source"), "root/up", recursive=True)
+    created = [json.loads(r[2]) for r in requests if r[1] == "POST"]
+    assert [(item["name"], item["parents"]) for item in created] == [
+        ("up", ["root"]),
+        ("a.txt", ["U"]),
+        ("empty", ["U"]),
+    ]
+
+
+def test_recursive_copy_puts_the_contents_of_a_folder_into_the_root(
+    mock_drive,
+):
+    drive, requests = mock_drive(
+        listing(folder("source", "S")),
+        listing(TEXT_FILE),
+        response({"mimeType": FOLDER_MIME_TYPE}),
+        listing(TEXT_FILE),
+        response({"id": "copy"}),
+    )
+    filesystem(drive).copy("root/source/", "root", recursive=True)
+    copy = requests[-1]
+    assert urlsplit(copy[0]).path == "/drive/v3/files/A/copy"
+    assert json.loads(copy[2]) == {"name": "a.txt", "parents": ["root"]}
+
+
+def test_get_file_of_a_listed_folder_creates_it_locally_without_requests(
+    mock_drive, tmp_path
+):
+    drive, requests = mock_drive(listing(folder("source", "S")))
+    fs = filesystem(drive)
+    fs.ls("root")
+    fs.get_file("root/source", tmp_path / "source")
+    assert (tmp_path / "source").is_dir()
+    assert len(requests) == 1
+
+
+def test_get_file_from_a_bare_file_id_asks_for_its_type_once(
+    mock_drive, tmp_path
+):
+    drive, requests = mock_drive(
+        response({"mimeType": "text/plain"}), DOWNLOAD, DOWNLOAD
+    )
+    fs = filesystem(drive, "FileID")
+    fs.get_file("FileID", tmp_path / "first")
+    fs.get_file("FileID", tmp_path / "second")
+    assert (tmp_path / "second").read_bytes() == b"data"
+    assert [query(r)["alt"] for r in requests] == [
+        ["json"],
+        ["media"],
+        ["media"],
+    ]
+
+
+def test_get_file_from_a_bare_folder_id_creates_the_local_folder(
+    mock_drive, tmp_path
+):
+    drive, _ = mock_drive(response({"mimeType": FOLDER_MIME_TYPE}))
+    filesystem(drive, "FolderID").get_file("FolderID", tmp_path / "folder")
+    assert (tmp_path / "folder").is_dir()
+
+
+@pytest.mark.parametrize("mime_type", [FOLDER_MIME_TYPE, "text/plain"])
+def test_get_file_from_a_trashed_bare_id_raises_not_found(
+    mock_drive, tmp_path, mime_type
+):
+    drive, _ = mock_drive(response({"mimeType": mime_type, "trashed": True}))
+    with pytest.raises(FileNotFoundError):
+        filesystem(drive, "ItemID").get_file("ItemID", tmp_path / "item")
+    assert not (tmp_path / "item").exists()
+
+
+def test_get_file_creates_missing_local_parent_folders(mock_drive, tmp_path):
+    drive, _ = mock_drive(listing(TEXT_FILE), DOWNLOAD)
+    dest = tmp_path / "new" / "nested" / "a.txt"
+    filesystem(drive).get_file("root/a.txt", dest)
+    assert dest.read_bytes() == b"data"
+
+
+@pytest.mark.parametrize(
+    ("folder_id", "file_id", "is_folder"),
+    [("A", "B", True), ("B", "A", False)],
+)
+def test_get_file_uses_the_lower_id_when_a_file_and_a_folder_share_a_name(
+    mock_drive, tmp_path, folder_id, file_id, is_folder
+):
+    file = {"name": "same", "id": file_id, "mimeType": "text/plain"}
+    drive, _ = mock_drive(listing(folder("same", folder_id), file), DOWNLOAD)
+    filesystem(drive).get_file("root/same", tmp_path / "same")
+    assert (tmp_path / "same").is_dir() is is_folder
+
+
 def test_partial_reads_and_peek_across_chunks():
     stream = IterStream(iter([b"abc", b"", b"de", b"fghi"]))
     assert stream.read1(0) == b""

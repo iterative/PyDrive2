@@ -151,6 +151,20 @@ def test_copy_file_to_new_directory(fs, remote_dir):
     assert fs.cat_file(source) == b"payload"
 
 
+def test_recursive_copy_copies_nested_files_and_empty_folders(fs, remote_dir):
+    source = remote_dir + "/source"
+    target = remote_dir + "/target"
+    fs.pipe_file(source + "/a.txt", b"a")
+    fs.pipe_file(source + "/nested/b.txt", b"b")
+    fs.makedirs(source + "/empty")
+
+    fs.copy(source, target, recursive=True)
+
+    assert fs.cat_file(target + "/a.txt") == b"a"
+    assert fs.cat_file(target + "/nested/b.txt") == b"b"
+    assert fs.isdir(target + "/empty")
+
+
 def test_invalidating_parent_reloads_replaced_mount(fs, remote_dir):
     mount = remote_dir + "/mount"
     fs.touch(mount + "/before")
@@ -441,6 +455,81 @@ def test_get_file(fs, tmpdir, remote_dir):
     fs.put_file(src_file, remote_dir + "/a.txt")
     fs.get_file(remote_dir + "/a.txt", dest_file)
     assert dest_file.read() == "data"
+
+
+def test_recursive_put_uploads_nested_files_and_empty_folders(
+    fs, tmp_path, remote_dir
+):
+    source = tmp_path / "source"
+    target = remote_dir + "/target"
+    (source / "nested").mkdir(parents=True)
+    (source / "empty").mkdir()
+    (source / "a.txt").write_bytes(b"a")
+    (source / "nested" / "b.txt").write_bytes(b"b")
+
+    fs.put(str(source), target, recursive=True)
+
+    assert fs.cat_file(target + "/a.txt") == b"a"
+    assert fs.cat_file(target + "/nested/b.txt") == b"b"
+    assert fs.isdir(target + "/empty")
+
+
+def test_recursive_get_downloads_nested_files_and_empty_folders(
+    fs, tmp_path, remote_dir
+):
+    source = remote_dir + "/source"
+    target = tmp_path / "target"
+    fs.pipe_file(source + "/a.txt", b"a")
+    fs.pipe_file(source + "/nested/b.txt", b"b")
+    fs.makedirs(source + "/empty")
+
+    fs.get(source, str(target), recursive=True)
+
+    assert (target / "a.txt").read_bytes() == b"a"
+    assert (target / "nested" / "b.txt").read_bytes() == b"b"
+    assert (target / "empty").is_dir()
+
+
+def test_recursive_get_with_maxdepth_creates_missing_local_folders(
+    fs, tmp_path, remote_dir
+):
+    source = remote_dir + "/source"
+    target = tmp_path / "target"
+    fs.pipe_file(source + "/a.txt", b"a")
+    fs.pipe_file(source + "/nested/b.txt", b"b")
+
+    fs.get(source, str(target), recursive=True, maxdepth=2)
+
+    assert (target / "a.txt").read_bytes() == b"a"
+    assert (target / "nested" / "b.txt").read_bytes() == b"b"
+
+
+def test_get_file_downloads_a_file_addressed_by_its_id(
+    fs, tmp_path, remote_dir
+):
+    name = uuid.uuid4().hex
+    target = tmp_path / "target"
+    fs.pipe_file(f"{remote_dir}/{name}", b"data")
+    (item,) = fs.client.ListFile({"q": f"name = '{name}'"}).GetList()
+    by_id = GDriveFileSystem(item["id"], fs.client.auth)
+
+    by_id.get_file(item["id"], target)
+
+    assert target.read_bytes() == b"data"
+
+
+def test_recursive_get_downloads_a_folder_addressed_by_its_id(
+    fs, tmp_path, remote_dir
+):
+    name = uuid.uuid4().hex
+    target = tmp_path / "target"
+    fs.pipe_file(f"{remote_dir}/{name}/a.txt", b"a")
+    (item,) = fs.client.ListFile({"q": f"name = '{name}'"}).GetList()
+    by_id = GDriveFileSystem(item["id"], fs.client.auth)
+
+    by_id.get(item["id"], str(target), recursive=True)
+
+    assert (target / "a.txt").read_bytes() == b"a"
 
 
 def test_get_file_callback(fs, tmpdir, remote_dir):
