@@ -9,6 +9,8 @@ from urllib.parse import urlsplit
 import pytest
 from googleapiclient.http import HttpMockSequence
 
+from pydrive2.auth import GoogleAuth
+from pydrive2.drive import GoogleDrive
 from pydrive2.files import (
     DEFAULT_FILE_FIELDS,
     ApiRequestError,
@@ -172,8 +174,8 @@ def test_upload_rejects_multiple_parents(mock_drive, metadata):
         ("modifiedDate", "modifiedTime"),
         ("lastViewedByMeDate", "viewedByMeTime"),
         ("labels", "starred"),
-        ("indexableText", "contentHints"),
-        ("thumbnail", "contentHints"),
+        ("indexableText", "'contentHints': {'indexableText'"),
+        ("thumbnail", "'contentHints': {'thumbnail'"),
     ],
 )
 @pytest.mark.parametrize(
@@ -191,27 +193,71 @@ def test_upload_rejects_a_drive_v2_field_and_names_its_replacement(
 
 @pytest.mark.parametrize(
     "parents",
-    [[{"id": "folder"}], [{"kind": "drive#parentReference", "id": "folder"}]],
-    ids=["id-only", "parent-reference"],
+    [
+        [{"id": "folder"}],
+        [{"kind": "drive#parentReference", "id": "folder"}],
+        {"id": "folder"},
+        "folder",
+        None,
+    ],
+    ids=["id-object", "parent-reference", "bare-object", "bare-id", "none"],
 )
 @pytest.mark.parametrize(
     "metadata", [{"name": "new"}, {"id": "existing"}], ids=["create", "update"]
 )
-def test_upload_rejects_drive_v2_parent_objects(mock_drive, metadata, parents):
+def test_upload_rejects_parents_that_are_not_a_list_of_ids(
+    mock_drive, metadata, parents
+):
     drive, requests = mock_drive()
     file = drive.CreateFile(dict(metadata, parents=parents))
-    with pytest.raises(TypeError, match="parent ID as a string"):
+    with pytest.raises(TypeError, match="list of parent ID strings"):
         file.Upload()
     assert not requests
 
 
-def test_upload_rejects_a_drive_v2_list_of_properties(mock_drive):
+V2_PROPERTY = {"key": "k", "value": "v", "visibility": "PRIVATE"}
+
+
+@pytest.mark.parametrize(
+    "properties", [[V2_PROPERTY], (V2_PROPERTY,)], ids=["list", "tuple"]
+)
+@pytest.mark.parametrize(
+    "metadata", [{"name": "new"}, {"id": "existing"}], ids=["create", "update"]
+)
+def test_upload_rejects_drive_v2_properties(mock_drive, metadata, properties):
     drive, requests = mock_drive()
-    properties = [{"key": "k", "value": "v", "visibility": "PRIVATE"}]
-    file = drive.CreateFile({"name": "new", "properties": properties})
+    file = drive.CreateFile(dict(metadata, properties=properties))
     with pytest.raises(TypeError, match="appProperties"):
         file.Upload()
     assert not requests
+
+
+def test_upload_rejects_a_drive_v2_field_after_a_metadata_read(mock_drive):
+    drive, requests = mock_drive(
+        response({"id": "existing", "name": "original"})
+    )
+    file = drive.CreateFile({"id": "existing", "title": "renamed"})
+    assert file["name"] == "original"
+    with pytest.raises(ValueError, match="'title'.*'name'"):
+        file.Upload()
+    assert [request[1] for request in requests] == ["GET"]
+
+
+def test_upload_rejects_a_drive_v2_field_before_signing_in(monkeypatch):
+    monkeypatch.setenv("GDRIVE_NON_INTERACTIVE", "1")
+    drive = GoogleDrive(GoogleAuth(settings_file=None))
+    with pytest.raises(ValueError, match="'title'.*'name'"):
+        drive.CreateFile({"title": "new"}).Upload()
+
+
+def test_insert_permission_rejects_a_drive_v2_field_before_signing_in(
+    monkeypatch,
+):
+    monkeypatch.setenv("GDRIVE_NON_INTERACTIVE", "1")
+    drive = GoogleDrive(GoogleAuth(settings_file=None))
+    permission = {"type": "anyone", "role": "reader", "withLink": True}
+    with pytest.raises(ValueError, match="'withLink'.*allowFileDiscovery"):
+        drive.CreateFile({"id": "file"}).InsertPermission(permission)
 
 
 def test_upload_sends_drive_v3_parents_and_properties(mock_drive):
@@ -231,7 +277,7 @@ def test_upload_sends_drive_v3_parents_and_properties(mock_drive):
 @pytest.mark.parametrize(
     ("field", "replacement"),
     [
-        ("value", "emailAddress"),
+        ("value", "omit it for type 'anyone'"),
         ("withLink", "allowFileDiscovery"),
         ("additionalRoles", "role"),
         ("expirationDate", "expirationTime"),

@@ -42,11 +42,11 @@ _V2_FILE_FIELDS = {
     "modifiedDate": "'modifiedTime'",
     "lastViewedByMeDate": "'viewedByMeTime'",
     "labels": "top-level fields such as 'starred' and 'trashed'",
-    "indexableText": "'contentHints'",
-    "thumbnail": "'contentHints'",
+    "indexableText": "{'contentHints': {'indexableText': text}}",
+    "thumbnail": "{'contentHints': {'thumbnail': thumbnail}}",
 }
 _V2_PERMISSION_FIELDS = {
-    "value": "'emailAddress' or 'domain'",
+    "value": "'emailAddress' or 'domain' (or omit it for type 'anyone')",
     "withLink": "'allowFileDiscovery' with the opposite value",
     "additionalRoles": "a 'role' such as 'commenter'",
     "expirationDate": "'expirationTime'",
@@ -83,17 +83,18 @@ def _reject_v2_fields(body, renamed):
             )
 
 
-def _reject_v2_file_metadata(body):
-    _reject_v2_fields(body, _V2_FILE_FIELDS)
-    parents = body.get("parents", [])
-    if not all(isinstance(parent, str) for parent in parents):
-        raise TypeError(
-            "Drive API v3 ignores parent objects. Pass the parent ID as a "
-            "string, for example {'parents': [folder_id]}."
-        )
-    if len(parents) > 1:
-        raise ValueError("A Drive v3 file can have only one parent")
-    if isinstance(body.get("properties"), list):
+def _reject_v2_file_metadata(metadata):
+    _reject_v2_fields(metadata, _V2_FILE_FIELDS)
+    if "parents" in metadata:
+        parents = metadata["parents"]
+        if not isinstance(parents, (list, tuple)) or not all(
+            isinstance(parent, str) for parent in parents
+        ):
+            raise TypeError(
+                "Drive API v3 expects 'parents' to be a list of parent ID "
+                "strings, for example {'parents': [folder_id]}."
+            )
+    if isinstance(metadata.get("properties"), (list, tuple)):
         raise TypeError(
             "Drive API v3 misreads a list of properties. Pass a mapping, for "
             "example {'properties': {key: value}}, and use 'appProperties' "
@@ -553,17 +554,23 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
         self.has_bom = not remove_bom
         self._export_mimetype = mimetype
 
-    @LoadAuth
     def Upload(self, param=None, *, media_mime_type=None):
         """Create or update a file, optionally importing uploaded media.
 
         For a Workspace import, set the destination MIME type in the file
         metadata and pass the source MIME type as media_mime_type.
         """
+        # A metadata read marks local keys clean, so check the whole file.
+        _reject_v2_file_metadata(self)
+        self._Upload(param, media_mime_type)
+
+    @LoadAuth
+    def _Upload(self, param, media_mime_type):
         params = dict(param or {}, supportsAllDrives=True)
         params["fields"] = params.get("fields") or DEFAULT_FILE_FIELDS
         body = self.GetChanges()
-        _reject_v2_file_metadata(body)
+        if len(body.get("parents", [])) > 1:
+            raise ValueError("A Drive v3 file can have only one parent")
         file_id = self._FileId() if self.uploaded else self.get("id")
         files = self.auth.service.files()
         if self.dirty["content"]:
@@ -678,7 +685,6 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
         metadata = self._Execute(request)
         return GoogleDriveFile(self.auth, metadata, uploaded=True)
 
-    @LoadAuth
     def InsertPermission(self, new_permission, param=None):
         """Insert a new permission. Re-fetches all permissions after call.
 
@@ -694,6 +700,10 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
         :rtype: object
         """
         _reject_v2_fields(new_permission, _V2_PERMISSION_FIELDS)
+        return self._InsertPermission(new_permission, param)
+
+    @LoadAuth
+    def _InsertPermission(self, new_permission, param):
         params = dict(
             param or {},
             fileId=self._FileId(),
