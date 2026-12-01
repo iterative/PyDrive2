@@ -1,44 +1,27 @@
-import unittest
+"""Test ApiAttr functions."""
 
 import pytest
 
-from pydrive2.auth import GoogleAuth
 from pydrive2.drive import GoogleDrive
-from pydrive2.test.test_util import (
-    pydrive_retry,
-    settings_file_path,
-    setup_credentials,
-)
+from pydrive2.test.test_util import pydrive_retry
+
+pytestmark = pytest.mark.drive
 
 
-@pytest.mark.drive
-class ApiAttributeTest(unittest.TestCase):
-    """Test ApiAttr functions."""
-
-    @classmethod
-    def setup_class(cls):
-        setup_credentials()
-
-    def test_UpdateMetadataNotInfinitelyNesting(self):
-        # Verify 'metadata' field present.
-        self.assertTrue(self.file1.metadata is not None)
-        pydrive_retry(self.file1.UpdateMetadata)
-
-        # Verify 'metadata' field still present.
-        self.assertTrue(self.file1.metadata is not None)
-        # Ensure no 'metadata' field in 'metadata' (i.e. nested).
-        self.assertTrue("metadata" not in self.file1.metadata)
-
-    def setUp(self):
-        ga = GoogleAuth(settings_file_path("default.yaml"))
-        ga.ServiceAuth()
-        self.drive = GoogleDrive(ga)
-        self.file1 = self.drive.CreateFile()
-        pydrive_retry(self.file1.Upload)
-
-    def tearDown(self):
-        pydrive_retry(self.file1.Delete)
+@pytest.fixture
+def file1(service_auth):
+    file = GoogleDrive(service_auth).CreateFile()
+    pydrive_retry(file.Upload)
+    yield file
+    pydrive_retry(file.Delete)
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_UpdateMetadataNotInfinitelyNesting(file1):
+    # Verify 'metadata' field present.
+    assert file1.metadata is not None
+    pydrive_retry(file1.UpdateMetadata)
+
+    # Verify 'metadata' field still present.
+    assert file1.metadata is not None
+    # Ensure no 'metadata' field in 'metadata' (i.e. nested).
+    assert "metadata" not in file1.metadata

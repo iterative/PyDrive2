@@ -1,106 +1,97 @@
-import os
-import unittest
+"""Tests operations of files.GoogleDriveFileList class.
+Equivalent to Files.list in Google Drive API.
+"""
 
 import pytest
 
-from pydrive2.auth import GoogleAuth
 from pydrive2.drive import GoogleDrive
 from pydrive2.test import test_util
-from pydrive2.test.test_util import (
-    pydrive_list_item,
-    pydrive_retry,
-    settings_file_path,
-    setup_credentials,
-)
+from pydrive2.test.test_util import pydrive_list_item, pydrive_retry
+
+pytestmark = pytest.mark.drive
 
 
-@pytest.mark.drive
-class GoogleDriveFileListTest(unittest.TestCase):
-    """Tests operations of files.GoogleDriveFileList class.
-    Equivalent to Files.list in Google Drive API.
-    """
+@pytest.fixture(scope="module")
+def title():
+    return test_util.CreateRandomFileName()
 
-    @classmethod
-    def setUpClass(cls):
-        setup_credentials()
 
-        cls.ga = GoogleAuth(settings_file_path("default.yaml"))
-        cls.ga.ServiceAuth()
-        cls.drive = GoogleDrive(cls.ga)
-        cls.title = test_util.CreateRandomFileName()
-        cls.file_list = []
+@pytest.fixture(scope="module")
+def file_list(service_auth, title):
+    drive = GoogleDrive(service_auth)
+    files = []
+    try:
         for _ in range(10):
-            file = cls.drive.CreateFile({"name": cls.title})
+            file = drive.CreateFile({"name": title})
             pydrive_retry(file.Upload)
-            cls.addClassCleanup(pydrive_retry, file.Delete)
-            cls.file_list.append(file)
+            files.append(file)
+        yield files
+    finally:
+        for file in files:
+            pydrive_retry(file.Delete)
 
-    def test_01_Files_List_GetList(self):
-        drive = GoogleDrive(self.ga)
-        query = f"name = '{self.title}' and trashed = false"
-        for file1 in pydrive_list_item(drive, query):
-            found = False
-            for file2 in pydrive_list_item(drive, query):
-                if file1["id"] == file2["id"]:
-                    found = True
-            self.assertEqual(found, True)
 
-    def test_02_Files_List_ForLoop(self):
-        drive = GoogleDrive(self.ga)
-        query = f"name = '{self.title}' and trashed = false"
-        files = list(pydrive_list_item(drive, query, 2))
-        for file1 in self.file_list:
-            found = False
-            for file2 in files:
-                if file1["id"] == file2["id"]:
-                    found = True
-            self.assertEqual(found, True)
+def test_01_Files_List_GetList(service_auth, title, file_list):
+    drive = GoogleDrive(service_auth)
+    query = f"name = '{title}' and trashed = false"
+    files = pydrive_retry(lambda: drive.ListFile({"q": query}).GetList())
+    for file1 in file_list:
+        found = False
+        for file2 in files:
+            if file1["id"] == file2["id"]:
+                found = True
+        assert found
 
-    def test_03_Files_List_GetList_Iterate(self):
-        drive = GoogleDrive(self.ga)
-        flist = drive.ListFile(
-            {
-                "q": f"name = '{self.title}' and trashed = false",
-                "pageSize": 2,
-            }
-        )
-        files = []
-        while True:
-            try:
-                x = pydrive_retry(flist.GetList)
-                self.assertTrue(len(x) <= 2)
-                files.extend(x)
-            except StopIteration:
-                break
-        for file1 in self.file_list:
-            found = False
-            for file2 in files:
-                if file1["id"] == file2["id"]:
-                    found = True
-            self.assertEqual(found, True)
 
-    def test_File_List_Folders(self):
-        drive = GoogleDrive(self.ga)
-        folder1 = drive.CreateFile(
-            {
-                "mimeType": "application/vnd.google-apps.folder",
-                "name": self.title,
-            }
-        )
-        pydrive_retry(folder1.Upload)
-        self.addCleanup(pydrive_retry, folder1.Delete)
-        query = f"name = '{self.title}' and trashed = false"
-        self.assertCountEqual(
-            [file["id"] for file in pydrive_list_item(drive, query)],
-            [file["id"] for file in self.file_list] + [folder1["id"]],
-        )
+def test_02_Files_List_ForLoop(service_auth, title, file_list):
+    drive = GoogleDrive(service_auth)
+    query = f"name = '{title}' and trashed = false"
+    files = list(pydrive_list_item(drive, query, 2))
+    for file1 in file_list:
+        found = False
+        for file2 in files:
+            if file1["id"] == file2["id"]:
+                found = True
+        assert found
 
-    def DeleteOldFile(self, file_name):
+
+def test_03_Files_List_GetList_Iterate(service_auth, title, file_list):
+    drive = GoogleDrive(service_auth)
+    flist = drive.ListFile(
+        {
+            "q": f"name = '{title}' and trashed = false",
+            "pageSize": 2,
+        }
+    )
+    files = []
+    while True:
         try:
-            os.remove(file_name)
-        except OSError:
-            pass
+            x = pydrive_retry(flist.GetList)
+            assert len(x) <= 2
+            files.extend(x)
+        except StopIteration:
+            break
+    for file1 in file_list:
+        found = False
+        for file2 in files:
+            if file1["id"] == file2["id"]:
+                found = True
+        assert found
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_File_List_Folders(service_auth, title, file_list):
+    drive = GoogleDrive(service_auth)
+    folder1 = drive.CreateFile(
+        {
+            "mimeType": "application/vnd.google-apps.folder",
+            "name": title,
+        }
+    )
+    pydrive_retry(folder1.Upload)
+    try:
+        query = f"name = '{title}' and trashed = false"
+        assert sorted(
+            file["id"] for file in pydrive_list_item(drive, query)
+        ) == sorted([file["id"] for file in file_list] + [folder1["id"]])
+    finally:
+        pydrive_retry(folder1.Delete)
