@@ -739,7 +739,7 @@ def test_missing_field_of_a_fetched_file_raises_key_error_with_its_name(
     file = drive.CreateFile({"id": "file"})
     file.FetchMetadata()
     with pytest.raises(KeyError) as error:
-        file["owners"]
+        _ = file["owners"]
     assert error.value.args == ("owners",)
 
 
@@ -758,7 +758,7 @@ def test_reading_a_drive_v2_field_names_its_replacement(
     drive, _ = mock_drive(response({"id": "file", "name": "note"}))
     file = drive.CreateFile({"id": "file"})
     with pytest.raises(KeyError) as error:
-        file[field]
+        _ = file[field]
     assert error.value.args == (field,)
     (note,) = error.value.__notes__
     assert replacement in note
