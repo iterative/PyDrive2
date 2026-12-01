@@ -161,7 +161,11 @@ class GoogleAuth(ApiAttributeMixin):
         if not settings:
             # Copy the defaults, but keep a credential dictionary set on them.
             store = self.DEFAULT_SETTINGS.get("save_credentials_dict")
-            settings = copy.deepcopy(self.DEFAULT_SETTINGS, {id(store): store})
+            defaults = copy.deepcopy(self.DEFAULT_SETTINGS, {id(store): store})
+            if isinstance(settings, dict):
+                settings.update(defaults)
+            else:
+                settings = defaults
         self.settings = settings
         ValidateSettings(self.settings)
 

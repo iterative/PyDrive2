@@ -535,23 +535,29 @@ def test_credential_dictionary_on_the_class_default_receives_the_token(
     assert json.loads(saved["user"])["token"] == "token"
 
 
-def test_filesystems_do_not_share_their_scope_list(tmp_path, mocker):
-    mocker.patch(
-        "google_auth_oauthlib.flow.InstalledAppFlow.run_local_server",
-        return_value=Credentials("token"),
-    )
+def test_filesystems_do_not_share_their_scope_list():
     first, second = (
         GDriveFileSystem(
             "root",
             client_id="id",
             client_secret="secret",
-            client_json_file_path=str(tmp_path / name),
+            client_json=Credentials("token").to_json(),
             skip_instance_cache=True,
         )
-        for name in ("first.json", "second.json")
+        for _ in range(2)
     )
     first.client.auth.settings["oauth_scope"].append("extra")
     assert "extra" not in second.client.auth.settings["oauth_scope"]
+
+
+def test_empty_settings_dictionary_becomes_the_settings_of_the_instance(
+    default_settings,
+):
+    settings = {}
+    auth = GoogleAuth(settings=settings)
+    assert auth.settings is settings
+    assert settings["client_config_file"] == "client_secrets.json"
+    assert settings["oauth_scope"] is not default_settings["oauth_scope"]
 
 
 def test_credentials_file_rejects_symlinks(tmp_path):
