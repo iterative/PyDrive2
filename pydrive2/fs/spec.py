@@ -695,8 +695,12 @@ class GDriveFileSystem(AbstractFileSystem):
         item_id = _select_item_id(path, match.ids)
         if base or self.root in _ROOT_ALIASES:
             return item_id, item_id in match.folders
-        mime_type = self._get_root_metadata().get("mimeType")
-        return item_id, mime_type == FOLDER_MIME_TYPE
+        metadata = self._get_root_metadata()
+        if metadata.get("trashed"):
+            raise FileNotFoundError(
+                errno.ENOENT, os.strerror(errno.ENOENT), path
+            )
+        return item_id, metadata.get("mimeType") == FOLDER_MIME_TYPE
 
     @_gdrive_retry
     def _gdrive_create_dir(self, parent_id, name):
@@ -974,11 +978,12 @@ class GDriveFileSystem(AbstractFileSystem):
 
     def cp_file(self, lpath, rpath, **kwargs):
         """Ask Drive to copy the file directly into the destination folder."""
-        parent, name = self._split_file_path(rpath)
+        self._split_mounted_path(rpath)
         source_id, is_folder = self._lookup_item(lpath)
         if is_folder:
             self.makedirs(rpath, exist_ok=True)
             return
+        parent, name = self._split_file_path(rpath)
         parent_id = self._get_item_id(parent, create=True)
         self._gdrive_copy_file(source_id, parent_id, name)
         self._dirs.file_added(parent_id, name)
@@ -1065,6 +1070,9 @@ class GDriveFileSystem(AbstractFileSystem):
             if is_folder:
                 os.makedirs(lpath, exist_ok=True)
                 return None
+            parent = os.path.dirname(os.fspath(lpath))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
             return self._gdrive_get_file(
                 item_id, lpath, callback=callback, block_size=block_size
             )

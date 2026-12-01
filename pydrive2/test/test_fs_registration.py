@@ -121,9 +121,34 @@ def test_writes_require_filename(mock_drive, tmp_path, url):
             fs.upload_fobj(io.BytesIO(), destination)
         with pytest.raises(ValueError, match="folder ID and name"):
             fs.put_file(local, destination)
-        with pytest.raises(ValueError, match="folder ID and name"):
-            fs.cp_file(f"{fs.root}/source", destination)
     assert not requests
+
+
+SOURCE_LOOKUP = response(
+    {"files": [{"name": "source", "id": "S", "mimeType": "text/plain"}]}
+)
+
+
+@pytest.mark.parametrize(
+    ("url", "responses"),
+    [
+        ("gdrive://", [SOURCE_LOOKUP]),
+        ("gdrive://root", [SOURCE_LOOKUP]),
+        (
+            "gdrive://FoLdEr/",
+            [response({"mimeType": FOLDER_MIME_TYPE}), SOURCE_LOOKUP],
+        ),
+        ("gdrive://appDataFolder", [SOURCE_LOOKUP]),
+    ],
+)
+def test_copying_a_file_onto_the_root_requires_a_filename(
+    mock_drive, url, responses
+):
+    drive, requests = mock_drive(*responses)
+    fs, path = fsspec.core.url_to_fs(url, google_auth=drive.auth)
+    with pytest.raises(ValueError, match="folder ID and name"):
+        fs.cp_file(f"{fs.root}/source", path)
+    assert all(request[1] == "GET" for request in requests)
 
 
 def test_copy_to_implicit_root(mock_drive):
