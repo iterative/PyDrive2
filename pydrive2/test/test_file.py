@@ -1090,7 +1090,6 @@ def probe_v2_fields(drive):
     """Temporary: record what Drive v3 does with Drive v2 field names."""
     observed = {}
     created = []
-    stamp = "2001-02-03T04:05:06.000Z"
 
     def outcome(call):
         try:
@@ -1117,87 +1116,59 @@ def probe_v2_fields(drive):
     def create(metadata, fields):
         return outcome(lambda: read(upload(metadata), fields))
 
-    def rename_with_title():
-        file = upload({"name": "probe-before"})
-        file["title"] = "probe-after"
-        file.Upload()
-        return read(file, "name")
-
-    def permission(body):
-        file = upload({"name": "probe-permission"})
-        granted = file.InsertPermission(body)
-        return {
-            key: granted.get(key)
-            for key in ("type", "role", "allowFileDiscovery")
+    folder = drive.CreateFile(
+        {
+            "name": "probe-folder",
+            "mimeType": "application/vnd.google-apps.folder",
         }
+    )
+    folder.Upload()
+    created.append(folder)
+    target = folder["id"]
 
-    def first_page(param):
-        return len(next(drive.ListFile(param)))
+    def placed(metadata):
+        parents = read(upload(metadata), "parents")["parents"]
+        return (
+            "in the folder" if parents == [target] else f"elsewhere: {parents}"
+        )
 
-    missing = test_util.CreateRandomFileName()
-    observed["create: title only"] = create({"title": "probe-title"}, "name")
-    observed["update: title"] = outcome(rename_with_title)
-    observed["create: modifiedTime (v3)"] = create(
-        {"name": "probe", "modifiedTime": stamp}, "modifiedTime"
+    def move(parents):
+        file = upload({"name": "probe-move"})
+        file["parents"] = parents
+        file.Upload()
+        after = read(file, "parents")["parents"]
+        return "in the folder" if after == [target] else f"elsewhere: {after}"
+
+    observed["create: parent ID string (v3)"] = outcome(
+        lambda: placed({"name": "probe", "parents": [target]})
     )
-    observed["create: modifiedDate"] = create(
-        {"name": "probe", "modifiedDate": stamp}, "modifiedTime"
+    observed["create: parent object"] = outcome(
+        lambda: placed({"name": "probe", "parents": [{"id": target}]})
     )
-    observed["create: createdDate"] = create(
-        {"name": "probe", "createdDate": stamp}, "createdTime"
-    )
-    observed["create: lastViewedByMeDate"] = create(
-        {"name": "probe", "lastViewedByMeDate": stamp}, "viewedByMeTime"
-    )
-    observed["create: labels.starred"] = create(
-        {"name": "probe", "labels": {"starred": True}}, "starred"
-    )
-    observed["create: indexableText"] = create(
-        {"name": "probe", "indexableText": {"text": "probe"}}, "name"
-    )
-    observed["create: unknown field"] = create(
-        {"name": "probe", "notADriveField": "x"}, "name"
-    )
-    observed["create: v2 parent objects"] = create(
-        {"name": "probe", "parents": [{"id": "root"}]}, "name"
-    )
-    observed["permission: withLink true"] = outcome(
-        lambda: permission(
-            {"type": "anyone", "role": "reader", "withLink": True}
-        )
-    )
-    observed["permission: withLink false"] = outcome(
-        lambda: permission(
-            {"type": "anyone", "role": "reader", "withLink": False}
-        )
-    )
-    observed["permission: additionalRoles"] = outcome(
-        lambda: permission(
+    observed["create: parent reference with kind"] = outcome(
+        lambda: placed(
             {
-                "type": "anyone",
-                "role": "reader",
-                "additionalRoles": ["commenter"],
+                "name": "probe",
+                "parents": [{"kind": "drive#parentReference", "id": target}],
             }
         )
     )
-    observed["permission: value"] = outcome(
-        lambda: permission(
-            {
-                "type": "user",
-                "role": "reader",
-                "value": "nobody@example.invalid",
-            }
-        )
+    observed["move: parent ID string (v3)"] = outcome(lambda: move([target]))
+    observed["move: parent object"] = outcome(lambda: move([{"id": target}]))
+    observed["create: labels.trashed"] = create(
+        {"name": "probe", "labels": {"trashed": True}}, "trashed"
     )
-    observed["list: q with title"] = outcome(
-        lambda: first_page({"q": f"title = '{missing}'"})
+    observed["create: properties as a v2 list"] = create(
+        {
+            "name": "probe",
+            "properties": [{"key": "k", "value": "v", "visibility": "PUBLIC"}],
+        },
+        "properties",
     )
-    observed["list: orderBy title"] = outcome(
-        lambda: first_page({"q": f"name = '{missing}'", "orderBy": "title"})
+    observed["create: properties as a v3 map"] = create(
+        {"name": "probe", "properties": {"k": "v"}}, "properties"
     )
-    observed["list: maxResults"] = outcome(
-        lambda: first_page({"q": f"name = '{missing}'", "maxResults": 1})
-    )
+    created.reverse()
     for file in created:
         outcome(file.Delete)
     return observed
