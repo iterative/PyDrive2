@@ -32,6 +32,7 @@ from pydrive2.auth import (
     InvalidCredentialsError,
 )
 from pydrive2.drive import GoogleDrive
+from pydrive2.fs import GDriveFileSystem
 from pydrive2.fs.spec import GDriveAuthError, _client_auth
 from pydrive2.settings import InvalidConfigError
 
@@ -472,6 +473,201 @@ def test_failed_file_save_preserves_previous_credentials(tmp_path, mocker):
     assert set(tmp_path.iterdir()) == original_files
 
 
+LEGACY_CREDENTIALS = json.dumps(
+    {"_class": "OAuth2Credentials", "access_token": "old"}
+)
+
+
+def test_loading_a_credentials_file_saved_by_1x_names_the_file_and_the_cause(
+    tmp_path,
+):
+    path = tmp_path / "credentials.json"
+    path.write_text(LEGACY_CREDENTIALS)
+    auth = GoogleAuth(settings_file=None)
+    with pytest.raises(
+        InvalidCredentialsError, match="saved by PyDrive2 1.x"
+    ) as error:
+        auth.LoadCredentialsFile(path)
+    assert str(path) in str(error.value)
+
+
+def test_loading_dictionary_credentials_saved_by_1x_names_the_cause():
+    auth = GoogleAuth(
+        settings={
+            "client_config_backend": "file",
+            "save_credentials": True,
+            "save_credentials_backend": "dictionary",
+            "save_credentials_dict": {"user": LEGACY_CREDENTIALS},
+            "save_credentials_key": "user",
+        }
+    )
+    with pytest.raises(
+        InvalidCredentialsError, match="saved by PyDrive2 1.x"
+    ) as error:
+        auth.LoadCredentials()
+    assert "new save_credentials_key" in str(error.value)
+    assert "save_credentials_key 'user'" in str(error.value)
+
+
+def test_loading_a_bare_token_response_is_not_called_a_1x_file(tmp_path):
+    path = tmp_path / "token.json"
+    path.write_text(json.dumps({"access_token": "token", "expires_in": 3599}))
+    auth = GoogleAuth(settings_file=None)
+    with pytest.raises(
+        InvalidCredentialsError, match="not in the format"
+    ) as error:
+        auth.LoadCredentialsFile(path)
+    assert "1.x" not in str(error.value)
+
+
+def test_loading_a_credentials_file_that_is_not_json_names_the_file(tmp_path):
+    path = tmp_path / "credentials.json"
+    path.write_text("not json")
+    auth = GoogleAuth(settings_file=None)
+    with pytest.raises(
+        InvalidCredentialsError, match="Expecting value"
+    ) as error:
+        auth.LoadCredentialsFile(path)
+    assert str(path) in str(error.value)
+
+
+def test_missing_client_secrets_file_is_named_with_the_reason(tmp_path):
+    path = tmp_path / "client_secrets.json"
+    auth = GoogleAuth(settings_file=None)
+    with pytest.raises(InvalidConfigError, match="No such file") as error:
+        auth.LoadClientConfigFile(path)
+    assert str(path) in str(error.value)
+
+
+def test_incomplete_client_secrets_file_names_the_missing_key(tmp_path):
+    path = tmp_path / "client_secrets.json"
+    client = {
+        "client_id": "id",
+        "auth_uri": "https://example.test/auth",
+        "token_uri": TOKEN_URI,
+        "redirect_uris": ["http://localhost"],
+    }
+    path.write_text(json.dumps({"installed": client}))
+    auth = GoogleAuth(settings_file=None)
+    with pytest.raises(
+        InvalidConfigError, match="missing 'client_secret'"
+    ) as error:
+        auth.LoadClientConfigFile(path)
+    assert str(path) in str(error.value)
+
+
+def test_client_secrets_file_of_another_kind_names_what_is_expected(tmp_path):
+    path = tmp_path / "service_account.json"
+    path.write_text(json.dumps({"type": "service_account", "project_id": "p"}))
+    auth = GoogleAuth(settings_file=None)
+    with pytest.raises(
+        InvalidConfigError, match="'web' or 'installed'"
+    ) as error:
+        auth.LoadClientConfigFile(path)
+    assert str(path) in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("redirect_uris"), [[], "http://localhost"], ids=["empty", "string"]
+)
+def test_client_secrets_file_without_a_redirect_uri_list_names_the_field(
+    tmp_path, redirect_uris
+):
+    client = {
+        "client_id": "id",
+        "client_secret": "secret",
+        "auth_uri": "https://example.test/auth",
+        "token_uri": TOKEN_URI,
+        "redirect_uris": redirect_uris,
+    }
+    path = tmp_path / "client_secrets.json"
+    path.write_text(json.dumps({"installed": client}))
+    auth = GoogleAuth(settings_file=None)
+    with pytest.raises(InvalidConfigError, match="'redirect_uris'") as error:
+        auth.LoadClientConfigFile(path)
+    assert str(path) in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "content", ['["web"]', "null", "123", '{"web": "client"}']
+)
+def test_client_secrets_file_that_is_not_a_client_object_says_what_is_expected(
+    tmp_path, content
+):
+    path = tmp_path / "client_secrets.json"
+    path.write_text(content)
+    auth = GoogleAuth(settings_file=None)
+    with pytest.raises(InvalidConfigError, match="'web' or 'installed'"):
+        auth.LoadClientConfigFile(path)
+
+
+def test_filesystem_error_for_a_missing_key_file_names_the_file(tmp_path):
+    path = tmp_path / "missing.json"
+    with pytest.raises(GDriveAuthError, match="No such file") as error:
+        GDriveFileSystem(
+            "root", use_service_account=True, client_json_file_path=str(path)
+        )
+    assert str(path) in str(error.value)
+
+
+def test_filesystem_error_for_a_malformed_key_file_names_the_file(tmp_path):
+    path = tmp_path / "service_account.json"
+    path.write_text('{"type": "service_account",')
+    with pytest.raises(GDriveAuthError, match="Expecting") as error:
+        GDriveFileSystem(
+            "root", use_service_account=True, client_json_file_path=str(path)
+        )
+    assert str(path) in str(error.value)
+
+
+def test_filesystem_error_for_1x_client_json_does_not_mention_a_dictionary():
+    with pytest.raises(
+        GDriveAuthError, match="saved by PyDrive2 1.x"
+    ) as error:
+        GDriveFileSystem(
+            "root",
+            client_id="id",
+            client_secret="secret",
+            client_json=LEGACY_CREDENTIALS,
+        )
+    assert "in client_json" in str(error.value)
+    assert "save_credentials_key" not in str(error.value)
+
+
+def test_filesystem_error_for_an_unreachable_token_server_says_so(
+    monkeypatch, service_info
+):
+    def request(http, uri, method="GET", body=None, **kwargs):
+        raise httplib2.ServerNotFoundError("Unable to find the server")
+
+    monkeypatch.setattr(httplib2.Http, "request", request)
+    with pytest.raises(GDriveAuthError, match="could not reach Google"):
+        GDriveFileSystem(
+            "root",
+            use_service_account=True,
+            client_json=json.dumps(service_info),
+        )
+
+
+def test_filesystem_refresh_error_leaves_out_the_token_response(
+    monkeypatch, service_info
+):
+    def request(http, uri, method="GET", body=None, **kwargs):
+        response = json.dumps({"id_token": "secret-value"}).encode()
+        return httplib2.Response({"status": "200"}), response
+
+    monkeypatch.setattr(httplib2.Http, "request", request)
+    with pytest.raises(
+        GDriveAuthError, match="could not be refreshed"
+    ) as error:
+        GDriveFileSystem(
+            "root",
+            use_service_account=True,
+            client_json=json.dumps(service_info),
+        )
+    assert "secret-value" not in str(error.value)
+
+
 def test_credentials_file_rejects_symlinks(tmp_path):
     auth = GoogleAuth(settings_file=None)
     auth.credentials = Credentials("test")
@@ -857,7 +1053,7 @@ def test_fsspec_upgrade_uses_new_cache(tmp_path, mocker):
         {"client_json": legacy},
         {"client_json_file_path": str(old_path)},
     ):
-        with pytest.raises(GDriveAuthError, match="sign in again") as exc:
+        with pytest.raises(GDriveAuthError, match="PyDrive2 1.x") as exc:
             _client_auth("client", "secret", **source)
         assert isinstance(exc.value.__cause__, InvalidCredentialsError)
     assert old_path.read_text() == legacy
