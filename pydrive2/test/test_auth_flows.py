@@ -1124,7 +1124,9 @@ def test_noninteractive_refresh_handler(monkeypatch):
 
 
 def test_fsspec_upgrade_uses_new_cache(tmp_path, mocker):
-    mocker.patch("appdirs.user_cache_dir", return_value=str(tmp_path))
+    mocker.patch(
+        "pydrive2.fs.spec._user_cache_dir", return_value=str(tmp_path)
+    )
     legacy = json.dumps({"_class": "OAuth2Credentials", "access_token": "old"})
     old_path = tmp_path / "client" / "default.json"
     old_path.parent.mkdir()
