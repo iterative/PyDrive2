@@ -26,4 +26,4 @@ step fails. Their offline results are visible in the same jobs.
 
 To land a reviewed external change, a maintainer can open a PR from a
 branch in this repository. The required ``Live Drive tests`` check passes
-when every matrix job succeeds.
+when every test job succeeds.
