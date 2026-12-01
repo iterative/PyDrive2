@@ -35,6 +35,23 @@ WORKSPACE_EXPORT_TYPES = frozenset(
     }
 )
 
+# Drive v3 ignores fields it does not know, so these would be dropped silently.
+_V2_FILE_FIELDS = {
+    "title": "'name'",
+    "createdDate": "'createdTime'",
+    "modifiedDate": "'modifiedTime'",
+    "lastViewedByMeDate": "'viewedByMeTime'",
+    "labels": "top-level fields such as 'starred' and 'trashed'",
+    "indexableText": "'contentHints'",
+    "thumbnail": "'contentHints'",
+}
+_V2_PERMISSION_FIELDS = {
+    "value": "'emailAddress' or 'domain'",
+    "withLink": "'allowFileDiscovery' with the opposite value",
+    "additionalRoles": "a 'role' such as 'commenter'",
+    "expirationDate": "'expirationTime'",
+}
+
 # Usage: MIME_TYPE_TO_BOM['<Google Drive mime type>']['<download mimetype>'].
 MIME_TYPE_TO_BOM = {
     "application/vnd.google-apps.document": {"text/plain": "\ufeff".encode()}
@@ -55,6 +72,33 @@ def _ensure_field(fields, required):
                 return fields
             start = index + 1
     return f"{required},{fields}" if fields else required
+
+
+def _reject_v2_fields(body, renamed):
+    for old, new in renamed.items():
+        if old in body:
+            raise ValueError(
+                f"{old!r} is a Drive API v2 field that Drive API v3 ignores. "
+                f"Use {new} instead."
+            )
+
+
+def _reject_v2_file_metadata(body):
+    _reject_v2_fields(body, _V2_FILE_FIELDS)
+    parents = body.get("parents", [])
+    if not all(isinstance(parent, str) for parent in parents):
+        raise TypeError(
+            "Drive API v3 ignores parent objects. Pass the parent ID as a "
+            "string, for example {'parents': [folder_id]}."
+        )
+    if len(parents) > 1:
+        raise ValueError("A Drive v3 file can have only one parent")
+    if isinstance(body.get("properties"), list):
+        raise TypeError(
+            "Drive API v3 misreads a list of properties. Pass a mapping, for "
+            "example {'properties': {key: value}}, and use 'appProperties' "
+            "for private ones."
+        )
 
 
 class FileNotUploadedError(RuntimeError):
@@ -519,8 +563,7 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
         params = dict(param or {}, supportsAllDrives=True)
         params["fields"] = params.get("fields") or DEFAULT_FILE_FIELDS
         body = self.GetChanges()
-        if len(body.get("parents", [])) > 1:
-            raise ValueError("A Drive v3 file can have only one parent")
+        _reject_v2_file_metadata(body)
         file_id = self._FileId() if self.uploaded else self.get("id")
         files = self.auth.service.files()
         if self.dirty["content"]:
@@ -650,6 +693,7 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
         :return: The permission object.
         :rtype: object
         """
+        _reject_v2_fields(new_permission, _V2_PERMISSION_FIELDS)
         params = dict(
             param or {},
             fileId=self._FileId(),

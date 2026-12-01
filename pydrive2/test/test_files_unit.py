@@ -164,6 +164,89 @@ def test_upload_rejects_multiple_parents(mock_drive, metadata):
     assert not requests
 
 
+@pytest.mark.parametrize(
+    ("field", "replacement"),
+    [
+        ("title", "name"),
+        ("createdDate", "createdTime"),
+        ("modifiedDate", "modifiedTime"),
+        ("lastViewedByMeDate", "viewedByMeTime"),
+        ("labels", "starred"),
+        ("indexableText", "contentHints"),
+        ("thumbnail", "contentHints"),
+    ],
+)
+@pytest.mark.parametrize(
+    "metadata", [{"name": "new"}, {"id": "existing"}], ids=["create", "update"]
+)
+def test_upload_rejects_a_drive_v2_field_and_names_its_replacement(
+    mock_drive, metadata, field, replacement
+):
+    drive, requests = mock_drive()
+    file = drive.CreateFile(dict(metadata, **{field: "value"}))
+    with pytest.raises(ValueError, match=f"'{field}'.*{replacement}"):
+        file.Upload()
+    assert not requests
+
+
+@pytest.mark.parametrize(
+    "parents",
+    [[{"id": "folder"}], [{"kind": "drive#parentReference", "id": "folder"}]],
+    ids=["id-only", "parent-reference"],
+)
+@pytest.mark.parametrize(
+    "metadata", [{"name": "new"}, {"id": "existing"}], ids=["create", "update"]
+)
+def test_upload_rejects_drive_v2_parent_objects(mock_drive, metadata, parents):
+    drive, requests = mock_drive()
+    file = drive.CreateFile(dict(metadata, parents=parents))
+    with pytest.raises(TypeError, match="parent ID as a string"):
+        file.Upload()
+    assert not requests
+
+
+def test_upload_rejects_a_drive_v2_list_of_properties(mock_drive):
+    drive, requests = mock_drive()
+    properties = [{"key": "k", "value": "v", "visibility": "PRIVATE"}]
+    file = drive.CreateFile({"name": "new", "properties": properties})
+    with pytest.raises(TypeError, match="appProperties"):
+        file.Upload()
+    assert not requests
+
+
+def test_upload_sends_drive_v3_parents_and_properties(mock_drive):
+    drive, requests = mock_drive(response({"id": "new"}))
+    metadata = {
+        "name": "new",
+        "parents": ["folder"],
+        "properties": {"k": "v"},
+        "appProperties": {"private": "v"},
+        "modifiedTime": "2001-02-03T04:05:06.000Z",
+    }
+    drive.CreateFile(metadata).Upload()
+    (create,) = requests
+    assert json.loads(create[2]) == metadata
+
+
+@pytest.mark.parametrize(
+    ("field", "replacement"),
+    [
+        ("value", "emailAddress"),
+        ("withLink", "allowFileDiscovery"),
+        ("additionalRoles", "role"),
+        ("expirationDate", "expirationTime"),
+    ],
+)
+def test_insert_permission_rejects_a_drive_v2_field_and_names_its_replacement(
+    mock_drive, field, replacement
+):
+    drive, requests = mock_drive()
+    permission = {"type": "anyone", "role": "reader", field: "value"}
+    with pytest.raises(ValueError, match=f"'{field}'.*{replacement}"):
+        drive.CreateFile({"id": "file"}).InsertPermission(permission)
+    assert not requests
+
+
 def test_custom_transport_is_used_without_mutating_params(mock_drive):
     drive, default_requests = mock_drive()
     http = HttpMockSequence(
