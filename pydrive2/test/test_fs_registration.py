@@ -32,8 +32,30 @@ def test_fsspec_discovers_backend_without_eager_import():
     )
 
 
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({"client_json": "{}"}, "client_id and client_secret"),
+        ({"client_json_file_path": "token"}, "client_id and client_secret"),
+        ({"client_id": "id"}, "client_id and client_secret"),
+        (
+            {
+                "use_service_account": True,
+                "client_id": "id",
+                "client_secret": "secret",
+            },
+            "service account needs its key",
+        ),
+    ],
+    ids=["token-only", "token-file-only", "no-secret", "service-no-key"],
+)
+def test_filesystem_names_the_credentials_it_still_needs(options, expected):
+    with pytest.raises(ValueError, match=expected):
+        GDriveFileSystem("root", **options)
+
+
 def test_filesystem_factory(mock_drive):
-    with pytest.raises(ValueError, match="Specify credentials"):
+    with pytest.raises(ValueError, match="client_id and client_secret"):
         fsspec.filesystem("gdrive")
     drive, requests = mock_drive()
     fs = fsspec.filesystem("gdrive", google_auth=drive.auth)

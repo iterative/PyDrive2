@@ -22,6 +22,10 @@ Service accounts use their configured JSON or PKCS12 signing key. Keep the
 key available to the application. Deployments that relied solely on a
 saved service-account token need to provision the signing key.
 
+Requests now time out after 60 seconds without a response. They used to
+wait without a limit. Pass ``GoogleAuth(http_timeout=None)`` to keep the old
+behaviour.
+
 Filesystem directory lookups
 ----------------------------
 

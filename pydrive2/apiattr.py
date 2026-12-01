@@ -11,6 +11,8 @@ class ApiAttribute:
 
     def __get__(self, obj, type=None):
         """Accesses value of this attribute."""
+        if obj is None:
+            return self
         return obj.attr.get(self.name)
 
     def __set__(self, obj, value):
@@ -19,12 +21,9 @@ class ApiAttribute:
         if obj.dirty.get(self.name) is not None:
             obj.dirty[self.name] = True
 
-    def __del__(self, obj=None):
+    def __delete__(self, obj):
         """Delete value of this attribute."""
-        if not obj:
-            return
-
-        del obj.attr[self.name]
+        obj.attr.pop(self.name, None)
         if obj.dirty.get(self.name) is not None:
             del obj.dirty[self.name]
 

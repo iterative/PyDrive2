@@ -16,7 +16,7 @@ from google.auth.exceptions import RefreshError as GoogleRefreshError
 from google.oauth2 import credentials as user_credentials
 from google.oauth2 import service_account
 from google_auth_httplib2 import AuthorizedHttp, Request
-from google_auth_oauthlib.flow import InstalledAppFlow
+from google_auth_oauthlib.flow import InstalledAppFlow, WSGITimeoutError
 from googleapiclient.discovery import build
 from oauthlib.oauth2 import AccessDeniedError, OAuth2Error
 
@@ -136,12 +136,15 @@ class GoogleAuth(ApiAttributeMixin):
     auth_method = ApiAttribute("auth_method")
 
     def __init__(
-        self, settings_file="settings.yaml", http_timeout=None, settings=None
+        self, settings_file="settings.yaml", http_timeout=60, settings=None
     ):
         """Create an instance of GoogleAuth.
 
         :param settings_file: path of settings file. 'settings.yaml' by default.
         :type settings_file: str.
+        :param http_timeout: seconds to wait on a connection before raising
+            TimeoutError. None waits without a limit.
+        :type http_timeout: float.
         :param settings: settings dict.
         :type settings: dict.
         """
@@ -257,6 +260,11 @@ class GoogleAuth(ApiAttributeMixin):
                 if exc.errno not in (errno.EADDRINUSE, errno.EACCES):
                     raise
                 continue
+            except WSGITimeoutError:
+                raise AuthenticationError(
+                    f"No sign-in response reached {host_name}:{port}. "
+                    "Check that the browser can open that address."
+                ) from None
             except AccessDeniedError as exc:
                 raise AuthenticationRejected(
                     "User rejected authentication"
@@ -673,7 +681,6 @@ class GoogleAuth(ApiAttributeMixin):
             raise AuthenticationError(
                 f"OAuth2 code exchange failed: {exc}"
             ) from exc
-        print("Authentication successful.")
 
     def _build_http(self):
         http = httplib2.Http(timeout=self.http_timeout)

@@ -882,7 +882,6 @@ def test_warm_calls_below_a_folder_with_a_same_name_file_reuse_its_id(
         listing(sub),
         listing(note),
         listing(note),
-        ({"status": "200", "location": "https://example.test/upload"}, ""),
         response({"id": "uploaded"}),
     )
     fs = filesystem(drive, mount)
@@ -895,7 +894,7 @@ def test_warm_calls_below_a_folder_with_a_same_name_file_reuse_its_id(
         ["('S' in parents) and trashed=false and name='note'"]
     ]
     fs.touch("root/data/uploaded")
-    assert [req[1] for req in requests[before + 1 :]] == ["POST", "PUT"]
+    assert [req[1] for req in requests[before + 1 :]] == ["POST"]
 
 
 def test_find_caches_only_the_new_path_for_a_folder_moved_between_batches(
@@ -1120,16 +1119,7 @@ WRITTEN_FILE = {"name": "item", "id": "A", "mimeType": "text/plain"}
     [
         pytest.param(
             lambda fs: fs.touch("root/dest/item"),
-            [
-                (
-                    {
-                        "status": "200",
-                        "location": "https://example.test/upload",
-                    },
-                    "",
-                ),
-                response(WRITTEN_FILE),
-            ],
+            [response(WRITTEN_FILE)],
             id="touch",
         ),
         pytest.param(
@@ -1449,7 +1439,6 @@ def test_nested_file_operations_reuse_resolved_directories(mock_drive):
         response(b),
         listing(),
         response(c),
-        ({"status": "200", "location": "https://example.test/upload"}, ""),
         response({"id": "file"}),
         listing(file),
         listing(a),
@@ -1466,7 +1455,6 @@ def test_nested_file_operations_reuse_resolved_directories(mock_drive):
         "GET",
         *(["GET", "POST"] * 4),
         "POST",
-        "PUT",
     ]
     assert [
         query(r)["q"][0].split("name=")[-1] for r in requests if r[1] == "GET"
@@ -2223,7 +2211,6 @@ def test_upload_while_mkdir_is_waiting_for_drive_keeps_both_matches(
         listing(), response(directory), on_request=pause_create
     )
     drive, requests = mock_drive(
-        ({"status": "200", "location": "https://example.test/upload"}, ""),
         response(file),
         listing(file, directory),
         ({"status": "200", "content-length": "1"}, b"x"),
@@ -2884,18 +2871,16 @@ def test_recursive_put_uploads_files_and_creates_empty_folders(
         listing(),
         listing(),
         response({"id": "U"}),
-        ({"status": "200", "location": "https://example.test/upload"}, ""),
         response({"id": "A"}),
         listing(),
         response({"id": "E"}),
     )
     filesystem(drive).put(str(tmp_path / "source"), "root/up", recursive=True)
-    created = [json.loads(r[2]) for r in requests if r[1] == "POST"]
-    assert [(item["name"], item["parents"]) for item in created] == [
-        ("up", ["root"]),
-        ("a.txt", ["U"]),
-        ("empty", ["U"]),
-    ]
+    up, upload, empty = (r for r in requests if r[1] == "POST")
+    assert json.loads(up[2])["name"] == "up"
+    assert b'{"name": "a.txt", "parents": ["U"]}' in upload[2]
+    assert b"data" in upload[2]
+    assert json.loads(empty[2])["parents"] == ["U"]
 
 
 def test_recursive_copy_puts_the_contents_of_a_folder_into_the_root(
@@ -3406,3 +3391,53 @@ def test_makedirs_rejects_file_at_nested_mount(mock_drive):
         fs.makedirs("root/blob/child")
     (lookup,) = requests
     assert "name='blob'" in query(lookup)["q"][0]
+
+
+NOTE = {
+    "name": "note",
+    "id": "A",
+    "mimeType": "text/plain",
+    "size": "5",
+    "md5Checksum": "checksum",
+}
+
+
+def test_mv_accepts_recursive_as_its_third_positional_argument(mock_drive):
+    drive, requests = mock_drive(listing(), listing(NOTE), response(NOTE))
+    filesystem(drive).mv("root/note", "root/renamed", True)
+    rename = requests[-1]
+    assert rename[1] == "PATCH"
+    assert json.loads(rename[2]) == {"name": "renamed"}
+
+
+@pytest.mark.parametrize("mode", ["ab", "r+b", "xb"])
+def test_open_in_an_unsupported_mode_raises_value_error(mock_drive, mode):
+    drive, requests = mock_drive()
+    with pytest.raises(ValueError, match="'rb' or 'wb'"):
+        filesystem(drive).open("root/note", mode)
+    assert not requests
+
+
+def test_ls_of_a_file_returns_the_file_itself(mock_drive):
+    drive, requests = mock_drive(listing(NOTE), listing(NOTE))
+    fs = filesystem(drive)
+    assert fs.ls("root/note") == ["root/note"]
+    (entry,) = fs.ls("root/note", detail=True)
+    assert (entry["name"], entry["type"], entry["size"]) == (
+        "root/note",
+        "file",
+        5,
+    )
+    assert len(requests) == 2
+
+
+def test_ls_of_a_bare_file_id_returns_the_file_itself(mock_drive):
+    file = {"mimeType": "text/plain", "size": "5"}
+    drive, _ = mock_drive(response(file), response(file))
+    assert filesystem(drive, "FileID").ls("FileID") == ["FileID"]
+
+
+def test_ls_of_a_missing_path_still_raises_not_found(mock_drive):
+    drive, _ = mock_drive(listing())
+    with pytest.raises(FileNotFoundError):
+        filesystem(drive).ls("root/missing")

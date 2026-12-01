@@ -7,7 +7,7 @@ import re
 import tempfile
 import threading
 import warnings
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from itertools import islice, pairwise
 from operator import attrgetter
@@ -470,16 +470,17 @@ class GDriveFileSystem(AbstractFileSystem):
         self._creation_locks: WeakValueDictionary = WeakValueDictionary()
 
         if not google_auth:
-            if (
-                not client_json
-                and not client_json_file_path
-                and not (client_id and client_secret)
-            ):
+            if use_service_account:
+                if not (client_json or client_json_file_path):
+                    raise ValueError(
+                        "A service account needs its key in client_json "
+                        "or client_json_file_path"
+                    )
+            elif not (client_id and client_secret):
                 raise ValueError(
-                    "Specify credentials using one of these methods: "
-                    "client_id/client_secret or "
-                    "client_json or "
-                    "client_json_file_path"
+                    "A user login needs client_id and client_secret. "
+                    "client_json and client_json_file_path only hold "
+                    "the saved token."
                 )
 
             if use_service_account:
@@ -823,14 +824,25 @@ class GDriveFileSystem(AbstractFileSystem):
     def ls(self, path, detail=False):
         bucket, base = self._split_mounted_path(path)
 
+        root_path = posixpath.join(bucket, base)
+        if not base and bucket not in _ROOT_ALIASES:
+            # A root that cannot be read keeps failing in the listing below.
+            with suppress(FileNotFoundError):
+                metadata = self._get_root_metadata()
+                if metadata.get("mimeType") != FOLDER_MIME_TYPE:
+                    entry = self.info(path)
+                    return [entry if detail else entry["name"]]
+
         match, generation = self._lookup_path(base, folders_only=True)
-        dir_ids = match.folders or match.ids
+        if not match.folders and match.files:
+            file = min(match.files, key=attrgetter("id"))
+            return [file.entry(root_path, detail)]
+        dir_ids = match.folders
         if not dir_ids:
             raise FileNotFoundError(
                 errno.ENOENT, os.strerror(errno.ENOENT), path
             )
 
-        root_path = posixpath.join(bucket, base)
         fields = _LIST_FIELDS if detail else _NAME_FIELDS
         if len(dir_ids) == 1:
             with self._dirs.listing(generation, dir_ids) as listing:
@@ -1033,7 +1045,7 @@ class GDriveFileSystem(AbstractFileSystem):
         )
 
     @_gdrive_retry
-    def mv(self, path1, path2, maxdepth=None, **kwargs):
+    def mv(self, path1, path2, recursive=False, maxdepth=None, **kwargs):
         if maxdepth is not None:
             raise NotImplementedError("Max depth move is not supported")
 
@@ -1137,7 +1149,10 @@ class GDriveFileSystem(AbstractFileSystem):
         gdrive_file.GetContentFile(rpath, **extra_args)
 
     def _open(self, path, mode, block_size=None, **kwargs):
-        assert mode in {"rb", "wb"}
+        if mode not in {"rb", "wb"}:
+            raise ValueError(
+                f"Mode {mode!r} is not supported. Open with 'rb' or 'wb'."
+            )
         if mode == "wb":
             self._split_file_path(path)
             return GDriveBufferedWriter(self, path)
@@ -1292,7 +1307,7 @@ class GDriveFileSystem(AbstractFileSystem):
 
 
 class GDriveBufferedWriter(io.BufferedIOBase):
-    """Stage a seekable body for Drive's resumable upload and send it on close."""
+    """Stage a seekable body for the upload and send it on close."""
 
     def __init__(self, fs, path):
         super().__init__()

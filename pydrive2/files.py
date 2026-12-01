@@ -45,12 +45,19 @@ _V2_FILE_FIELDS = {
     "indexableText": "{'contentHints': {'indexableText': text}}",
     "thumbnail": "{'contentHints': {'thumbnail': thumbnail}}",
 }
+_V2_READ_ONLY_FILE_FIELDS = {
+    "fileSize": "'size'",
+    "alternateLink": "'webViewLink'",
+}
 _V2_PERMISSION_FIELDS = {
     "value": "'emailAddress' or 'domain' (or omit it for type 'anyone')",
     "withLink": "'allowFileDiscovery' with the opposite value",
     "additionalRoles": "a 'role' such as 'commenter'",
     "expirationDate": "'expirationTime'",
 }
+
+# One request must send its whole body within http_timeout, so keep it small.
+_SINGLE_REQUEST_UPLOAD_SIZE = 1024 * 1024
 
 # Usage: MIME_TYPE_TO_BOM['<Google Drive mime type>']['<download mimetype>'].
 MIME_TYPE_TO_BOM = {
@@ -310,16 +317,20 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
         :returns: value of Files resource
         :raises: KeyError, FileNotUploadedError
         """
+        if key not in self and not self.uploaded:
+            if not self.get("id"):
+                raise FileNotUploadedError()
+            self.FetchMetadata()
         try:
             return dict.__getitem__(self, key)
-        except KeyError as e:
-            if self.uploaded:
-                raise KeyError(e)
-            if self.get("id"):
-                self.FetchMetadata()
-                return dict.__getitem__(self, key)
-            else:
-                raise FileNotUploadedError()
+        except KeyError as error:
+            renamed = _V2_FILE_FIELDS | _V2_READ_ONLY_FILE_FIELDS
+            if key in renamed:
+                error.add_note(
+                    f"{key!r} is a Drive API v2 field. "
+                    f"Drive API v3 uses {renamed[key]}."
+                )
+            raise
 
     @property
     def content(self):
@@ -579,9 +590,12 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
                 or self.get("mimeType")
                 or "application/octet-stream"
             )
-            params["media_body"] = MediaIoBaseUpload(
+            media = MediaIoBaseUpload(
                 self.content, source_type, resumable=True
             )
+            if media.size() <= _SINGLE_REQUEST_UPLOAD_SIZE:
+                media = MediaIoBaseUpload(self.content, source_type)
+            params["media_body"] = media
             # The destination type determines whether we can reuse the source bytes.
             if not self.get("mimeType"):
                 params["fields"] = _ensure_field(params["fields"], "mimeType")

@@ -57,6 +57,14 @@ writable cache directory so it can lock and atomically replace the token
 file on refresh. In containers, mount the directory. For an existing cache
 from an earlier release, see :doc:`upgrading`.
 
+Request timeout
+---------------
+
+Every request waits at most 60 seconds for the connection to respond and
+then raises ``TimeoutError``. Change the limit with
+``GoogleAuth(http_timeout=120)``, or pass ``http_timeout=None`` to wait
+without a limit.
+
 Settings reference
 ------------------
 

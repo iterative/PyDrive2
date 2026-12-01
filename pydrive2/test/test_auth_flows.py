@@ -24,6 +24,7 @@ from filelock import Timeout
 from google.auth import jwt
 from google.oauth2.credentials import Credentials
 from google_auth_httplib2 import AuthorizedHttp, Request
+from google_auth_oauthlib.flow import WSGITimeoutError
 
 from pydrive2._credentials import CredentialStore
 from pydrive2.auth import (
@@ -1121,3 +1122,42 @@ def test_windows_compressed_cache(tmp_path):
     auth = GoogleAuth(settings_file=None)
     auth.LoadCredentialsFile(path)
     assert auth.credentials.token == "compressed"
+
+
+CLIENT_SETTINGS = {
+    "client_config_backend": "settings",
+    "client_config": {"client_id": "id", "client_secret": "secret"},
+}
+
+
+def test_requests_time_out_after_60_seconds_by_default():
+    assert GoogleAuth(settings_file=None).Get_Http_Object().timeout == 60
+
+
+def test_http_timeout_none_waits_without_a_limit():
+    auth = GoogleAuth(settings_file=None, http_timeout=None)
+    assert auth.Get_Http_Object().timeout is None
+
+
+def test_login_that_gets_no_callback_names_the_address(mocker, monkeypatch):
+    monkeypatch.delenv("GDRIVE_NON_INTERACTIVE", raising=False)
+    auth = GoogleAuth(settings=dict(CLIENT_SETTINGS))
+    auth.GetFlow()
+    mocker.patch.object(
+        auth.flow, "run_local_server", side_effect=WSGITimeoutError("none")
+    )
+    with pytest.raises(AuthenticationError, match="localhost:8080"):
+        auth.LocalWebserverAuth(launch_browser=False)
+
+
+def test_authenticate_prints_nothing(mocker, capsys):
+    auth = GoogleAuth(settings=dict(CLIENT_SETTINGS))
+    auth.GetFlow()
+    mocker.patch.object(auth.flow, "fetch_token")
+    auth.flow.oauth2session.token = {
+        "access_token": "token",
+        "expires_at": 4102444800,
+    }
+    auth.Authenticate("code")
+    assert auth.credentials.token == "token"
+    assert capsys.readouterr().out == ""
