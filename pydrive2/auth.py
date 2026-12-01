@@ -1,3 +1,4 @@
+import copy
 import errno
 import json
 import os
@@ -27,11 +28,19 @@ from ._credentials import (
 )
 from .apiattr import ApiAttribute, ApiAttributeMixin
 from .settings import (
+    SETTINGS_FILE,
     InvalidConfigError,
     LoadSettingsFile,
     SettingsError,
     ValidateSettings,
 )
+
+
+class _DefaultSettingsFile(str):
+    """The settings_file default, distinct from a path the caller passes."""
+
+
+_DEFAULT_SETTINGS_FILE = _DefaultSettingsFile(SETTINGS_FILE)
 
 
 class AuthError(Exception):
@@ -136,11 +145,15 @@ class GoogleAuth(ApiAttributeMixin):
     auth_method = ApiAttribute("auth_method")
 
     def __init__(
-        self, settings_file="settings.yaml", http_timeout=60, settings=None
+        self,
+        settings_file=_DEFAULT_SETTINGS_FILE,
+        http_timeout=60,
+        settings=None,
     ):
         """Create an instance of GoogleAuth.
 
-        :param settings_file: path of settings file. 'settings.yaml' by default.
+        :param settings_file: path of settings file. Without it,
+            'settings.yaml' is used when it exists.
         :type settings_file: str.
         :param http_timeout: seconds to wait on a connection before raising
             TimeoutError. None waits without a limit.
@@ -157,10 +170,24 @@ class GoogleAuth(ApiAttributeMixin):
         if settings is None and settings_file:
             try:
                 settings = LoadSettingsFile(settings_file)
-            except SettingsError:
-                pass
+            except SettingsError as exc:
+                # Without a path, a settings.yaml that does not exist is fine.
+                optional = settings_file is _DEFAULT_SETTINGS_FILE
+                missing = isinstance(
+                    exc.__cause__, FileNotFoundError
+                ) and not os.path.lexists(settings_file)
+                if not (optional and missing):
+                    raise
 
-        self.settings = settings or self.DEFAULT_SETTINGS
+        if not settings:
+            # Copy the defaults, but keep a credential dictionary set on them.
+            store = self.DEFAULT_SETTINGS.get("save_credentials_dict")
+            defaults = copy.deepcopy(self.DEFAULT_SETTINGS, {id(store): store})
+            if isinstance(settings, dict):
+                settings.update(defaults)
+            else:
+                settings = defaults
+        self.settings = settings
         ValidateSettings(self.settings)
 
         self._configured_store = self._storage_from_settings()

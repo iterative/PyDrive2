@@ -13,6 +13,11 @@ create new user credentials. If you configured a cache, choose a new
 For unattended jobs, enable ``get_refresh_token`` and ``save_credentials``
 during sign-in and provision the resulting token JSON. See :doc:`oauth`.
 
+A settings file that cannot be read or parsed now raises ``SettingsError``.
+It used to be ignored, and the default settings were used. A path that you
+pass must exist. Without a path, ``GoogleAuth()`` still looks for
+``settings.yaml`` in the working directory and ignores it when it is missing.
+
 The fsspec backend uses a separate default cache for 2.0. Its first
 interactive connection prompts for a login. If you pass an explicit user
 cache path, choose a new path. If you pass user credentials through
@@ -21,6 +26,17 @@ cache path, choose a new path. If you pass user credentials through
 Service accounts use their configured JSON or PKCS12 signing key. Keep the
 key available to the application. Deployments that relied solely on a
 saved service-account token need to provision the signing key.
+
+Each ``GoogleAuth`` instance now has its own copy of
+``GoogleAuth.DEFAULT_SETTINGS``. A change to the class default no longer
+reaches instances that already exist. Change the class default before you
+create the instance, or set a value such as
+``gauth.settings["client_config_file"]`` on the instance before signing in.
+
+The token cache is chosen when the instance is created. To give each
+account its own cache, pass ``save_credentials_file`` or
+``save_credentials_key`` in ``GoogleAuth(settings=...)`` or in the settings
+file. Changing these on an existing instance has no effect.
 
 Requests now time out after 60 seconds without a response. They used to
 wait without a limit. Pass ``GoogleAuth(http_timeout=None)`` to keep the old
