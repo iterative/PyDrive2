@@ -254,6 +254,15 @@ cache path, choose a new path. If you pass user credentials through
 <p>Service accounts use their configured JSON or PKCS12 signing key. Keep the
 key available to the application. Deployments that relied solely on a
 saved service-account token need to provision the signing key.</p>
+<p>Each <code class="docutils literal notranslate"><span class="pre">GoogleAuth</span></code> instance now has its own copy of
+<code class="docutils literal notranslate"><span class="pre">GoogleAuth.DEFAULT_SETTINGS</span></code>. A change to the class default no longer
+reaches instances that already exist. Change the class default before you
+create the instance, or set a value such as
+<code class="docutils literal notranslate"><span class="pre">gauth.settings[&quot;client_config_file&quot;]</span></code> on the instance before signing in.</p>
+<p>The token cache is chosen when the instance is created. To give each
+account its own cache, pass <code class="docutils literal notranslate"><span class="pre">save_credentials_file</span></code> or
+<code class="docutils literal notranslate"><span class="pre">save_credentials_key</span></code> in <code class="docutils literal notranslate"><span class="pre">GoogleAuth(settings=...)</span></code> or in the settings
+file. Changing these on an existing instance has no effect.</p>
 </section>
 <section id="filesystem-directory-lookups">
 <h2>Filesystem directory lookups<a class="headerlink" href="#filesystem-directory-lookups" title="Link to this heading">¶</a></h2>
@@ -395,7 +404,7 @@ custom selector when you will operate on the returned files.</p>
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=ad9e62a1"></script>
+</div><script src="../_static/documentation_options.js?v=431c0a7b"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>
