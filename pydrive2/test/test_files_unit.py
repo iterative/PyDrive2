@@ -329,7 +329,7 @@ def test_custom_transport_is_used_without_mutating_params(mock_drive):
 def test_copy_sets_name_and_parent(mock_drive):
     drive, requests = mock_drive(response({"id": "copy"}))
     copy = drive.CreateFile({"id": "source"}).Copy(
-        target_folder={"id": "destination"}, new_title="second"
+        target_folder={"id": "destination"}, new_name="second"
     )
     assert copy.uploaded and copy["id"] == "copy"
     (request,) = requests
@@ -338,6 +338,13 @@ def test_copy_sets_name_and_parent(mock_drive):
         "name": "second",
         "parents": ["destination"],
     }
+
+
+def test_copy_rejects_the_old_new_title_keyword_before_signing_in(monkeypatch):
+    monkeypatch.setenv("GDRIVE_NON_INTERACTIVE", "1")
+    drive = GoogleDrive(GoogleAuth(settings_file=None))
+    with pytest.raises(TypeError, match="new_title"):
+        drive.CreateFile({"id": "source"}).Copy(new_title="second")
 
 
 def test_workspace_import_uses_source_media_type(mock_drive):

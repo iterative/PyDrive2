@@ -57,6 +57,8 @@ def LoadAuth(decoratee):
 
     @wraps(decoratee)
     def _decorated(self, *args, **kwargs):
+        # A call that does not fit the method fails before any sign-in.
+        call_signature.bind(self, *args, **kwargs)
         # Initialize auth if needed.
         if self.auth is None:
             self.auth = GoogleAuth()

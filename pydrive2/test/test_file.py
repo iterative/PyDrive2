@@ -1024,7 +1024,7 @@ class GoogleDriveFileTest(unittest.TestCase):
         pydrive_retry(file1.Upload)
 
         # copy the file
-        file2 = pydrive_retry(file1.Copy, new_title="copytestfile_copy")
+        file2 = pydrive_retry(file1.Copy, new_name="copytestfile_copy")
 
         self.assertIsNotNone(file2)
 
@@ -1059,7 +1059,7 @@ class GoogleDriveFileTest(unittest.TestCase):
 
         # copy the file into the new folder
         file2 = pydrive_retry(
-            file1.Copy, target_folder=temp_dir, new_title="copytestfile_copy"
+            file1.Copy, target_folder=temp_dir, new_name="copytestfile_copy"
         )
 
         self.assertIsNotNone(file2)
