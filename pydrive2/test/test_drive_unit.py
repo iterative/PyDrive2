@@ -1,10 +1,12 @@
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from urllib.parse import urlsplit
 
 import pytest
 from googleapiclient.http import HttpMockSequence
 
+from pydrive2.drive import GoogleDrive
 from pydrive2.test.http_mock import query, response
 
 
@@ -44,26 +46,14 @@ def test_about_fields(mock_drive, fields, expected):
     assert query(request)["fields"] == [expected]
 
 
-class ThreadTransport(HttpMockSequence):
-    """A fake transport that records which thread built it and which used it."""
-
-    def __init__(self, answer, used):
-        super().__init__([answer, answer])
-        self.owner = threading.get_ident()
-        self.used = used
-
-    def request(self, *args, **kwargs):
-        self.used.append((self.owner, threading.get_ident()))
-        return super().request(*args, **kwargs)
-
-
 def test_get_about_from_two_threads_sharing_a_drive_uses_each_threads_transport(
     mock_drive,
 ):
-    about = {"user": {"displayName": "Drive User"}}
     drive, _ = mock_drive()
-    used = []
-    drive.auth.Get_Http_Object = lambda: ThreadTransport(response(about), used)
+    # Each transport answers with the ID of the thread that built it.
+    drive.auth.Get_Http_Object = lambda: HttpMockSequence(
+        [response({"thread": threading.get_ident()})] * 2
+    )
     service = drive.auth.service
     both_signed_in = threading.Barrier(2)
 
@@ -73,8 +63,34 @@ def test_get_about_from_two_threads_sharing_a_drive_uses_each_threads_transport(
             return service.about()
 
     drive.auth.service = ServiceThatWaitsForBothThreads()
+
+    def transport_belongs_to_the_caller(_):
+        return drive.GetAbout()["thread"] == threading.get_ident()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        own = list(pool.map(transport_belongs_to_the_caller, range(2)))
+    assert own == [True, True]
+
+
+def test_first_calls_from_two_threads_on_a_drive_without_auth_share_one_login(
+    mock_drive, monkeypatch
+):
+    about = {"user": {"displayName": "Drive User"}}
+    created = []
+    both_creating = threading.Barrier(2)
+
+    def new_auth():
+        auth = mock_drive(response(about))[0].auth
+        auth.Get_Http_Object = lambda: HttpMockSequence([response(about)])
+        created.append(auth)
+        # Without a lock, both threads get here before either has a login.
+        with suppress(threading.BrokenBarrierError):
+            both_creating.wait(timeout=0.2)
+        return auth
+
+    monkeypatch.setattr("pydrive2.auth.GoogleAuth", new_auth)
+    drive = GoogleDrive()
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(lambda _: drive.GetAbout(), range(2)))
     assert results == [about, about]
-    assert len(used) == 2
-    assert all(owner == user for owner, user in used)
+    assert len(created) == 1

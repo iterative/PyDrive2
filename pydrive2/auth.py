@@ -75,6 +75,9 @@ def _refresh_failure(exc):
     return f"Access token refresh failed: ({code}) {description}"
 
 
+_auth_creation_lock = threading.Lock()
+
+
 def LoadAuth(decoratee):
     """Decorator to check if the auth is valid and loads auth if not."""
 
@@ -86,7 +89,10 @@ def LoadAuth(decoratee):
         call = call_signature.bind(self, *args, **kwargs)
         # Initialize auth if needed.
         if self.auth is None:
-            self.auth = GoogleAuth()
+            # Threads that share this object must end up with one login.
+            with _auth_creation_lock:
+                if self.auth is None:
+                    self.auth = GoogleAuth()
         # Re-create access token if it expired.
         if self.auth.access_token_expired:
             if self.auth.credentials is not None and not isinstance(
