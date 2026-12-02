@@ -39,9 +39,9 @@ account its own cache, pass ``save_credentials_file`` or
 file. Changing these on an existing instance has no effect.
 
 Drive requests and token refreshes now use a socket timeout of 60 seconds:
-a connection that makes no progress for that long raises ``TimeoutError``.
-They used to wait without a limit. Pass ``GoogleAuth(http_timeout=None)``
-to keep the old behaviour.
+a connection that makes no progress for that long fails. They used to wait
+without a limit. Pass ``GoogleAuth(http_timeout=None)`` to keep the old
+behaviour. The browser sign-in is not covered.
 
 Filesystem directory lookups
 ----------------------------

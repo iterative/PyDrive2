@@ -3,6 +3,7 @@ import errno
 import json
 import os
 import pickle
+import socket
 import subprocess
 import sys
 import traceback
@@ -27,7 +28,6 @@ from filelock import Timeout
 from google.auth import jwt
 from google.oauth2.credentials import Credentials
 from google_auth_httplib2 import AuthorizedHttp, Request
-from google_auth_oauthlib.flow import WSGITimeoutError
 
 from pydrive2._credentials import CredentialStore
 from pydrive2.auth import (
@@ -1346,15 +1346,29 @@ def test_http_timeout_none_waits_without_a_limit():
     assert auth.Get_Http_Object().timeout is None
 
 
-def test_login_that_gets_no_callback_names_the_address(mocker, monkeypatch):
+def test_login_that_gets_no_callback_names_the_address_it_listened_on(
+    mocker, monkeypatch
+):
     monkeypatch.delenv("GDRIVE_NON_INTERACTIVE", raising=False)
     auth = GoogleAuth(settings=dict(CLIENT_SETTINGS))
-    auth.GetFlow()
-    mocker.patch.object(
-        auth.flow, "run_local_server", side_effect=WSGITimeoutError("none")
+    address = None
+
+    def connect_without_a_request(url, **kwargs):
+        nonlocal address
+        address = parse_qs(urlparse(url).query)["redirect_uri"][0]
+        callback = urlparse(address)
+        socket.create_connection((callback.hostname, callback.port), 5).close()
+        return True
+
+    monkeypatch.setattr(
+        webbrowser,
+        "get",
+        lambda *args: mocker.Mock(open=connect_without_a_request),
     )
-    with pytest.raises(AuthenticationError, match="localhost:8080"):
-        auth.LocalWebserverAuth(launch_browser=False)
+    with pytest.raises(AuthenticationError) as error:
+        auth.LocalWebserverAuth(host_name="127.0.0.1", port_numbers=[0])
+    assert urlparse(address).port
+    assert f"No sign-in response reached {address}." in str(error.value)
 
 
 def test_authenticate_prints_nothing(mocker, capsys):

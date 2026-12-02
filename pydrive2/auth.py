@@ -289,7 +289,7 @@ class GoogleAuth(ApiAttributeMixin):
                 continue
             except WSGITimeoutError:
                 raise AuthenticationError(
-                    f"No sign-in response reached {host_name}:{port}. "
+                    f"No sign-in response reached {self.flow.redirect_uri}. "
                     "Check that the browser can open that address."
                 ) from None
             except AccessDeniedError as exc:
