@@ -586,6 +586,11 @@ class GoogleAuth(ApiAttributeMixin):
         ]
 
         service_config = self.settings.get("service_config") or {}
+        # The settings check covers this section only for the service backend.
+        if not isinstance(service_config, dict):
+            raise InvalidConfigError(
+                "The 'service_config' setting must be a mapping"
+            )
         for config in configs:
             value = service_config.get(config)
             if value:
