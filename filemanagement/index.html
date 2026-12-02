@@ -310,6 +310,9 @@ with a field mask or use <code class="docutils literal notranslate"><span class=
 </pre></div>
 </div>
 <p>See the <a class="reference external" href="https://developers.google.com/workspace/drive/api/reference/rest/v3/files#resource:-file">Drive API v3 file resource</a> for available fields.</p>
+</section>
+<section id="permissions">
+<h2>Permissions<a class="headerlink" href="#permissions" title="Link to this heading">¶</a></h2>
 <section id="insert-permissions">
 <h3>Insert permissions<a class="headerlink" href="#insert-permissions" title="Link to this heading">¶</a></h3>
 <p>To share a file by link, create an <code class="docutils literal notranslate"><span class="pre">anyone</span></code> permission with the
@@ -361,15 +364,15 @@ field such as <code class="docutils literal notranslate"><span class="pre">mimeT
 <span class="n">files</span> <span class="o">=</span> <span class="n">drive</span><span class="o">.</span><span class="n">ListFile</span><span class="p">(</span><span class="n">query</span><span class="p">)</span><span class="o">.</span><span class="n">GetList</span><span class="p">()</span>
 </pre></div>
 </div>
+</section>
 <section id="list-revisions">
-<h3>List revisions<a class="headerlink" href="#list-revisions" title="Link to this heading">¶</a></h3>
+<h2>List revisions<a class="headerlink" href="#list-revisions" title="Link to this heading">¶</a></h2>
 <p>Use <code class="docutils literal notranslate"><span class="pre">GetRevisions()</span></code> on a file that has been uploaded or opened by ID.</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">revisions</span> <span class="o">=</span> <span class="n">file1</span><span class="o">.</span><span class="n">GetRevisions</span><span class="p">()</span>
 <span class="k">for</span> <span class="n">revision</span> <span class="ow">in</span> <span class="n">revisions</span><span class="p">:</span>
     <span class="nb">print</span><span class="p">(</span><span class="n">revision</span><span class="p">[</span><span class="s2">"id"</span><span class="p">])</span>
 </pre></div>
 </div>
-</section>
 </section>
 <section id="import-a-file-into-google-workspace">
 <span id="upgrading-from-drive-api-v2"></span><h2>Import a file into Google Workspace<a class="headerlink" href="#import-a-file-into-google-workspace" title="Link to this heading">¶</a></h2>
@@ -516,7 +519,7 @@ See the <a class="reference external" href="https://developers.google.com/worksp
         <div class="bottom-of-page">
           <div class="left-details">
             <div class="copyright">
-                Copyright &#169; 2024, JunYoung Gwak, Scott Blevins, Robin Nabel, Google Inc, Iterative Inc
+                Copyright &#169; 2026, JunYoung Gwak, Scott Blevins, Robin Nabel, Google Inc, Iterative Inc
             </div>
             Made with <a href="https://www.sphinx-doc.org/">Sphinx</a> and <a class="muted-link" href="https://pradyunsg.me">@pradyunsg</a>'s
             
@@ -547,16 +550,15 @@ See the <a class="reference external" href="https://developers.google.com/worksp
 <li><a class="reference internal" href="#delete-trash-and-un-trash-files">Delete, Trash and un-Trash files</a></li>
 <li><a class="reference internal" href="#update-file-metadata">Update file metadata</a></li>
 <li><a class="reference internal" href="#download-file-metadata-from-file-id">Download file metadata from file ID</a></li>
-<li><a class="reference internal" href="#handling-special-metadata">Handling special metadata</a><ul>
+<li><a class="reference internal" href="#handling-special-metadata">Handling special metadata</a></li>
+<li><a class="reference internal" href="#permissions">Permissions</a><ul>
 <li><a class="reference internal" href="#insert-permissions">Insert permissions</a></li>
 <li><a class="reference internal" href="#list-permissions">List permissions</a></li>
 <li><a class="reference internal" href="#remove-a-permission">Remove a Permission</a></li>
 </ul>
 </li>
-<li><a class="reference internal" href="#get-files-by-complex-queries">Get files by complex queries</a><ul>
+<li><a class="reference internal" href="#get-files-by-complex-queries">Get files by complex queries</a></li>
 <li><a class="reference internal" href="#list-revisions">List revisions</a></li>
-</ul>
-</li>
 <li><a class="reference internal" href="#import-a-file-into-google-workspace">Import a file into Google Workspace</a></li>
 <li><a class="reference internal" href="#upload-and-update-file-content">Upload and update file content</a></li>
 <li><a class="reference internal" href="#upload-data-as-bytes-in-memory-buffer">Upload data as bytes in memory buffer</a></li>
@@ -574,7 +576,7 @@ See the <a class="reference external" href="https://developers.google.com/worksp
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=9518bac7"></script>
+</div><script src="../_static/documentation_options.js?v=a92dcfd3"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>

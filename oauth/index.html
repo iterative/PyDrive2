@@ -258,7 +258,10 @@ a web application client, register the exact callback URI, such as
 <a class="reference internal" href="../pydrive2/#pydrive2.auth.GoogleAuth.CommandLineAuth" title="pydrive2.auth.GoogleAuth.CommandLineAuth"><code class="xref py py-meth docutils literal notranslate"><span class="pre">CommandLineAuth()</span></code></a>. Both print the URL and
 wait for the same local callback. The browser must be able to reach the
 callback on the machine running PyDrive2. Unattended jobs can use a saved
-refresh token or a service account.</p>
+refresh token or a service account. Set the <code class="docutils literal notranslate"><span class="pre">GDRIVE_NON_INTERACTIVE</span></code>
+environment variable to any non-empty value to make
+<code class="docutils literal notranslate"><span class="pre">LocalWebserverAuth()</span></code> raise <code class="docutils literal notranslate"><span class="pre">AuthenticationError</span></code> when it would
+otherwise start a browser sign-in. <code class="docutils literal notranslate"><span class="pre">0</span></code> and <code class="docutils literal notranslate"><span class="pre">false</span></code> count as set.</p>
 </section>
 <section id="save-credentials-across-runs">
 <span id="sample-settings-yaml"></span><span id="automatic-and-custom-authentication-with-settings-yaml"></span><h2>Save credentials across runs<a class="headerlink" href="#save-credentials-across-runs" title="Link to this heading">¶</a></h2>
@@ -277,8 +280,10 @@ directory and sign in once.</p>
 <p>The client configuration identifies your OAuth application. The separate
 <code class="docutils literal notranslate"><span class="pre">credentials.json</span></code> file contains the user’s tokens. Give the application a
 writable cache directory so it can lock and atomically replace the token
-file on refresh. In containers, mount the directory. For an existing cache
-from an earlier release, see <a class="reference internal" href="../upgrading/"><span class="doc">Upgrade to PyDrive2 2.0</span></a>.</p>
+file on refresh. The lock is a <code class="docutils literal notranslate"><span class="pre">credentials.json.lock</span></code> file created
+beside the token file. It can remain after the lock is released; whether
+it does depends on the platform. In containers, mount the directory. For
+an existing cache from an earlier release, see <a class="reference internal" href="../upgrading/"><span class="doc">Upgrade to PyDrive2 2.0</span></a>.</p>
 </section>
 <section id="settings-reference">
 <h2>Settings reference<a class="headerlink" href="#settings-reference" title="Link to this heading">¶</a></h2>
@@ -295,8 +300,7 @@ with <code class="docutils literal notranslate"><span class="pre">service_config
 <dt><code class="docutils literal notranslate"><span class="pre">client_config</span></code></dt><dd><p>For the <code class="docutils literal notranslate"><span class="pre">settings</span></code> backend, provide <code class="docutils literal notranslate"><span class="pre">client_id</span></code> and <code class="docutils literal notranslate"><span class="pre">client_secret</span></code>.
 PyDrive2 supplies Google’s <code class="docutils literal notranslate"><span class="pre">auth_uri</span></code> and <code class="docutils literal notranslate"><span class="pre">token_uri</span></code> and defaults
 <code class="docutils literal notranslate"><span class="pre">redirect_uri</span></code> to <code class="docutils literal notranslate"><span class="pre">http://localhost</span></code>. For a web callback, set
-<code class="docutils literal notranslate"><span class="pre">redirect_uri</span></code> to the URI registered for the client. The optional
-<code class="docutils literal notranslate"><span class="pre">revoke_uri</span></code> field defaults to null.</p>
+<code class="docutils literal notranslate"><span class="pre">redirect_uri</span></code> to the URI registered for the client.</p>
 </dd>
 <dt><code class="docutils literal notranslate"><span class="pre">oauth_scope</span></code></dt><dd><p>A list of OAuth scope URLs. The default is
 <code class="docutils literal notranslate"><span class="pre">https://www.googleapis.com/auth/drive</span></code>. Choose scopes that grant
@@ -400,7 +404,7 @@ changes in PyDrive2 2.0.</p>
         <div class="bottom-of-page">
           <div class="left-details">
             <div class="copyright">
-                Copyright &#169; 2024, JunYoung Gwak, Scott Blevins, Robin Nabel, Google Inc, Iterative Inc
+                Copyright &#169; 2026, JunYoung Gwak, Scott Blevins, Robin Nabel, Google Inc, Iterative Inc
             </div>
             Made with <a href="https://www.sphinx-doc.org/">Sphinx</a> and <a class="muted-link" href="https://pradyunsg.me">@pradyunsg</a>'s
             
@@ -444,7 +448,7 @@ changes in PyDrive2 2.0.</p>
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=9518bac7"></script>
+</div><script src="../_static/documentation_options.js?v=a92dcfd3"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>

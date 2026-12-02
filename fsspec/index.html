@@ -251,6 +251,9 @@ takes precedence over fsspec’s built-in mapping to <code class="docutils liter
 both packages are installed, <code class="docutils literal notranslate"><span class="pre">fsspec.open(&quot;gdrive://...&quot;)</span></code> uses PyDrive2’s
 paths and credentials. To select the other backend, instantiate
 <code class="docutils literal notranslate"><span class="pre">gdrive_fsspec.GoogleDriveFileSystem</span></code> directly.</p>
+</section>
+<section id="paths">
+<h2>Paths<a class="headerlink" href="#paths" title="Link to this heading">¶</a></h2>
 <p>The first path component is a case-sensitive Drive ID, <code class="docutils literal notranslate"><span class="pre">root</span></code>, or
 <code class="docutils literal notranslate"><span class="pre">appDataFolder</span></code>. Open an existing file by ID, or name a file relative to a
 folder that the account can access:</p>
@@ -270,6 +273,9 @@ folder that the account can access:</p>
 <span class="n">names</span> <span class="o">=</span> <span class="n">fs</span><span class="o">.</span><span class="n">ls</span><span class="p">(</span><span class="s2">"FOLDER_ID"</span><span class="p">)</span>
 </pre></div>
 </div>
+</section>
+<section id="removing-folders">
+<h2>Removing folders<a class="headerlink" href="#removing-folders" title="Link to this heading">¶</a></h2>
 <p>Use <code class="docutils literal notranslate"><span class="pre">fs.rmdir(&quot;FOLDER_ID/empty&quot;)</span></code> to remove an empty folder. A nonempty
 folder raises <code class="docutils literal notranslate"><span class="pre">OSError</span></code> with <code class="docutils literal notranslate"><span class="pre">errno.ENOTEMPTY</span></code>. If the name is
 ambiguous, open a filesystem at the intended folder ID and remove it by
@@ -282,6 +288,9 @@ the grant must cover app data. If the granted scopes are unknown,
 the granted scopes alongside the token. Drive checks emptiness and performs the
 removal in separate requests, so coordinate concurrent writers when using
 this operation.</p>
+</section>
+<section id="one-root-per-filesystem">
+<h2>One root per filesystem<a class="headerlink" href="#one-root-per-filesystem" title="Link to this heading">¶</a></h2>
 <p>A filesystem instance is scoped to one root. Use URLs under the same folder
 ID or root alias in a single <code class="docutils literal notranslate"><span class="pre">fsspec.open_files</span></code> call. Sibling URLs reuse
 the filesystem and its directory ID cache. Reads by file ID skip name
@@ -289,6 +298,9 @@ lookups. Reads are sequential. To create a file, use a folder ID or root
 alias followed by a filename. As with the direct PyDrive2 filesystem,
 a write creates a Drive item even when a sibling has the same name. All
 reads require credentials, including files shared by link.</p>
+</section>
+<section id="listings">
+<h2>Listings<a class="headerlink" href="#listings" title="Link to this heading">¶</a></h2>
 <p>The filesystem extra requires fsspec 2024.2.0 or newer. Use
 <code class="docutils literal notranslate"><span class="pre">find(path,</span> <span class="pre">detail=True)</span></code> to request metadata. The second positional
 argument specifies traversal depth. Directory names returned by <code class="docutils literal notranslate"><span class="pre">ls()</span></code>
@@ -300,6 +312,9 @@ also participate in that choice, as they do in <code class="docutils literal not
 visits every matching folder. If a file and a folder both match the
 starting path, the default <code class="docutils literal notranslate"><span class="pre">withdirs=False</span></code> lists only files inside
 the folder.</p>
+</section>
+<section id="directory-cache">
+<h2>Directory cache<a class="headerlink" href="#directory-cache" title="Link to this heading">¶</a></h2>
 <p>Named directory lookups reuse cached Drive IDs. Listing a parent refreshes
 the folders seen under that parent. If a listing discovers a folder under
 a new name, its cached children follow the folder’s Drive ID. If another
@@ -310,14 +325,19 @@ same-name folder that still exists.</p>
 <p>Only folder IDs are cached between calls. Both <code class="docutils literal notranslate"><span class="pre">ls()</span></code> and <code class="docutils literal notranslate"><span class="pre">find()</span></code>
 build their results in memory, so larger listings use more memory during
 the call.</p>
+</section>
+<section id="trashed-items">
+<h2>Trashed items<a class="headerlink" href="#trashed-items" title="Link to this heading">¶</a></h2>
 <p>Drive queries for directory entries exclude trashed items. For a bare file
 ID, <code class="docutils literal notranslate"><span class="pre">exists()</span></code> returns false and <code class="docutils literal notranslate"><span class="pre">info()</span></code> raises <code class="docutils literal notranslate"><span class="pre">FileNotFoundError</span></code>
 when the item is in the trash. Opening or downloading by ID requests the
 content directly. Drive can still serve a trashed file this way if the
 account has access.</p>
 </section>
+<section id="authentication">
+<h2>Authentication<a class="headerlink" href="#authentication" title="Link to this heading">¶</a></h2>
 <section id="local-webserver">
-<h2>Local webserver<a class="headerlink" href="#local-webserver" title="Link to this heading">¶</a></h2>
+<h3>Local webserver<a class="headerlink" href="#local-webserver" title="Link to this heading">¶</a></h3>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">pydrive2.fs</span><span class="w"> </span><span class="kn">import</span> <span class="n">GDriveFileSystem</span>
 
 <span class="n">fs</span> <span class="o">=</span> <span class="n">GDriveFileSystem</span><span class="p">(</span>
@@ -364,7 +384,7 @@ a separate <code class="docutils literal notranslate"><span class="pre">profile<
 </div>
 </section>
 <section id="service-account">
-<h2>Service account<a class="headerlink" href="#service-account" title="Link to this heading">¶</a></h2>
+<h3>Service account<a class="headerlink" href="#service-account" title="Link to this heading">¶</a></h3>
 <p>Give the service account access to the folder and mount its ID.</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">pydrive2.fs</span><span class="w"> </span><span class="kn">import</span> <span class="n">GDriveFileSystem</span>
 
@@ -387,6 +407,7 @@ a separate <code class="docutils literal notranslate"><span class="pre">profile<
 </div>
 <p>If your service account uses <a class="reference external" href="https://developers.google.com/identity/protocols/oauth2/service-account#delegatingauthority">domain-wide delegation</a>, set
 <code class="docutils literal notranslate"><span class="pre">client_user_email</span></code> to the email address of the user it should act as.</p>
+</section>
 </section>
 <section id="additional-parameters">
 <h2>Additional parameters<a class="headerlink" href="#additional-parameters" title="Link to this heading">¶</a></h2>
@@ -457,7 +478,7 @@ about and manipulating files, refer to fsspec docs on
         <div class="bottom-of-page">
           <div class="left-details">
             <div class="copyright">
-                Copyright &#169; 2024, JunYoung Gwak, Scott Blevins, Robin Nabel, Google Inc, Iterative Inc
+                Copyright &#169; 2026, JunYoung Gwak, Scott Blevins, Robin Nabel, Google Inc, Iterative Inc
             </div>
             Made with <a href="https://www.sphinx-doc.org/">Sphinx</a> and <a class="muted-link" href="https://pradyunsg.me">@pradyunsg</a>'s
             
@@ -485,8 +506,17 @@ about and manipulating files, refer to fsspec docs on
             <ul>
 <li><a class="reference internal" href="#">fsspec filesystem</a><ul>
 <li><a class="reference internal" href="#installation">Installation</a></li>
+<li><a class="reference internal" href="#paths">Paths</a></li>
+<li><a class="reference internal" href="#removing-folders">Removing folders</a></li>
+<li><a class="reference internal" href="#one-root-per-filesystem">One root per filesystem</a></li>
+<li><a class="reference internal" href="#listings">Listings</a></li>
+<li><a class="reference internal" href="#directory-cache">Directory cache</a></li>
+<li><a class="reference internal" href="#trashed-items">Trashed items</a></li>
+<li><a class="reference internal" href="#authentication">Authentication</a><ul>
 <li><a class="reference internal" href="#local-webserver">Local webserver</a></li>
 <li><a class="reference internal" href="#service-account">Service account</a></li>
+</ul>
+</li>
 <li><a class="reference internal" href="#additional-parameters">Additional parameters</a></li>
 <li><a class="reference internal" href="#using-filesystem">Using filesystem</a></li>
 </ul>
@@ -500,7 +530,7 @@ about and manipulating files, refer to fsspec docs on
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=9518bac7"></script>
+</div><script src="../_static/documentation_options.js?v=a92dcfd3"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>

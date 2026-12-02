@@ -396,7 +396,7 @@ can be cached in a separate file or dictionary.</p>
 
 <dl class="py attribute">
 <dt class="sig sig-object py" id="pydrive2.auth.GoogleAuth.CLIENT_CONFIGS_LIST">
-<span class="sig-name descname"><span class="pre">CLIENT_CONFIGS_LIST</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">ClassVar</span><span class="p"><span class="pre">[</span></span><span class="pre">list</span><span class="p"><span class="pre">[</span></span><span class="pre">str</span><span class="p"><span class="pre">]</span></span><span class="p"><span class="pre">]</span></span></span><span class="property"><span class="w"> </span><span class="p"><span class="pre">=</span></span><span class="w"> </span><span class="pre">['client_id',</span> <span class="pre">'client_secret',</span> <span class="pre">'auth_uri',</span> <span class="pre">'token_uri',</span> <span class="pre">'revoke_uri',</span> <span class="pre">'redirect_uri']</span></span><a class="headerlink" href="#pydrive2.auth.GoogleAuth.CLIENT_CONFIGS_LIST" title="Link to this definition">¶</a></dt>
+<span class="sig-name descname"><span class="pre">CLIENT_CONFIGS_LIST</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">ClassVar</span><span class="p"><span class="pre">[</span></span><span class="pre">list</span><span class="p"><span class="pre">[</span></span><span class="pre">str</span><span class="p"><span class="pre">]</span></span><span class="p"><span class="pre">]</span></span></span><span class="property"><span class="w"> </span><span class="p"><span class="pre">=</span></span><span class="w"> </span><span class="pre">['client_id',</span> <span class="pre">'client_secret',</span> <span class="pre">'auth_uri',</span> <span class="pre">'token_uri',</span> <span class="pre">'redirect_uri']</span></span><a class="headerlink" href="#pydrive2.auth.GoogleAuth.CLIENT_CONFIGS_LIST" title="Link to this definition">¶</a></dt>
 <dd></dd></dl>
 
 <dl class="py method">
@@ -1030,17 +1030,6 @@ metadata and pass the source MIME type as media_mime_type.</p>
 
 </dd></dl>
 
-<dl class="py function">
-<dt class="sig sig-object py" id="pydrive2.files.LoadMetadata">
-<span class="sig-prename descclassname"><span class="pre">pydrive2.files.</span></span><span class="sig-name descname"><span class="pre">LoadMetadata</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">decoratee</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#pydrive2.files.LoadMetadata" title="Link to this definition">¶</a></dt>
-<dd><p>Decorator to check if the file has metadata and fetches it if not.</p>
-<dl class="field-list simple">
-<dt class="field-odd">Raises<span class="colon">:</span></dt>
-<dd class="field-odd"><p>ApiRequestError, FileNotUploadedError</p>
-</dd>
-</dl>
-</dd></dl>
-
 <dl class="py class">
 <dt class="sig sig-object py" id="pydrive2.files.MediaIoReadable">
 <span class="property"><span class="k"><span class="pre">class</span></span><span class="w"> </span></span><span class="sig-prename descclassname"><span class="pre">pydrive2.files.</span></span><span class="sig-name descname"><span class="pre">MediaIoReadable</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">request</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">encoding</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">pre_buffer</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">True</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">remove_prefix</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">b''</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">chunksize</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">104857600</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#pydrive2.files.MediaIoReadable" title="Link to this definition">¶</a></dt>
@@ -1162,7 +1151,7 @@ identified as abusive.</p></li>
         <div class="bottom-of-page">
           <div class="left-details">
             <div class="copyright">
-                Copyright &#169; 2024, JunYoung Gwak, Scott Blevins, Robin Nabel, Google Inc, Iterative Inc
+                Copyright &#169; 2026, JunYoung Gwak, Scott Blevins, Robin Nabel, Google Inc, Iterative Inc
             </div>
             Made with <a href="https://www.sphinx-doc.org/">Sphinx</a> and <a class="muted-link" href="https://pradyunsg.me">@pradyunsg</a>'s
             
@@ -1289,7 +1278,6 @@ identified as abusive.</p></li>
 <li><a class="reference internal" href="#pydrive2.files.IoBuffer.write"><code class="docutils literal notranslate"><span class="pre">IoBuffer.write()</span></code></a></li>
 </ul>
 </li>
-<li><a class="reference internal" href="#pydrive2.files.LoadMetadata"><code class="docutils literal notranslate"><span class="pre">LoadMetadata()</span></code></a></li>
 <li><a class="reference internal" href="#pydrive2.files.MediaIoReadable"><code class="docutils literal notranslate"><span class="pre">MediaIoReadable</span></code></a><ul>
 <li><a class="reference internal" href="#pydrive2.files.MediaIoReadable.read"><code class="docutils literal notranslate"><span class="pre">MediaIoReadable.read()</span></code></a></li>
 </ul>
@@ -1321,7 +1309,7 @@ identified as abusive.</p></li>
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=9518bac7"></script>
+</div><script src="../_static/documentation_options.js?v=a92dcfd3"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>
