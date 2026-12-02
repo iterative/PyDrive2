@@ -585,7 +585,9 @@ class GoogleAuth(ApiAttributeMixin):
             "client_pkcs12_file_path",
         ]
 
-        service_config = self.settings.get("service_config") or {}
+        service_config = self.settings.get("service_config")
+        if service_config is None:
+            service_config = {}
         # The settings check covers this section only for the service backend.
         if not isinstance(service_config, dict):
             raise InvalidConfigError(

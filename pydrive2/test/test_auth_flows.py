@@ -848,6 +848,11 @@ def test_get_auth_url_with_service_account_settings_uses_a_loaded_oauth_client(
             "'service_config' setting must be a mapping",
             id="service-config-that-is-not-a-mapping",
         ),
+        pytest.param(
+            {"client_config_backend": "file", "service_config": []},
+            "'service_config' setting must be a mapping",
+            id="service-config-that-is-an-empty-list",
+        ),
     ],
 )
 def test_service_auth_without_a_usable_service_config_names_the_setting(
