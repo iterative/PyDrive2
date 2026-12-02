@@ -108,6 +108,21 @@ when the item is in the trash. Opening or downloading by ID requests the
 content directly. Drive can still serve a trashed file this way if the
 account has access.
 
+Failed requests
+---------------
+
+The filesystem repeats a request that Drive answers with a server error or
+a rate limit. A lookup, a listing, a metadata read or a download is also
+repeated, up to three times, after a timeout or a lost connection. A
+download, or a read from a file opened with ``open()``, resumes at the
+chunk that failed.
+
+PyDrive2 does not repeat an upload, copy, move or removal after a
+connection failure: Drive may have completed it, so the filesystem raises
+the error and leaves the decision to the caller. The HTTP library can
+still send such a request twice when the connection closes before any
+response arrives.
+
 Authentication
 --------------
 
@@ -204,6 +219,10 @@ Additional parameters
 :acknowledge_abuse (bool):
     Acknowledge the risk when downloading a file flagged as abusive.
     See :ref:`abusive-files`.
+:http_timeout (float):
+    Seconds a Drive request may make no progress before it fails
+    (default: 60). ``None`` waits without a limit. Used when the
+    filesystem signs in itself.
 
 Using filesystem
 ----------------
