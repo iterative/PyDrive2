@@ -59,6 +59,22 @@ class RefreshError(AuthError):
     """Access token refresh error."""
 
 
+def _refresh_failure(exc):
+    """Describe a google-auth refresh error by its OAuth error alone.
+
+    google-auth's own message can hold the whole token response.
+    """
+    response = exc.args[1] if len(exc.args) > 1 else None
+    fields = response if isinstance(response, dict) else {}
+    code = fields.get("error")
+    description = fields.get("error_description")
+    if not isinstance(code, str):
+        return "Access token refresh failed."
+    if not isinstance(description, str):
+        return f"Access token refresh failed: ({code})"
+    return f"Access token refresh failed: ({code}) {description}"
+
+
 def LoadAuth(decoratee):
     """Decorator to check if the auth is valid and loads auth if not."""
 
@@ -661,9 +677,7 @@ class GoogleAuth(ApiAttributeMixin):
             try:
                 self.credentials.refresh(Request(http))
             except GoogleRefreshError as exc:
-                raise RefreshError(
-                    f"Access token refresh failed: {exc}"
-                ) from exc
+                raise RefreshError(_refresh_failure(exc)) from exc
             if (
                 user
                 and self.settings.get("save_credentials")
