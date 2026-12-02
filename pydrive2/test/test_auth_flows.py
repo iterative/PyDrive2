@@ -601,6 +601,20 @@ def test_client_secrets_file_that_is_not_a_client_object_says_what_is_expected(
         auth.LoadClientConfigFile(path)
 
 
+def test_client_config_with_a_revoke_uri_is_accepted():
+    auth = GoogleAuth(
+        settings={
+            "client_config_backend": "settings",
+            "client_config": {
+                "client_id": "id",
+                "client_secret": "secret",
+                "revoke_uri": "https://oauth2.googleapis.com/revoke",
+            },
+        }
+    )
+    assert "client_id=id" in auth.GetAuthUrl()
+
+
 def test_filesystem_error_for_a_missing_key_file_names_the_file(tmp_path):
     path = tmp_path / "missing.json"
     with pytest.raises(GDriveAuthError, match="No such file") as error:

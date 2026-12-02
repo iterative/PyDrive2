@@ -30,8 +30,9 @@ To open the sign-in URL yourself, call
 wait for the same local callback. The browser must be able to reach the
 callback on the machine running PyDrive2. Unattended jobs can use a saved
 refresh token or a service account. Set the ``GDRIVE_NON_INTERACTIVE``
-environment variable to make ``LocalWebserverAuth()`` raise
-``AuthenticationError`` when it would otherwise start a browser sign-in.
+environment variable to any non-empty value to make
+``LocalWebserverAuth()`` raise ``AuthenticationError`` when it would
+otherwise start a browser sign-in. ``0`` and ``false`` count as set.
 
 .. _automatic-and-custom-authentication-with-settings-yaml:
 .. _sample-settings-yaml:

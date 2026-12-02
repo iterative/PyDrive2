@@ -17,6 +17,7 @@ version = ".".join(release.split(".")[:2])
 
 extensions = ["sphinx.ext.autodoc", "sphinx.ext.githubpages"]
 root_doc = "index"
+exclude_patterns = ["_build"]
 language = "en"
 pygments_style = "sphinx"
 html_theme = "furo"
