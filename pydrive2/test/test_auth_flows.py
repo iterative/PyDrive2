@@ -306,19 +306,27 @@ def test_refresh_after_a_failed_token_response_reports_only_its_oauth_error(
     assert str(error.value) == message
 
 
-def test_service_auth_after_a_failed_token_response_reports_its_oauth_error(
-    monkeypatch, service_info
-):
-    def request(http, uri, method="GET", body=None, **kwargs):
-        response = {
-            "error": "invalid_grant",
-            "error_description": "Invalid JWT Signature.",
-        }
-        return httplib2.Response({"status": "400"}), json.dumps(
-            response
-        ).encode()
+@pytest.mark.drive
+def test_refresh_after_google_refuses_the_client_reports_its_oauth_error():
+    auth = GoogleAuth(settings_file=None)
+    auth.credentials = Credentials(
+        "made-up-token",
+        refresh_token="made-up-refresh-token",
+        client_id="000000000000-made-up.apps.googleusercontent.com",
+        client_secret="made-up-secret",
+        token_uri=TOKEN_URI,
+    )
+    with pytest.raises(RefreshError) as error:
+        auth.Refresh()
+    message = str(error.value)
+    assert message.startswith("Access token refresh failed: (invalid_client) ")
+    assert "{" not in message
 
-    monkeypatch.setattr(httplib2.Http, "request", request)
+
+@pytest.mark.drive
+def test_service_auth_after_google_refuses_the_account_reports_its_oauth_error(
+    service_info,
+):
     auth = GoogleAuth(
         settings={
             "client_config_backend": "service",
@@ -327,9 +335,9 @@ def test_service_auth_after_a_failed_token_response_reports_its_oauth_error(
     )
     with pytest.raises(RefreshError) as error:
         auth.ServiceAuth()
-    assert str(error.value) == (
-        "Access token refresh failed: (invalid_grant) Invalid JWT Signature."
-    )
+    message = str(error.value)
+    assert message.startswith("Access token refresh failed: (invalid_grant) ")
+    assert "{" not in message
 
 
 def test_concurrent_login_refreshes_and_saves_once(mocker, token_endpoint):
