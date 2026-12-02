@@ -3994,9 +3994,42 @@ def test_copy_without_an_id_of_ours_is_repeated_after_a_rate_limit(
     ]
 
 
+def test_put_file_is_not_sent_again_when_the_callback_fails(
+    mock_drive, mocker, tmp_path
+):
+    sleep = mocker.patch("time.sleep")
+    source = tmp_path / "source"
+    source.write_bytes(b"data")
+    failures = [TimeoutError("The progress report timed out")]
+
+    def fail_once(size, value):
+        raise failures.pop()
+
+    drive, requests = mock_drive()
+    with pytest.raises(TimeoutError, match="progress report"):
+        filesystem(drive).put_file(
+            str(source), "root/new", callback=Callback(hooks={"f": fail_once})
+        )
+    assert requests == []
+    sleep.assert_not_called()
+
+
+def test_rmdir_whose_emptiness_check_keeps_timing_out_reads_it_four_times(
+    mock_drive, mocker
+):
+    mocker.patch("time.sleep")
+    attempts, on_request = fail_requests(
+        range(2, 100), TimeoutError("The read operation timed out")
+    )
+    drive, _ = mock_drive(listing(folder("dir", "D")), on_request=on_request)
+    with pytest.raises(TimeoutError):
+        filesystem(drive).rmdir("root/dir")
+    assert [request[1] for request in attempts] == ["GET"] * 5
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="forks the test process")
 def test_mkdir_in_a_forked_child_does_not_send_an_id_the_parent_holds(
-    mock_drive,
+    mock_drive, request
 ):
     drive, requests = mock_drive(*[listing(), response({"id": "made"})] * 2)
     fs = filesystem(drive)
@@ -4010,7 +4043,9 @@ def test_mkdir_in_a_forked_child_does_not_send_an_id_the_parent_holds(
 
     child = fork.Process(target=make_a_folder)
     child.start()
+    request.addfinalizer(child.kill)
     child.join(timeout=60)
+    assert child.exitcode == 0
     fs.mkdir("root/second")
     assert sent_by_child.get() != json.loads(requests[-1][2])["id"]
 

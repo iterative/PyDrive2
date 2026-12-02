@@ -305,6 +305,24 @@ def _user_cache_dir(name):
     return os.path.join(base, name)
 
 
+class _NotRetried(Exception):
+    """Carries an error out of a retry loop that must not repeat it."""
+
+
+@contextmanager
+def _unwrap_not_retried():
+    try:
+        yield
+    except _NotRetried as carried:
+        cause = carried.__cause__
+        assert cause is not None
+        raise cause from None
+
+
+def _is_not_found(exc):
+    return isinstance(exc, ApiRequestError) and exc.error.get("code") == 404
+
+
 class _ReadProgress:
     """Pass a stream through and report how far it has been read."""
 
@@ -318,8 +336,13 @@ class _ReadProgress:
         # A repeated upload reads the same bytes again, and they count once.
         position = self._stream.tell()
         if position > self._reported:
-            self._update(position - self._reported)
+            newly_read = position - self._reported
             self._reported = position
+            try:
+                self._update(newly_read)
+            except Exception as exc:
+                # The caller's callback failed, not the connection.
+                raise _NotRetried from exc
         return data
 
     def __getattr__(self, name):
@@ -1199,7 +1222,8 @@ class GDriveFileSystem(AbstractFileSystem):
         parent_id = self._get_item_id(parent, create=True)
         if callback:
             stream = _ReadProgress(stream, callback.relative_update)
-        item = self._gdrive_upload_fobj(name, parent_id, stream)
+        with _unwrap_not_retried():
+            item = self._gdrive_upload_fobj(name, parent_id, stream)
         self._dirs.file_added(parent_id, name)
         return item
 
@@ -1481,25 +1505,32 @@ class GDriveFileSystem(AbstractFileSystem):
 
     def _gdrive_delete_file(self, item_id, *, empty_directory=None):
         attempts = count()
-        _gdrive_retry_repeatable(self._gdrive_delete_once)(
-            item_id, empty_directory, attempts
-        )
+        with _unwrap_not_retried():
+            _gdrive_retry_repeatable(self._gdrive_delete_once)(
+                item_id, empty_directory, attempts
+            )
 
     def _gdrive_delete_once(self, item_id, empty_directory, attempts):
-        param = {"id": item_id}
         # it does not create a file on the remote
-        item = self.client.CreateFile(param)
-        repeated = next(attempts) > 0
+        item = self.client.CreateFile({"id": item_id})
+        # On a repeat, a 404 means that an earlier attempt deleted the file
+        # and its answer was lost.
+        done_if_gone = next(attempts) > 0 and not self._trash_only
 
-        try:
-            if empty_directory is not None:
+        if empty_directory is not None:
+            try:
                 self._check_empty_folder(item_id, empty_directory)
+            except Exception as exc:
+                if done_if_gone and _is_not_found(exc):
+                    return
+                # The check repeats its own reads.
+                raise _NotRetried from exc
+        try:
             item.Trash() if self._trash_only else item.Delete()
         except ApiRequestError as exc:
-            http_error_code = exc.error.get("code", 0)
-            if repeated and http_error_code == 404 and not self._trash_only:
-                # An earlier attempt deleted it and its answer was lost.
+            if done_if_gone and _is_not_found(exc):
                 return
+            http_error_code = exc.error.get("code", 0)
             if (
                 http_error_code == 403
                 and self._list_params["corpora"] == "drive"
