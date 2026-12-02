@@ -681,13 +681,13 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
         self._Execute(self.auth.service.files().delete(**params))
 
     @LoadAuth
-    def Copy(self, target_folder=None, new_title=None, param=None):
+    def Copy(self, target_folder=None, new_name=None, param=None):
         """Creates a copy of this file. Folders cannot be copied.
 
         :param target_folder: Folder where the file will be copied.
         :type target_folder: GoogleDriveFile, optional
-        :param new_title: Name of the new file.
-        :type new_title: str, optional
+        :param new_name: Name of the new file.
+        :type new_name: str, optional
         :param param: addition parameters to pass.
         :type param: dict, optional
         :raises: ApiRequestError
@@ -702,8 +702,8 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
         body = {}
         if target_folder is not None:
             body["parents"] = [target_folder["id"]]
-        if new_title is not None:
-            body["name"] = new_title
+        if new_name is not None:
+            body["name"] = new_name
         request = self.auth.service.files().copy(
             fileId=self._FileId(), body=body, **params
         )

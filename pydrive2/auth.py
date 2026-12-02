@@ -66,6 +66,8 @@ def LoadAuth(decoratee):
 
     @wraps(decoratee)
     def _decorated(self, *args, **kwargs):
+        # A call that does not fit the method fails before any sign-in.
+        call = call_signature.bind(self, *args, **kwargs)
         # Initialize auth if needed.
         if self.auth is None:
             self.auth = GoogleAuth()
@@ -90,7 +92,6 @@ def LoadAuth(decoratee):
         # Ensure that a thread-safe HTTP object is provided.
         transport = None
         if "param" in call_signature.parameters:
-            call = call_signature.bind(self, *args, **kwargs)
             params = call.arguments.get("param")
             if params and "http" in params:
                 params = dict(params)

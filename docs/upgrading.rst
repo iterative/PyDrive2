@@ -86,6 +86,8 @@ Drive v3 field names.
      - Use ``emailAddress`` for a user or group. For link sharing, set
        ``allowFileDiscovery=False``. The notification request parameter
        is now ``sendNotificationEmail`` (singular).
+   * - ``Copy(new_title=...)``
+     - ``Copy(new_name=...)``
    * - Upload option ``convert``
      - Set the destination Workspace MIME type in the file metadata and
        pass the source MIME type as ``media_mime_type`` to ``Upload()``.

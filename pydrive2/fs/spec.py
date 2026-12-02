@@ -1115,7 +1115,7 @@ class GDriveFileSystem(AbstractFileSystem):
         source = self.client.CreateFile({"id": source_id})
         source.Copy(
             target_folder={"id": parent_id},
-            new_title=name,
+            new_name=name,
             param={"fields": "id"},
         )
 
