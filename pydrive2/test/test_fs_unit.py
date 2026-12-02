@@ -3410,6 +3410,15 @@ def test_mv_accepts_recursive_as_its_third_positional_argument(mock_drive):
     assert json.loads(rename[2]) == {"name": "renamed"}
 
 
+def test_mv_with_a_depth_as_its_third_positional_argument_is_rejected(
+    mock_drive,
+):
+    drive, requests = mock_drive()
+    with pytest.raises(NotImplementedError, match="Max depth"):
+        filesystem(drive).mv("root/folder", "root/renamed", 2)
+    assert not requests
+
+
 @pytest.mark.parametrize("mode", ["ab", "r+b", "xb"])
 def test_open_in_an_unsupported_mode_raises_value_error(mock_drive, mode):
     drive, requests = mock_drive()
@@ -3433,19 +3442,35 @@ def test_ls_of_a_file_returns_the_file_itself(mock_drive):
 
 def test_ls_of_a_bare_file_id_returns_the_file_itself(mock_drive):
     file = {"mimeType": "text/plain", "size": "5"}
-    drive, _ = mock_drive(response(file), response(file))
-    assert filesystem(drive, "FileID").ls("FileID") == ["FileID"]
-
-
-def test_ls_of_a_trashed_bare_file_id_raises_not_found_like_info(mock_drive):
-    file = {"mimeType": "text/plain", "size": "5", "trashed": True}
     drive, requests = mock_drive(response(file), response(file))
-    with pytest.raises(FileNotFoundError):
-        filesystem(drive, "FileID").ls("FileID")
+    fs = filesystem(drive, "FileID")
+    assert fs.ls("FileID") == ["FileID"]
+    assert len(requests) == 1
+    (entry,) = fs.ls("FileID", detail=True)
+    assert (entry["name"], entry["type"], entry["size"]) == (
+        "FileID",
+        "file",
+        5,
+    )
     assert len(requests) == 2
 
 
-def test_ls_of_a_missing_path_still_raises_not_found(mock_drive):
+def test_ls_of_a_trashed_bare_file_id_raises_not_found(mock_drive):
+    file = {"mimeType": "text/plain", "size": "5", "trashed": True}
+    drive, requests = mock_drive(response(file))
+    with pytest.raises(FileNotFoundError):
+        filesystem(drive, "FileID").ls("FileID")
+    assert len(requests) == 1
+
+
+def test_ls_of_a_missing_bare_id_asks_drive_once(mock_drive):
+    drive, requests = mock_drive(error_response(404, "notFound"))
+    with pytest.raises(PermissionError):
+        filesystem(drive, "MissingID").ls("MissingID")
+    assert len(requests) == 1
+
+
+def test_ls_of_a_missing_path_raises_not_found(mock_drive):
     drive, _ = mock_drive(listing())
     with pytest.raises(FileNotFoundError):
         filesystem(drive).ls("root/missing")

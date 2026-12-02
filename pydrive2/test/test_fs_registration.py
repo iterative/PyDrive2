@@ -49,7 +49,7 @@ def test_fsspec_discovers_backend_without_eager_import():
     ],
     ids=["token-only", "token-file-only", "no-secret", "service-no-key"],
 )
-def test_filesystem_names_the_credentials_it_still_needs(options, expected):
+def test_filesystem_names_the_credentials_it_needs(options, expected):
     with pytest.raises(ValueError, match=expected):
         GDriveFileSystem("root", **options)
 

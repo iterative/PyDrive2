@@ -157,7 +157,7 @@ class GoogleAuth(ApiAttributeMixin):
         :type settings_file: str.
         :param http_timeout: socket timeout in seconds for Drive requests
             and token refreshes. None waits without a limit.
-        :type http_timeout: float.
+        :type http_timeout: float | None.
         :param settings: settings dict.
         :type settings: dict.
         """

@@ -8,7 +8,7 @@ import re
 import tempfile
 import threading
 import warnings
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from itertools import islice, pairwise
 from operator import attrgetter
@@ -340,6 +340,7 @@ def _client_auth(
     client_json=None,
     client_json_file_path=None,
     profile=None,
+    http_timeout=60,
 ):
     if client_json:
         save_settings = {
@@ -380,7 +381,7 @@ def _client_auth(
         },
     }
 
-    auth = GoogleAuth(settings=settings)
+    auth = GoogleAuth(settings=settings, http_timeout=http_timeout)
 
     with _wrap_errors(client_json=bool(client_json)):
         auth.LocalWebserverAuth()
@@ -392,6 +393,7 @@ def _service_auth(
     client_user_email=None,
     client_json=None,
     client_json_file_path=None,
+    http_timeout=60,
 ):
     settings = {
         **copy.deepcopy(COMMON_SETTINGS),
@@ -403,7 +405,7 @@ def _service_auth(
         },
     }
 
-    auth = GoogleAuth(settings=settings)
+    auth = GoogleAuth(settings=settings, http_timeout=http_timeout)
 
     with _wrap_errors():
         auth.ServiceAuth()
@@ -429,6 +431,7 @@ class GDriveFileSystem(AbstractFileSystem):
         profile=None,
         trash_only=True,
         acknowledge_abuse=False,
+        http_timeout=60,
         **kwargs,
     ):
         """Create an instance of GDriveFileSystem.
@@ -459,6 +462,10 @@ class GDriveFileSystem(AbstractFileSystem):
         :param acknowledge_abuse: Acknowledging the risk and download file
             identified as abusive.
         :type acknowledge_abuse: bool
+        :param http_timeout: Socket timeout in seconds for Drive requests
+            and token refreshes when the filesystem signs in itself. None
+            waits without a limit. A google_auth passed in keeps its own.
+        :type http_timeout: float | None.
         :raises: GDriveAuthError
         """
         super().__init__(**kwargs)
@@ -489,6 +496,7 @@ class GDriveFileSystem(AbstractFileSystem):
                     client_json=client_json,
                     client_json_file_path=client_json_file_path,
                     client_user_email=client_user_email,
+                    http_timeout=http_timeout,
                 )
             else:
                 google_auth = _client_auth(
@@ -497,6 +505,7 @@ class GDriveFileSystem(AbstractFileSystem):
                     client_json=client_json,
                     client_json_file_path=client_json_file_path,
                     profile=profile,
+                    http_timeout=http_timeout,
                 )
 
         self.client = GoogleDrive(google_auth)
@@ -827,13 +836,20 @@ class GDriveFileSystem(AbstractFileSystem):
 
         root_path = posixpath.join(bucket, base)
         if not base and bucket not in _ROOT_ALIASES:
-            metadata = None
-            # A root that cannot be read keeps failing in the listing below.
-            with suppress(FileNotFoundError):
-                metadata = self._get_root_metadata()
-            if metadata and metadata.get("mimeType") != FOLDER_MIME_TYPE:
-                entry = self.info(path)
-                return [entry if detail else entry["name"]]
+            cached = self._root_metadata
+            if not cached or cached.get("mimeType") != FOLDER_MIME_TYPE:
+                try:
+                    root = self._get_root_metadata(
+                        fresh=True, fields=f"driveId,trashed,{_INFO_FIELDS}"
+                    )
+                except FileNotFoundError as exc:
+                    raise PermissionError from exc
+                if root["mimeType"] != FOLDER_MIME_TYPE:
+                    if root.get("trashed"):
+                        raise FileNotFoundError(
+                            errno.ENOENT, os.strerror(errno.ENOENT), path
+                        )
+                    return [_file_entry(bucket, root, detail)]
 
         match, generation = self._lookup_path(base, folders_only=True)
         if not match.folders and match.files:
@@ -1048,7 +1064,8 @@ class GDriveFileSystem(AbstractFileSystem):
 
     @_gdrive_retry
     def mv(self, path1, path2, recursive=False, maxdepth=None, **kwargs):
-        if maxdepth is not None:
+        # The third argument used to be maxdepth.
+        if maxdepth is not None or not isinstance(recursive, bool):
             raise NotImplementedError("Max depth move is not supported")
 
         path1 = posixpath.join(*self._split_mounted_path(path1)).rstrip("/")

@@ -612,6 +612,50 @@ def test_uploading_a_small_stream_sends_every_byte_when_reads_come_up_short(
     assert b"123456789" in upload[2]
 
 
+def test_uploading_a_stream_that_ends_early_raises_and_sends_nothing(
+    mock_drive,
+):
+    class ShrinksToThreeBytes(io.BytesIO):
+        def read(self, size=-1):
+            self.truncate(3)
+            return super().read(size)
+
+    drive, requests = mock_drive()
+    file = drive.CreateFile()
+    file.content = ShrinksToThreeBytes(b"0123456789")
+    with pytest.raises(EOFError, match="after 3 of 10 bytes"):
+        file.Upload()
+    assert not requests
+
+
+def test_uploading_a_small_email_file_sends_its_bytes_unchanged(
+    mock_drive, tmp_path
+):
+    message = (
+        "Subject: caf\u00e9\r\nContent-Transfer-Encoding: 8bit\r\n\r\ncaf\u00e9\r\n"
+    ).encode()
+    source = tmp_path / "mail.eml"
+    source.write_bytes(message)
+    sent = []
+
+    def keep_body(request):
+        body = request[2]
+        if hasattr(body, "read"):
+            sent.append(body.read())
+
+    drive, requests = mock_drive(
+        ({"status": "200", "location": "https://example.test/session"}, ""),
+        response({"id": "file"}),
+        on_request=keep_body,
+    )
+    file = drive.CreateFile()
+    file.SetContentFile(source)
+    assert file["mimeType"] == "message/rfc822"
+    file.Upload()
+    assert query(requests[0])["uploadType"] == ["resumable"]
+    assert sent == [message]
+
+
 @pytest.mark.parametrize("existing", [False, True], ids=["create", "update"])
 def test_uploading_a_large_local_file_takes_two_requests(
     mock_drive, tmp_path, existing
@@ -779,7 +823,7 @@ def test_reading_a_drive_v2_field_names_its_replacement(
     assert replacement in note
 
 
-def test_reading_a_field_of_a_file_without_an_id_still_raises_not_uploaded(
+def test_reading_a_field_of_a_file_without_an_id_raises_not_uploaded(
     mock_drive,
 ):
     drive, requests = mock_drive()

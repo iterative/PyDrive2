@@ -65,7 +65,8 @@ connect, send or read that makes no progress for that long fails, and a
 Drive call then raises ``TimeoutError``. A request that keeps making
 progress can take longer. Change the limit with
 ``GoogleAuth(http_timeout=120)``, or pass ``http_timeout=None`` to wait
-without a limit.
+without a limit. ``GDriveFileSystem`` takes the same option for the
+sign-in it does itself.
 
 The timeout does not cover the browser sign-in: ``LocalWebserverAuth()``
 and ``CommandLineAuth()`` exchange the authorization code over a separate

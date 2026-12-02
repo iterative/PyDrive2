@@ -58,16 +58,31 @@ _V2_PERMISSION_FIELDS = {
 
 # One request must send its whole body within http_timeout, so keep it small.
 _SINGLE_REQUEST_UPLOAD_SIZE = 1024 * 1024
+# The Google client cannot put these in a one-request body as raw bytes.
+_RESUMABLE_ONLY_MAIN_TYPES = {"message", "multipart"}
+
+
+def _fits_one_request(size, mime_type):
+    main_type, _, subtype = mime_type.partition("/")
+    return (
+        size <= _SINGLE_REQUEST_UPLOAD_SIZE
+        and bool(subtype)
+        and main_type.lower() not in _RESUMABLE_ONLY_MAIN_TYPES
+    )
 
 
 def _read_from_start(stream, size):
     """Read size bytes, asking again when a read returns fewer."""
     stream.seek(0)
-    parts = []
-    while size and (part := stream.read(size)):
-        parts.append(part)
-        size -= len(part)
-    return b"".join(parts)
+    data = bytearray()
+    while len(data) < size:
+        part = stream.read(size - len(data))
+        if not part:
+            raise EOFError(
+                f"The content ended after {len(data)} of {size} bytes"
+            )
+        data += part
+    return bytes(data)
 
 
 # Usage: MIME_TYPE_TO_BOM['<Google Drive mime type>']['<download mimetype>'].
@@ -604,7 +619,7 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
             media = MediaIoBaseUpload(
                 self.content, source_type, resumable=True
             )
-            if media.size() <= _SINGLE_REQUEST_UPLOAD_SIZE:
+            if _fits_one_request(media.size(), source_type):
                 data = _read_from_start(self.content, media.size())
                 media = MediaIoBaseUpload(io.BytesIO(data), source_type)
             params["media_body"] = media
