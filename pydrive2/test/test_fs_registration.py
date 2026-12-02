@@ -33,16 +33,6 @@ def test_fsspec_discovers_backend_without_eager_import():
     )
 
 
-def test_filesystem_login_failure_can_be_caught_as_an_auth_error(tmp_path):
-    with pytest.raises(AuthError) as error:
-        GDriveFileSystem(
-            "root",
-            use_service_account=True,
-            client_json_file_path=str(tmp_path / "missing.json"),
-        )
-    assert isinstance(error.value, GDriveAuthError)
-
-
 def test_filesystem_factory(mock_drive):
     with pytest.raises(ValueError, match="Specify credentials"):
         fsspec.filesystem("gdrive")
@@ -211,3 +201,13 @@ def test_trashed_file_id_is_absent_from_metadata(mock_drive):
     assert all(
         "trashed" in query(req)["fields"][0].split(",") for req in metadata
     )
+
+
+def test_filesystem_login_failure_can_be_caught_as_an_auth_error(tmp_path):
+    with pytest.raises(AuthError) as error:
+        GDriveFileSystem(
+            "root",
+            use_service_account=True,
+            client_json_file_path=str(tmp_path / "missing.json"),
+        )
+    assert isinstance(error.value, GDriveAuthError)
