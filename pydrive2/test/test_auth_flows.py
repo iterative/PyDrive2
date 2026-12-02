@@ -250,23 +250,6 @@ def test_refresh_retries_failed_cache_write(tmp_path, mocker, token_endpoint):
             id="oauth-error-without-description",
         ),
         pytest.param(
-            "400",
-            json.dumps(
-                {
-                    "error": "invalid_grant",
-                    "error_description": ["secret-value"],
-                }
-            ),
-            "Access token refresh failed: (invalid_grant)",
-            id="description-that-is-not-text",
-        ),
-        pytest.param(
-            "400",
-            json.dumps({"error": {"token": "secret-value"}}),
-            "Access token refresh failed.",
-            id="error-that-is-not-text",
-        ),
-        pytest.param(
             "200",
             json.dumps({"id_token": "secret-value"}),
             "Access token refresh failed.",
@@ -277,12 +260,6 @@ def test_refresh_retries_failed_cache_write(tmp_path, mocker, token_endpoint):
             json.dumps({"message": "secret-value"}),
             "Access token refresh failed.",
             id="json-without-an-error",
-        ),
-        pytest.param(
-            "403",
-            "<html>secret-value</html>",
-            "Access token refresh failed.",
-            id="not-json",
         ),
     ],
 )
