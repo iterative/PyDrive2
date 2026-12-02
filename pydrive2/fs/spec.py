@@ -270,9 +270,13 @@ def _user_cache_dir(name):
     if sys.platform == "win32":
         # The shell knows where a redirected Local AppData folder is.
         local = ctypes.create_unicode_buffer(1024)
-        ctypes.windll.shell32.SHGetFolderPathW(
+        failure = ctypes.windll.shell32.SHGetFolderPathW(
             None, _CSIDL_LOCAL_APPDATA, None, 0, local
         )
+        if failure:
+            raise OSError(
+                "Cannot find the Local AppData folder for the token cache"
+            ) from ctypes.WinError(failure)
         return os.path.join(os.path.normpath(local.value), name, "Cache")
     if sys.platform == "darwin":
         return os.path.join(os.path.expanduser("~/Library/Caches"), name)

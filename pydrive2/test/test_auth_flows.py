@@ -1273,6 +1273,24 @@ def test_default_token_cache_on_windows_is_where_the_shell_says(
     )
 
 
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="only Windows asks the shell"
+)
+def test_default_token_cache_on_windows_raises_when_the_shell_lookup_fails(
+    tmp_path, monkeypatch, mocker
+):
+    from ctypes import windll
+
+    file_not_found = -2147024894
+    mocker.patch.object(
+        windll.shell32, "SHGetFolderPathW", return_value=file_not_found
+    )
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(OSError, match="Local AppData folder"):
+        sign_in_with_the_default_token_cache(monkeypatch, mocker)
+    assert not list(tmp_path.iterdir())
+
+
 def test_missing_default_settings_file_gives_the_default_settings(
     tmp_path, monkeypatch
 ):
