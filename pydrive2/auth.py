@@ -389,7 +389,9 @@ class GoogleAuth(ApiAttributeMixin):
         """Where the settings say the token cache is."""
         backend = self.settings.get("save_credentials_backend")
         if backend == "file":
-            return backend, self.settings.get("save_credentials_file")
+            filename = self.settings.get("save_credentials_file")
+            # The same file written another way is the same cache.
+            return backend, filename and Path(filename)
         if backend == "dictionary":
             dictionary = self.settings.get("save_credentials_dict")
             key = self.settings.get("save_credentials_key")
@@ -399,7 +401,7 @@ class GoogleAuth(ApiAttributeMixin):
     def _require_cache_from_creation(self, saving=False):
         # The token cache was built from the settings at creation.
         changed = self._cache_destination() != self._cache_at_creation
-        if changed or (saving and self._login_store is None):
+        if changed or (saving and self._configured_store is None):
             raise InvalidConfigError(
                 "The save_credentials settings changed after this GoogleAuth "
                 "was created, and it keeps the token cache it chose then. "
@@ -685,8 +687,11 @@ class GoogleAuth(ApiAttributeMixin):
             if self.credentials is None:
                 raise RefreshError("No credential to refresh.")
             user = isinstance(self.credentials, user_credentials.Credentials)
-            if user and self.settings.get("save_credentials"):
-                self._require_cache_from_creation(saving=True)
+            saving = self.settings.get("save_credentials")
+            # A login that came from a cache writes its new token there.
+            from_cache = isinstance(self.credentials, StoredUserCredentials)
+            if user and (saving or from_cache):
+                self._require_cache_from_creation(saving=saving)
             if user and not (
                 self.credentials.refresh_token
                 or self.credentials.refresh_handler
