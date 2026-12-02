@@ -240,6 +240,8 @@
 <h1>Upgrade to PyDrive2 2.0<a class="headerlink" href="#upgrade-to-pydrive2-2-0" title="Link to this heading">¶</a></h1>
 <p>PyDrive2 2.0 requires Python 3.11 or newer, authenticates with google-auth,
 and uses Google Drive API v3. Drive file and folder IDs remain valid.</p>
+<p>PyDrive2 no longer installs <code class="docutils literal notranslate"><span class="pre">appdirs</span></code>, <code class="docutils literal notranslate"><span class="pre">funcy</span></code> or <code class="docutils literal notranslate"><span class="pre">tqdm</span></code>. If your
+project imports one of them, add it to your own dependencies.</p>
 <section id="credentials">
 <h2>Credentials<a class="headerlink" href="#credentials" title="Link to this heading">¶</a></h2>
 <p>Keep your OAuth client ID and secret. Sign in once with PyDrive2 2.0 to
@@ -420,7 +422,7 @@ still has it keeps working.</p>
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=a92dcfd3"></script>
+</div><script src="../_static/documentation_options.js?v=1425efd1"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>
