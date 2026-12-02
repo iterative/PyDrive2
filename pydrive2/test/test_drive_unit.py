@@ -23,8 +23,13 @@ def test_list_retains_next_page_token(mock_drive):
     assert query(second)["pageToken"] == ["more"]
 
 
-def test_get_list_after_a_page_failed_lists_from_the_first_page_again(
-    mock_drive,
+@pytest.mark.parametrize(
+    ("param", "first"),
+    [({}, None), ({"pageToken": "resume"}, ["resume"])],
+    ids=["from-the-start", "from-a-given-page"],
+)
+def test_get_list_after_a_page_failed_lists_from_the_same_start_again(
+    mock_drive, param, first
 ):
     first_page = response({"nextPageToken": "more", "files": [{"id": "1"}]})
     second_page = response({"files": [{"id": "2"}]})
@@ -34,14 +39,14 @@ def test_get_list_after_a_page_failed_lists_from_the_first_page_again(
         first_page,
         second_page,
     )
-    listing = drive.ListFile()
+    listing = drive.ListFile(param)
     with pytest.raises(ApiRequestError):
         listing.GetList()
     assert [item["id"] for item in listing.GetList()] == ["1", "2"]
     assert [query(request).get("pageToken") for request in requests] == [
-        None,
+        first,
         ["more"],
-        None,
+        first,
         ["more"],
     ]
 
