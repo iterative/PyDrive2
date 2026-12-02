@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 import pytest
 from googleapiclient.http import HttpMockSequence
 
+from pydrive2.apiattr import ApiAttribute
 from pydrive2.auth import GoogleAuth
 from pydrive2.drive import GoogleDrive
 from pydrive2.files import (
@@ -16,6 +17,7 @@ from pydrive2.files import (
     ApiRequestError,
     FileNotDownloadableError,
     FileNotUploadedError,
+    GoogleDriveFile,
 )
 from pydrive2.test.http_mock import error_response, query, response
 
@@ -342,29 +344,20 @@ def test_copy_sets_name_and_parent(mock_drive):
 
 def test_workspace_import_uses_source_media_type(mock_drive):
     target = "application/vnd.google-apps.spreadsheet"
-    drive, requests = mock_drive(
-        ({"status": "200", "location": "https://example.test/session"}, ""),
-        response({"id": "sheet", "mimeType": target}),
-    )
+    drive, requests = mock_drive(response({"id": "sheet", "mimeType": target}))
     file = drive.CreateFile({"name": "sales", "mimeType": target})
     file.SetContentString("year,total\n2026,10")
     file.Upload(media_mime_type="text/csv")
-    create, media = requests
+    (create,) = requests
     assert urlsplit(create[0]).path == "/upload/drive/v3/files"
-    assert json.loads(create[2])["mimeType"] == target
-    assert {k.lower(): v for k, v in create[3].items()}[
-        "x-upload-content-type"
-    ] == "text/csv"
-    assert media[1] == "PUT"
+    assert f'"mimeType": "{target}"'.encode() in create[2]
+    assert b"Content-Type: text/csv" in create[2]
     assert file["id"] == "sheet" and file.content is None
 
 
 def test_id_only_workspace_update_discards_source_bytes(mock_drive):
     target = "application/vnd.google-apps.document"
-    drive, requests = mock_drive(
-        ({"status": "200", "location": "https://example.test/session"}, ""),
-        response({"id": "doc", "mimeType": target}),
-    )
+    drive, requests = mock_drive(response({"id": "doc", "mimeType": target}))
     file = drive.CreateFile({"id": "doc"})
     file.SetContentString("source")
     file.Upload({"fields": "id"}, media_mime_type="text/plain")
@@ -580,12 +573,95 @@ def test_disk_download_releases_each_chunk_before_requesting_the_next(
     assert dest.read_bytes() == b"abcd"
 
 
+LARGE_UPLOAD = 1024 * 1024 + 1
+
+
 @pytest.mark.parametrize("existing", [False, True], ids=["create", "update"])
-def test_uploading_a_local_file_takes_two_requests(
+def test_uploading_a_small_local_file_takes_one_request(
     mock_drive, tmp_path, existing
 ):
     source = tmp_path / "source"
     source.write_bytes(b"payload")
+    drive, requests = mock_drive(response({"id": "file"}))
+    file = drive.CreateFile({"id": "file"} if existing else {})
+    file.SetContentFile(source)
+    opened = file.content
+    assert not requests
+    file.Upload()
+    assert opened.closed
+    (upload,) = requests
+    assert upload[1] == ("PATCH" if existing else "POST")
+    path = "/upload/drive/v3/files" + ("/file" if existing else "")
+    assert urlsplit(upload[0]).path == path
+    assert query(upload)["uploadType"] == ["multipart"]
+    assert b"payload" in upload[2]
+
+
+def test_uploading_a_small_stream_sends_every_byte_when_reads_come_up_short(
+    mock_drive,
+):
+    class ThreeBytesAtATime(io.BytesIO):
+        def read(self, size=-1):
+            return super().read(3)
+
+    drive, requests = mock_drive(response({"id": "file"}))
+    file = drive.CreateFile()
+    file.content = ThreeBytesAtATime(b"123456789")
+    file.Upload()
+    (upload,) = requests
+    assert b"123456789" in upload[2]
+
+
+def test_uploading_a_stream_that_ends_early_raises_and_sends_nothing(
+    mock_drive,
+):
+    class ShrinksToThreeBytes(io.BytesIO):
+        def read(self, size=-1):
+            self.truncate(3)
+            return super().read(size)
+
+    drive, requests = mock_drive()
+    file = drive.CreateFile()
+    file.content = ShrinksToThreeBytes(b"0123456789")
+    with pytest.raises(EOFError, match="after 3 of 10 bytes"):
+        file.Upload()
+    assert not requests
+
+
+def test_uploading_a_small_email_file_sends_its_bytes_unchanged(
+    mock_drive, tmp_path
+):
+    message = (
+        "Subject: caf\u00e9\r\nContent-Transfer-Encoding: 8bit\r\n\r\ncaf\u00e9\r\n"
+    ).encode()
+    source = tmp_path / "mail.eml"
+    source.write_bytes(message)
+    sent = []
+
+    def keep_body(request):
+        body = request[2]
+        if hasattr(body, "read"):
+            sent.append(body.read())
+
+    drive, requests = mock_drive(
+        ({"status": "200", "location": "https://example.test/session"}, ""),
+        response({"id": "file"}),
+        on_request=keep_body,
+    )
+    file = drive.CreateFile()
+    file.SetContentFile(source)
+    assert file["mimeType"] == "message/rfc822"
+    file.Upload()
+    assert query(requests[0])["uploadType"] == ["resumable"]
+    assert sent == [message]
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["create", "update"])
+def test_uploading_a_large_local_file_takes_two_requests(
+    mock_drive, tmp_path, existing
+):
+    source = tmp_path / "source"
+    source.write_bytes(b"x" * LARGE_UPLOAD)
     drive, requests = mock_drive(
         ({"status": "200", "location": "https://example.test/session"}, ""),
         response({"id": "file"}),
@@ -604,11 +680,11 @@ def test_uploading_a_local_file_takes_two_requests(
 
 
 @pytest.mark.parametrize("fail_on_put", [False, True], ids=["session", "body"])
-def test_failed_upload_keeps_the_file_open_until_retry_succeeds(
+def test_failed_large_upload_keeps_the_file_open_until_retry_succeeds(
     mock_drive, tmp_path, monkeypatch, fail_on_put
 ):
     source = tmp_path / "source"
-    source.write_bytes(b'{"id":"from-retried-upload"}')
+    source.write_bytes(b'{"id":"from-retried-upload"}' + b" " * LARGE_UPLOAD)
     session = (
         {"status": "200", "location": "https://example.test/session"},
         "",
@@ -650,6 +726,27 @@ def test_failed_upload_keeps_the_file_open_until_retry_succeeds(
     assert json.loads(update[2]) == {"name": "renamed"}
 
 
+def test_failed_small_upload_keeps_the_file_open_until_retry_succeeds(
+    mock_drive, tmp_path
+):
+    source = tmp_path / "source"
+    source.write_bytes(b"payload")
+    drive, requests = mock_drive(
+        error_response(503, "backendError"), response({"id": "uploaded"})
+    )
+    file = drive.CreateFile()
+    file.SetContentFile(source)
+    opened = file.content
+    with pytest.raises(ApiRequestError):
+        file.Upload()
+    assert not opened.closed
+    file.Upload()
+    assert opened.closed
+    assert file["id"] == "uploaded"
+    failed, retried = requests
+    assert b"payload" in failed[2] and b"payload" in retried[2]
+
+
 def test_set_content_file_follows_directory_symlinks(
     mock_drive, tmp_path, monkeypatch
 ):
@@ -677,9 +774,7 @@ def test_replacing_content_on_a_copy_closes_only_the_owned_file(
     source = tmp_path / "source"
     source.write_bytes(b"payload")
     drive, requests = mock_drive(
-        error_response(503, "backendError"),
-        ({"status": "200", "location": "https://example.test/session"}, ""),
-        response({"id": "uploaded"}),
+        error_response(503, "backendError"), response({"id": "uploaded"})
     )
     file = drive.CreateFile()
     file.SetContentFile(source)
@@ -692,4 +787,60 @@ def test_replacing_content_on_a_copy_closes_only_the_owned_file(
     file.Upload()
     file.SetContentString("replacement")
     assert external.getvalue() == b"external"
-    assert [r[1] for r in requests] == ["POST", "POST", "PUT"]
+    assert [r[1] for r in requests] == ["POST", "POST"]
+    assert b"external" in requests[-1][2]
+
+
+def test_missing_field_of_a_fetched_file_raises_key_error_with_its_name(
+    mock_drive,
+):
+    drive, _ = mock_drive(response({"id": "file", "name": "note"}))
+    file = drive.CreateFile({"id": "file"})
+    file.FetchMetadata()
+    with pytest.raises(KeyError) as error:
+        _ = file["owners"]
+    assert error.value.args == ("owners",)
+
+
+@pytest.mark.parametrize(
+    ("field", "replacement"),
+    [
+        ("title", "'name'"),
+        ("fileSize", "'size'"),
+        ("alternateLink", "'webViewLink'"),
+        ("modifiedDate", "'modifiedTime'"),
+    ],
+)
+def test_reading_a_drive_v2_field_names_its_replacement(
+    mock_drive, field, replacement
+):
+    drive, _ = mock_drive(response({"id": "file", "name": "note"}))
+    file = drive.CreateFile({"id": "file"})
+    with pytest.raises(KeyError) as error:
+        _ = file[field]
+    assert error.value.args == (field,)
+    (note,) = error.value.__notes__
+    assert replacement in note
+
+
+def test_reading_a_field_of_a_file_without_an_id_raises_not_uploaded(
+    mock_drive,
+):
+    drive, requests = mock_drive()
+    with pytest.raises(FileNotUploadedError):
+        drive.CreateFile()["name"]
+    assert not requests
+
+
+def test_deleting_an_api_attribute_unsets_it(mock_drive):
+    drive, _ = mock_drive()
+    file = drive.CreateFile({"id": "file"})
+    file.uploaded = True
+    del file.uploaded
+    assert file.uploaded is None
+    del file.uploaded
+
+
+def test_api_attribute_can_be_read_from_the_class():
+    assert isinstance(GoogleDriveFile.uploaded, ApiAttribute)
+    assert isinstance(GoogleAuth.settings, ApiAttribute)

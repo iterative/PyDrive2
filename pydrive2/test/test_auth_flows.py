@@ -3,6 +3,7 @@ import errno
 import json
 import os
 import pickle
+import socket
 import subprocess
 import sys
 import traceback
@@ -17,6 +18,7 @@ from pathlib import Path
 from threading import Barrier, Event
 from urllib.parse import parse_qs, urlencode, urlparse
 
+import fsspec
 import httplib2
 import pytest
 import requests
@@ -1436,3 +1438,90 @@ def test_settings_file_in_utf16_is_read(tmp_path):
     path = tmp_path / "settings.yaml"
     path.write_bytes("get_refresh_token: true\n".encode("utf-16"))
     assert GoogleAuth(path).settings["get_refresh_token"] is True
+
+
+CLIENT_SETTINGS = {
+    "client_config_backend": "settings",
+    "client_config": {"client_id": "id", "client_secret": "secret"},
+}
+
+
+def test_requests_time_out_after_60_seconds_by_default():
+    assert GoogleAuth(settings_file=None).Get_Http_Object().timeout == 60
+
+
+def test_http_timeout_none_waits_without_a_limit():
+    auth = GoogleAuth(settings_file=None, http_timeout=None)
+    assert auth.Get_Http_Object().timeout is None
+
+
+def test_filesystem_passes_http_timeout_to_a_user_login():
+    fs = fsspec.filesystem(
+        "gdrive",
+        client_id="id",
+        client_secret="secret",
+        client_json=Credentials("token").to_json(),
+        http_timeout=7,
+        skip_instance_cache=True,
+    )
+    assert fs.client.auth.Get_Http_Object().timeout == 7
+
+
+def test_filesystem_passes_http_timeout_to_a_service_account(
+    service_info, monkeypatch
+):
+    timeouts = []
+
+    def request(self, uri, *args, **kwargs):
+        timeouts.append(self.timeout)
+        token = {"access_token": "token", "expires_in": 3600}
+        return httplib2.Response({"status": "200"}), json.dumps(token).encode()
+
+    monkeypatch.setattr(httplib2.Http, "request", request)
+    fs = fsspec.filesystem(
+        "gdrive",
+        use_service_account=True,
+        client_json=json.dumps(service_info),
+        http_timeout=7,
+        skip_instance_cache=True,
+    )
+    assert timeouts == [7]
+    assert fs.client.auth.Get_Http_Object().timeout == 7
+
+
+def test_login_that_gets_no_callback_names_the_address_it_listened_on(
+    mocker, monkeypatch
+):
+    monkeypatch.delenv("GDRIVE_NON_INTERACTIVE", raising=False)
+    auth = GoogleAuth(settings=dict(CLIENT_SETTINGS))
+    address = None
+
+    def connect_without_a_request(url, **kwargs):
+        nonlocal address
+        address = parse_qs(urlparse(url).query)["redirect_uri"][0]
+        callback = urlparse(address)
+        socket.create_connection((callback.hostname, callback.port), 5).close()
+        return True
+
+    monkeypatch.setattr(
+        webbrowser,
+        "get",
+        lambda *args: mocker.Mock(open=connect_without_a_request),
+    )
+    with pytest.raises(AuthenticationError) as error:
+        auth.LocalWebserverAuth(host_name="127.0.0.1", port_numbers=[0])
+    assert urlparse(address).port
+    assert f"No sign-in response reached {address}." in str(error.value)
+
+
+def test_authenticate_prints_nothing(mocker, capsys):
+    auth = GoogleAuth(settings=dict(CLIENT_SETTINGS))
+    auth.GetFlow()
+    mocker.patch.object(auth.flow, "fetch_token")
+    auth.flow.oauth2session.token = {
+        "access_token": "token",
+        "expires_at": 4102444800,
+    }
+    auth.Authenticate("code")
+    assert auth.credentials.token == "token"
+    assert capsys.readouterr().out == ""
