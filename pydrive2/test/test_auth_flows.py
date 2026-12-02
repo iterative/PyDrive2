@@ -1214,7 +1214,7 @@ def test_windows_compressed_cache(tmp_path):
     assert auth.credentials.token == "compressed"
 
 
-def sign_in_with_the_default_token_cache(monkeypatch, mocker):
+def _sign_in_with_default_token_cache(monkeypatch, mocker):
     monkeypatch.delenv("GDRIVE_NON_INTERACTIVE", raising=False)
     mocker.patch(
         "google_auth_oauthlib.flow.InstalledAppFlow.run_local_server",
@@ -1228,29 +1228,44 @@ def sign_in_with_the_default_token_cache(monkeypatch, mocker):
     )
 
 
-@pytest.mark.skipif(
-    sys.platform == "win32", reason="Windows asks the shell for the folder"
+XDG_PLATFORMS = pytest.mark.skipif(
+    sys.platform in ("win32", "darwin"),
+    reason="Windows and macOS do not read XDG_CACHE_HOME",
 )
-@pytest.mark.parametrize("xdg_cache_home", ["xdg", ""], ids=["set", "empty"])
-def test_default_token_cache_is_under_the_user_cache_folder(
-    tmp_path, monkeypatch, mocker, xdg_cache_home
+MACOS = pytest.mark.skipif(
+    sys.platform != "darwin", reason="only macOS uses ~/Library/Caches"
+)
+
+
+@pytest.mark.parametrize(
+    ("xdg_cache_home", "cache_folder"),
+    [
+        pytest.param("xdg", "xdg", marks=XDG_PLATFORMS, id="xdg-set"),
+        pytest.param("", ".cache", marks=XDG_PLATFORMS, id="xdg-empty"),
+        pytest.param("xdg", "Library/Caches", marks=MACOS, id="macos"),
+    ],
+)
+def test_default_token_cache_is_in_the_user_cache_folder(
+    tmp_path, monkeypatch, mocker, xdg_cache_home, cache_folder
 ):
     home = tmp_path / "home"
     working_folder = tmp_path / "work"
     working_folder.mkdir()
     monkeypatch.chdir(working_folder)
     monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("XDG_CACHE_HOME", xdg_cache_home and str(home / "xdg"))
-    sign_in_with_the_default_token_cache(monkeypatch, mocker)
-    (token,) = home.rglob("default.json")
-    assert token.parts[-4:] == ("pydrive2fs", "v2", "client", "default.json")
+    monkeypatch.setenv(
+        "XDG_CACHE_HOME", xdg_cache_home and str(home / xdg_cache_home)
+    )
+    _sign_in_with_default_token_cache(monkeypatch, mocker)
+    cache = home / cache_folder / "pydrive2fs"
+    assert (cache / "v2" / "client" / "default.json").is_file()
     assert not list(working_folder.iterdir())
 
 
 @pytest.mark.skipif(
     sys.platform != "win32", reason="only Windows asks the shell"
 )
-def test_default_token_cache_on_windows_is_where_the_shell_says(
+def test_default_token_cache_on_windows_uses_shell_local_appdata(
     tmp_path, monkeypatch, mocker
 ):
     from ctypes import windll
@@ -1262,7 +1277,7 @@ def test_default_token_cache_on_windows_is_where_the_shell_says(
 
     mocker.patch.object(windll.shell32, "SHGetFolderPathW", local_app_data)
     monkeypatch.delenv("LOCALAPPDATA", raising=False)
-    sign_in_with_the_default_token_cache(monkeypatch, mocker)
+    _sign_in_with_default_token_cache(monkeypatch, mocker)
     (token,) = tmp_path.rglob("default.json")
     assert token.parts[-5:] == (
         "pydrive2fs",
@@ -1287,7 +1302,7 @@ def test_default_token_cache_on_windows_raises_when_the_shell_lookup_fails(
     )
     monkeypatch.chdir(tmp_path)
     with pytest.raises(OSError, match="Local AppData folder"):
-        sign_in_with_the_default_token_cache(monkeypatch, mocker)
+        _sign_in_with_default_token_cache(monkeypatch, mocker)
     assert not list(tmp_path.iterdir())
 
 

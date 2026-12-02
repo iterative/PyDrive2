@@ -292,8 +292,8 @@ class _ReadProgress:
         self._stream = stream
         self._update = update
 
-    def read(self, *args):
-        data = self._stream.read(*args)
+    def read(self, *args, **kwargs):
+        data = self._stream.read(*args, **kwargs)
         self._update(len(data))
         return data
 
