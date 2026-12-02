@@ -38,9 +38,10 @@ account its own cache, pass ``save_credentials_file`` or
 ``save_credentials_key`` in ``GoogleAuth(settings=...)`` or in the settings
 file. Changing these on an existing instance has no effect.
 
-Requests now time out after 60 seconds without a response. They used to
-wait without a limit. Pass ``GoogleAuth(http_timeout=None)`` to keep the old
-behaviour.
+Drive requests and token refreshes now use a socket timeout of 60 seconds:
+a connection that makes no progress for that long raises ``TimeoutError``.
+They used to wait without a limit. Pass ``GoogleAuth(http_timeout=None)``
+to keep the old behaviour.
 
 Filesystem directory lookups
 ----------------------------

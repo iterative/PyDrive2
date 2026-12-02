@@ -59,6 +59,17 @@ _V2_PERMISSION_FIELDS = {
 # One request must send its whole body within http_timeout, so keep it small.
 _SINGLE_REQUEST_UPLOAD_SIZE = 1024 * 1024
 
+
+def _read_from_start(stream, size):
+    """Read size bytes, asking again when a read returns fewer."""
+    stream.seek(0)
+    parts = []
+    while size and (part := stream.read(size)):
+        parts.append(part)
+        size -= len(part)
+    return b"".join(parts)
+
+
 # Usage: MIME_TYPE_TO_BOM['<Google Drive mime type>']['<download mimetype>'].
 MIME_TYPE_TO_BOM = {
     "application/vnd.google-apps.document": {"text/plain": "\ufeff".encode()}
@@ -594,7 +605,8 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
                 self.content, source_type, resumable=True
             )
             if media.size() <= _SINGLE_REQUEST_UPLOAD_SIZE:
-                media = MediaIoBaseUpload(self.content, source_type)
+                data = _read_from_start(self.content, media.size())
+                media = MediaIoBaseUpload(io.BytesIO(data), source_type)
             params["media_body"] = media
             # The destination type determines whether we can reuse the source bytes.
             if not self.get("mimeType"):

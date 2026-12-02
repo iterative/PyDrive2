@@ -155,8 +155,8 @@ class GoogleAuth(ApiAttributeMixin):
         :param settings_file: path of settings file. Without it,
             'settings.yaml' is used when it exists.
         :type settings_file: str.
-        :param http_timeout: seconds to wait on a connection before raising
-            TimeoutError. None waits without a limit.
+        :param http_timeout: socket timeout in seconds for Drive requests
+            and token refreshes. None waits without a limit.
         :type http_timeout: float.
         :param settings: settings dict.
         :type settings: dict.

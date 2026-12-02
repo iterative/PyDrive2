@@ -597,6 +597,21 @@ def test_uploading_a_small_local_file_takes_one_request(
     assert b"payload" in upload[2]
 
 
+def test_uploading_a_small_stream_sends_every_byte_when_reads_come_up_short(
+    mock_drive,
+):
+    class ThreeBytesAtATime(io.BytesIO):
+        def read(self, size=-1):
+            return super().read(3)
+
+    drive, requests = mock_drive(response({"id": "file"}))
+    file = drive.CreateFile()
+    file.content = ThreeBytesAtATime(b"123456789")
+    file.Upload()
+    (upload,) = requests
+    assert b"123456789" in upload[2]
+
+
 @pytest.mark.parametrize("existing", [False, True], ids=["create", "update"])
 def test_uploading_a_large_local_file_takes_two_requests(
     mock_drive, tmp_path, existing

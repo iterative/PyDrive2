@@ -60,10 +60,15 @@ from an earlier release, see :doc:`upgrading`.
 Request timeout
 ---------------
 
-Every request waits at most 60 seconds for the connection to respond and
-then raises ``TimeoutError``. Change the limit with
-``GoogleAuth(http_timeout=120)``, or pass ``http_timeout=None`` to wait
-without a limit.
+Drive requests and token refreshes use a socket timeout of 60 seconds. A
+connect, send or read that makes no progress for that long raises
+``TimeoutError``. A request that keeps making progress can take longer.
+Change the limit with ``GoogleAuth(http_timeout=120)``, or pass
+``http_timeout=None`` to wait without a limit.
+
+The timeout does not cover the browser sign-in: ``LocalWebserverAuth()``
+and ``CommandLineAuth()`` exchange the authorization code over a separate
+connection.
 
 Settings reference
 ------------------

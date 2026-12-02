@@ -3437,6 +3437,14 @@ def test_ls_of_a_bare_file_id_returns_the_file_itself(mock_drive):
     assert filesystem(drive, "FileID").ls("FileID") == ["FileID"]
 
 
+def test_ls_of_a_trashed_bare_file_id_raises_not_found_like_info(mock_drive):
+    file = {"mimeType": "text/plain", "size": "5", "trashed": True}
+    drive, requests = mock_drive(response(file), response(file))
+    with pytest.raises(FileNotFoundError):
+        filesystem(drive, "FileID").ls("FileID")
+    assert len(requests) == 2
+
+
 def test_ls_of_a_missing_path_still_raises_not_found(mock_drive):
     drive, _ = mock_drive(listing())
     with pytest.raises(FileNotFoundError):

@@ -827,12 +827,13 @@ class GDriveFileSystem(AbstractFileSystem):
 
         root_path = posixpath.join(bucket, base)
         if not base and bucket not in _ROOT_ALIASES:
+            metadata = None
             # A root that cannot be read keeps failing in the listing below.
             with suppress(FileNotFoundError):
                 metadata = self._get_root_metadata()
-                if metadata.get("mimeType") != FOLDER_MIME_TYPE:
-                    entry = self.info(path)
-                    return [entry if detail else entry["name"]]
+            if metadata and metadata.get("mimeType") != FOLDER_MIME_TYPE:
+                entry = self.info(path)
+                return [entry if detail else entry["name"]]
 
         match, generation = self._lookup_path(base, folders_only=True)
         if not match.folders and match.files:
