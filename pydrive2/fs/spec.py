@@ -6,6 +6,7 @@ import logging
 import os
 import posixpath
 import re
+import ssl
 import sys
 import tempfile
 import threading
@@ -21,6 +22,7 @@ from weakref import WeakValueDictionary
 from fsspec.spec import AbstractFileSystem
 from google.auth.exceptions import TransportError
 from google.oauth2 import service_account
+from httplib2 import ServerNotFoundError
 
 from pydrive2.auth import (
     AuthenticationError,
@@ -48,6 +50,14 @@ _LIST_FIELDS = (
 )
 _NAME_FIELDS = "nextPageToken,incompleteSearch,files(id,name,parents,mimeType)"
 _MAX_QUERY_TERMS = 50
+_CONNECTION_RETRIES = 3
+_CONNECTION_ERRORS = (
+    TimeoutError,
+    ConnectionError,
+    ssl.SSLError,
+    ServerNotFoundError,
+    TransportError,
+)
 _CSIDL_LOCAL_APPDATA = 28
 _ROOT_ALIASES = {"root", "appDataFolder"}
 _DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
@@ -306,7 +316,14 @@ class _ReadProgress:
         return getattr(self._stream, name)
 
 
-def _gdrive_retry(func):
+def _is_connection_failure(exc):
+    # A certificate that fails verification will fail again.
+    return isinstance(exc, _CONNECTION_ERRORS) and not isinstance(
+        exc, ssl.SSLCertVerificationError
+    )
+
+
+def _gdrive_retry(func, *, connection_failures=False):
     def should_retry(exc):
         if not isinstance(exc, ApiRequestError):
             return False
@@ -321,24 +338,30 @@ def _gdrive_retry(func):
                 "userRateLimitExceeded",
                 "rateLimitExceeded",
             ]
-        if result:
-            logger.debug(f"Retrying GDrive API call, error: {exc}.")
-
         return result
 
     @wraps(func)
     def retrying(*args, **kwargs):
+        connection_retries = _CONNECTION_RETRIES if connection_failures else 0
         # 16 tries, start at 0.5s, multiply by golden ratio, cap at 20s
         for attempt in range(15):
             try:
                 return func(*args, **kwargs)
             except Exception as exc:
-                if not should_retry(exc):
+                if connection_retries and _is_connection_failure(exc):
+                    connection_retries -= 1
+                elif not should_retry(exc):
                     raise
+                logger.debug(f"Retrying GDrive API call, error: {exc}.")
                 time.sleep(min(0.5 * 1.618**attempt, 20))
         return func(*args, **kwargs)
 
     return retrying
+
+
+def _gdrive_retry_read(func):
+    """Also retry a timeout or a lost connection: a read is safe to repeat."""
+    return _gdrive_retry(func, connection_failures=True)
 
 
 @contextmanager
@@ -650,7 +673,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 params.update(driveId=metadata["driveId"], corpora="drive")
         return params
 
-    @_gdrive_retry
+    @_gdrive_retry_read
     def _get_root_metadata(
         self, *, fresh=False, fields="driveId,mimeType,trashed"
     ):
@@ -694,7 +717,7 @@ class GDriveFileSystem(AbstractFileSystem):
             self.client.auth,
             dict(self._list_params, q=query, pageSize=1000, fields=fields),
         )
-        get_page = _gdrive_retry(lambda: next(pages, None))
+        get_page = _gdrive_retry_read(lambda: next(pages, None))
         for page in iter(get_page, None):
             if pages.metadata.get("incompleteSearch"):
                 raise OSError(errno.EIO, "Incomplete Drive listing")
@@ -880,7 +903,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 item_id = self._get_item_id(path)
                 gdrive_file = self.client.CreateFile({"id": item_id})
                 fields = _INFO_FIELDS if base else f"{_INFO_FIELDS},trashed"
-                _gdrive_retry(gdrive_file.FetchMetadata)(fields=fields)
+                _gdrive_retry_read(gdrive_file.FetchMetadata)(fields=fields)
         if not base and gdrive_file.get("trashed"):
             raise FileNotFoundError(
                 errno.ENOENT, os.strerror(errno.ENOENT), path
@@ -1200,7 +1223,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 item_id, lpath, callback=callback, block_size=block_size
             )
 
-    @_gdrive_retry
+    @_gdrive_retry_read
     def _gdrive_get_file(self, item_id, lpath, callback=None, block_size=None):
         param = {"id": item_id}
         # it does not create a file on the remote
@@ -1236,7 +1259,7 @@ class GDriveFileSystem(AbstractFileSystem):
             item_id = self._get_item_id(path)
             return self._gdrive_open_file(item_id, block_size)
 
-    @_gdrive_retry
+    @_gdrive_retry_read
     def _gdrive_open_file(self, item_id, block_size=None):
         param = {"id": item_id}
         # it does not create a file on the remote
