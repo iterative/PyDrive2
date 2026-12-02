@@ -24,8 +24,6 @@ class ApiAttribute:
     def __delete__(self, obj):
         """Delete value of this attribute."""
         obj.attr.pop(self.name, None)
-        if obj.dirty.get(self.name) is not None:
-            del obj.dirty[self.name]
 
 
 class ApiAttributeMixin:
