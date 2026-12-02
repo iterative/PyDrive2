@@ -2797,6 +2797,40 @@ def test_copy_retries_only_copy_request(mock_drive, code, reason):
     assert urlsplit(retry[0]).path.endswith("/source/copy")
 
 
+def test_find_asks_once_for_a_name_shared_by_items_without_parents(
+    mock_drive, mocker
+):
+    folders = [folder("dir0", "P0"), folder("dir1", "P1")]
+    notes = {
+        parent: {"id": f"N{parent}", "name": "note", "mimeType": "text/plain"}
+        for parent in ("P0", "P1")
+    }
+    drive, _ = mock_drive()
+    queries = []
+
+    def list_files(uri, method="GET", **kwargs):
+        q = query((uri,))["q"][0]
+        parents = re.findall(r"'([^']+)' in parents", q)
+        queries.append(q)
+        if parents == ["root"]:
+            items = folders
+        else:
+            items = [notes[parent] for parent in parents]
+        return Response({"status": "200"}), json.dumps(
+            {"files": items}
+        ).encode()
+
+    mocker.patch.object(
+        drive.auth.thread_local.http, "request", side_effect=list_files
+    )
+    assert sorted(filesystem(drive).find("root")) == [
+        "root/dir0/note",
+        "root/dir1/note",
+    ]
+    assert len(queries) > 2
+    assert all(q.count("name='note'") == 1 for q in queries[2:])
+
+
 def test_copy_stops_after_sixteen_tries_when_drive_keeps_failing(
     mock_drive, mocker
 ):

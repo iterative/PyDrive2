@@ -1,4 +1,5 @@
 import copy
+import ctypes
 import errno
 import json
 import os
@@ -1214,11 +1215,7 @@ def test_windows_compressed_cache(tmp_path):
     assert auth.credentials.token == "compressed"
 
 
-def test_default_token_cache_is_under_the_user_cache_folder(
-    tmp_path, monkeypatch, mocker
-):
-    for name in ("XDG_CACHE_HOME", "LOCALAPPDATA", "HOME", "USERPROFILE"):
-        monkeypatch.setenv(name, str(tmp_path))
+def sign_in_with_the_default_token_cache(monkeypatch, mocker):
     monkeypatch.delenv("GDRIVE_NON_INTERACTIVE", raising=False)
     mocker.patch(
         "google_auth_oauthlib.flow.InstalledAppFlow.run_local_server",
@@ -1230,9 +1227,51 @@ def test_default_token_cache_is_under_the_user_cache_folder(
         client_secret="secret",
         skip_instance_cache=True,
     )
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="Windows asks the shell for the folder"
+)
+@pytest.mark.parametrize("xdg_cache_home", ["xdg", ""], ids=["set", "empty"])
+def test_default_token_cache_is_under_the_user_cache_folder(
+    tmp_path, monkeypatch, mocker, xdg_cache_home
+):
+    home = tmp_path / "home"
+    working_folder = tmp_path / "work"
+    working_folder.mkdir()
+    monkeypatch.chdir(working_folder)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CACHE_HOME", xdg_cache_home and str(home / "xdg"))
+    sign_in_with_the_default_token_cache(monkeypatch, mocker)
+    (token,) = home.rglob("default.json")
+    assert token.parts[-4:] == ("pydrive2fs", "v2", "client", "default.json")
+    assert not list(working_folder.iterdir())
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="only Windows asks the shell"
+)
+def test_default_token_cache_on_windows_is_where_the_shell_says(
+    tmp_path, monkeypatch, mocker
+):
+    def local_app_data(owner, folder, token, flags, buffer):
+        assert folder == 28
+        buffer.value = str(tmp_path)
+        return 0
+
+    mocker.patch.object(
+        ctypes.windll.shell32, "SHGetFolderPathW", local_app_data
+    )
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    sign_in_with_the_default_token_cache(monkeypatch, mocker)
     (token,) = tmp_path.rglob("default.json")
-    assert "pydrive2fs" in token.parts
-    assert token.parts[-3:] == ("v2", "client", "default.json")
+    assert token.parts[-5:] == (
+        "pydrive2fs",
+        "Cache",
+        "v2",
+        "client",
+        "default.json",
+    )
 
 
 def test_missing_default_settings_file_gives_the_default_settings(

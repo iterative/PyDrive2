@@ -1,4 +1,5 @@
 import copy
+import ctypes
 import errno
 import io
 import logging
@@ -42,6 +43,7 @@ _LIST_FIELDS = (
 )
 _NAME_FIELDS = "nextPageToken,incompleteSearch,files(id,name,parents,mimeType)"
 _MAX_QUERY_TERMS = 50
+_CSIDL_LOCAL_APPDATA = 28
 _ROOT_ALIASES = {"root", "appDataFolder"}
 _DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
 _LIST_ALL_SCOPES = {
@@ -255,16 +257,27 @@ def _batches(items, size):
         yield batch
 
 
+def _unique(items):
+    seen = set()
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            yield item
+
+
 def _user_cache_dir(name):
     """Return the per-user cache folder, at the path appdirs used."""
     if sys.platform == "win32":
-        local = os.environ.get("LOCALAPPDATA") or os.path.expanduser(
-            "~\\AppData\\Local"
+        # The shell knows where a redirected Local AppData folder is.
+        local = ctypes.create_unicode_buffer(1024)
+        ctypes.windll.shell32.SHGetFolderPathW(
+            None, _CSIDL_LOCAL_APPDATA, None, 0, local
         )
-        return os.path.join(os.path.normpath(local), name, "Cache")
+        return os.path.join(os.path.normpath(local.value), name, "Cache")
     if sys.platform == "darwin":
         return os.path.join(os.path.expanduser("~/Library/Caches"), name)
-    base = os.getenv("XDG_CACHE_HOME", os.path.expanduser("~/.cache"))
+    # An empty XDG_CACHE_HOME counts as unset.
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
     return os.path.join(base, name)
 
 
@@ -309,13 +322,14 @@ def _gdrive_retry(func):
     @wraps(func)
     def retrying(*args, **kwargs):
         # 16 tries, start at 0.5s, multiply by golden ratio, cap at 20s
-        for attempt in range(16):
+        for attempt in range(15):
             try:
                 return func(*args, **kwargs)
             except Exception as exc:
-                if attempt == 15 or not should_retry(exc):
+                if not should_retry(exc):
                     raise
                 time.sleep(min(0.5 * 1.618**attempt, 20))
+        return func(*args, **kwargs)
 
     return retrying
 
@@ -725,7 +739,7 @@ class GDriveFileSystem(AbstractFileSystem):
             probe, parents = parents[:size], parents[size:]
             # Stop once the names no longer fit in a single Drive query.
             names = list(
-                islice(dict.fromkeys(missing.values()), _MAX_QUERY_TERMS + 1)
+                islice(_unique(missing.values()), _MAX_QUERY_TERMS + 1)
             )
             if len(names) > _MAX_QUERY_TERMS:
                 names.clear()

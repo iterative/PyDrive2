@@ -55,13 +55,12 @@ def _call_once(call, *args, **kwargs):
 
 def pydrive_retry(call, *args, **kwargs):
     # 15 tries, start at 0.5s, multiply by golden ratio, cap at 20s
-    for attempt in range(15):
+    for attempt in range(14):
         try:
             return _call_once(call, *args, **kwargs)
         except PyDriveRetriableError:
-            if attempt == 14:
-                raise
             time.sleep(min(0.5 * 1.618**attempt, 20))
+    return _call_once(call, *args, **kwargs)
 
 
 def pydrive_list_item(drive, query, max_results=1000):
