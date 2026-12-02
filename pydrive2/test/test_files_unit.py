@@ -340,7 +340,7 @@ def test_copy_sets_name_and_parent(mock_drive):
     }
 
 
-def test_copy_rejects_the_old_new_title_keyword_before_signing_in(monkeypatch):
+def test_copy_rejects_new_title_keyword_before_signing_in(monkeypatch):
     monkeypatch.setenv("GDRIVE_NON_INTERACTIVE", "1")
     drive = GoogleDrive(GoogleAuth(settings_file=None))
     with pytest.raises(TypeError, match="new_title"):
