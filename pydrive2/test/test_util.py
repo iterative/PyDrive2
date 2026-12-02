@@ -2,11 +2,10 @@ import os
 import posixpath
 import random
 import re
+import time
 from itertools import chain
 from pathlib import Path
 from shutil import copyfile, rmtree
-
-from funcy import retry
 
 from pydrive2.files import ApiRequestError
 
@@ -45,16 +44,23 @@ class PyDriveRetriableError(Exception):
     pass
 
 
-# 15 tries, start at 0.5s, multiply by golden ratio, cap at 20s
-@retry(15, PyDriveRetriableError, timeout=lambda a: min(0.5 * 1.618**a, 20))
-def pydrive_retry(call, *args, **kwargs):
+def _call_once(call, *args, **kwargs):
     try:
-        result = call(*args, **kwargs)
+        return call(*args, **kwargs)
     except ApiRequestError as exception:
         if exception.error["code"] in [403, 500, 502, 503, 504]:
             raise PyDriveRetriableError("Google API request failed")
         raise
-    return result
+
+
+def pydrive_retry(call, *args, **kwargs):
+    # 15 tries, start at 0.5s, multiply by golden ratio, cap at 20s
+    for attempt in range(14):
+        try:
+            return _call_once(call, *args, **kwargs)
+        except PyDriveRetriableError:
+            time.sleep(min(0.5 * 1.618**attempt, 20))
+    return _call_once(call, *args, **kwargs)
 
 
 def pydrive_list_item(drive, query, max_results=1000):

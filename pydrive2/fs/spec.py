@@ -1,25 +1,26 @@
 import copy
+import ctypes
 import errno
 import io
 import logging
 import os
 import posixpath
 import re
+import sys
 import tempfile
 import threading
+import time
 import warnings
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
+from functools import wraps
 from itertools import islice, pairwise
 from operator import attrgetter
 from weakref import WeakValueDictionary
 
-import appdirs
 from fsspec.spec import AbstractFileSystem
-from funcy import chunks, distinct, retry
 from google.auth.exceptions import TransportError
 from google.oauth2 import service_account
-from tqdm.utils import CallbackIOWrapper
 
 from pydrive2.auth import (
     AuthenticationError,
@@ -47,6 +48,7 @@ _LIST_FIELDS = (
 )
 _NAME_FIELDS = "nextPageToken,incompleteSearch,files(id,name,parents,mimeType)"
 _MAX_QUERY_TERMS = 50
+_CSIDL_LOCAL_APPDATA = 28
 _ROOT_ALIASES = {"root", "appDataFolder"}
 _DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
 _LIST_ALL_SCOPES = {
@@ -254,6 +256,56 @@ def _quote_query_value(value):
     return f"'{escaped}'"
 
 
+def _batches(items, size):
+    iterator = iter(items)
+    while batch := list(islice(iterator, size)):
+        yield batch
+
+
+def _unique(items):
+    seen = set()
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            yield item
+
+
+def _user_cache_dir(name):
+    """Return the per-user cache folder, at the path appdirs used."""
+    if sys.platform == "win32":
+        # The shell knows where a redirected Local AppData folder is.
+        local = ctypes.create_unicode_buffer(1024)
+        failure = ctypes.windll.shell32.SHGetFolderPathW(
+            None, _CSIDL_LOCAL_APPDATA, None, 0, local
+        )
+        if failure:
+            raise OSError(
+                "Cannot find the Local AppData folder for the token cache"
+            ) from ctypes.WinError(failure)
+        return os.path.join(os.path.normpath(local.value), name, "Cache")
+    if sys.platform == "darwin":
+        return os.path.join(os.path.expanduser("~/Library/Caches"), name)
+    # An empty XDG_CACHE_HOME counts as unset.
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    return os.path.join(base, name)
+
+
+class _ReadProgress:
+    """Pass a stream through and report the size of each read."""
+
+    def __init__(self, stream, update):
+        self._stream = stream
+        self._update = update
+
+    def read(self, *args, **kwargs):
+        data = self._stream.read(*args, **kwargs)
+        self._update(len(data))
+        return data
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
 def _gdrive_retry(func):
     def should_retry(exc):
         if not isinstance(exc, ApiRequestError):
@@ -274,12 +326,19 @@ def _gdrive_retry(func):
 
         return result
 
-    # 16 tries, start at 0.5s, multiply by golden ratio, cap at 20s
-    return retry(
-        16,
-        timeout=lambda a: min(0.5 * 1.618**a, 20),
-        filter_errors=should_retry,
-    )(func)
+    @wraps(func)
+    def retrying(*args, **kwargs):
+        # 16 tries, start at 0.5s, multiply by golden ratio, cap at 20s
+        for attempt in range(15):
+            try:
+                return func(*args, **kwargs)
+            except Exception as exc:
+                if not should_retry(exc):
+                    raise
+                time.sleep(min(0.5 * 1.618**attempt, 20))
+        return func(*args, **kwargs)
+
+    return retrying
 
 
 @contextmanager
@@ -352,7 +411,7 @@ def _client_auth(
         creds_file = client_json_file_path
         if not creds_file:
             cache_dir = os.path.join(
-                appdirs.user_cache_dir("pydrive2fs", appauthor=False),
+                _user_cache_dir("pydrive2fs"),
                 "v2",
                 client_id,
             )
@@ -637,7 +696,7 @@ class GDriveFileSystem(AbstractFileSystem):
         # A later page or batch may report a new location for the same ID.
         rows = {}
         names = (listing.name,) if listing.name is not None else ()
-        for batch in chunks(_MAX_QUERY_TERMS, listing.folders):
+        for batch in _batches(listing.folders, _MAX_QUERY_TERMS):
             # Reuse the queried parent string for all children in a large folder.
             batch_ids = {parent: parent for parent in batch}
             # Drive may report the canonical ID instead of the requested root alias.
@@ -684,7 +743,7 @@ class GDriveFileSystem(AbstractFileSystem):
             probe, parents = parents[:size], parents[size:]
             # Stop once the names no longer fit in a single Drive query.
             names = list(
-                islice(distinct(missing.values()), _MAX_QUERY_TERMS + 1)
+                islice(_unique(missing.values()), _MAX_QUERY_TERMS + 1)
             )
             if len(names) > _MAX_QUERY_TERMS:
                 names.clear()
@@ -989,9 +1048,7 @@ class GDriveFileSystem(AbstractFileSystem):
         parent, name = self._split_file_path(rpath)
         parent_id = self._get_item_id(parent, create=True)
         if callback:
-            stream = CallbackIOWrapper(
-                callback.relative_update, stream, "read"
-            )
+            stream = _ReadProgress(stream, callback.relative_update)
         item = self._gdrive_upload_fobj(name, parent_id, stream)
         self._dirs.file_added(parent_id, name)
         return item

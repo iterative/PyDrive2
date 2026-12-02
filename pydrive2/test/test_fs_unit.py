@@ -16,6 +16,7 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.http import DEFAULT_CHUNK_SIZE
 from httplib2 import Response
 
+from pydrive2.files import ApiRequestError
 from pydrive2.fs import GDriveFileSystem
 from pydrive2.fs.spec import FOLDER_MIME_TYPE
 from pydrive2.fs.utils import IterStream
@@ -2796,6 +2797,72 @@ def test_copy_retries_only_copy_request(mock_drive, code, reason):
     assert urlsplit(retry[0]).path.endswith("/source/copy")
 
 
+def test_find_asks_once_for_a_name_shared_by_items_without_parents(
+    mock_drive, mocker
+):
+    folders = [folder("dir0", "P0"), folder("dir1", "P1")]
+    notes = {
+        parent: {"id": f"N{parent}", "name": "note", "mimeType": "text/plain"}
+        for parent in ("P0", "P1")
+    }
+    drive, _ = mock_drive()
+    queries = []
+
+    def list_files(uri, method="GET", **kwargs):
+        q = query((uri,))["q"][0]
+        parents = re.findall(r"'([^']+)' in parents", q)
+        queries.append(q)
+        if parents == ["root"]:
+            items = folders
+        else:
+            items = [notes[parent] for parent in parents]
+        return Response({"status": "200"}), json.dumps(
+            {"files": items}
+        ).encode()
+
+    mocker.patch.object(
+        drive.auth.thread_local.http, "request", side_effect=list_files
+    )
+    assert sorted(filesystem(drive).find("root")) == [
+        "root/dir0/note",
+        "root/dir1/note",
+    ]
+    assert len(queries) > 2
+    assert all(q.count("name='note'") == 1 for q in queries[2:])
+
+
+def test_copy_stops_after_sixteen_tries_when_drive_keeps_failing(
+    mock_drive, mocker
+):
+    sleep = mocker.patch("time.sleep")
+    source = {"name": "payload", "id": "source", "mimeType": "text/plain"}
+    drive, requests = mock_drive(
+        response({"files": [source]}),
+        *[error_response(503, "backendError")] * 16,
+    )
+    with pytest.raises(ApiRequestError):
+        filesystem(drive).cp_file("root/payload", "root/copy")
+    assert len(requests) == 17
+    waits = [call.args[0] for call in sleep.call_args_list]
+    assert len(waits) == 15
+    assert waits[0] == 0.5
+    assert waits == sorted(waits)
+    assert waits[-1] == 20
+
+
+def test_copy_does_not_retry_a_permission_error(mock_drive, mocker):
+    sleep = mocker.patch("time.sleep")
+    source = {"name": "payload", "id": "source", "mimeType": "text/plain"}
+    drive, requests = mock_drive(
+        response({"files": [source]}),
+        error_response(403, "insufficientFilePermissions"),
+    )
+    with pytest.raises(ApiRequestError):
+        filesystem(drive).cp_file("root/payload", "root/copy")
+    assert len(requests) == 2
+    sleep.assert_not_called()
+
+
 def test_info_and_listing_request_only_required_fields(mock_drive):
     item = {
         "name": "payload",
@@ -2859,6 +2926,27 @@ def test_download_progress_uses_media_responses(
 
 TEXT_FILE = {"name": "a.txt", "id": "A", "mimeType": "text/plain"}
 DOWNLOAD = ({"status": "200"}, b"data")
+
+
+def test_upload_progress_reports_every_byte_sent(mock_drive, tmp_path):
+    size = 2 * 1024 * 1024
+    source = tmp_path / "source"
+    source.write_bytes(bytes(size))
+
+    def send(request):
+        body = request[2]
+        if hasattr(body, "read"):
+            while body.read(8192):
+                pass
+
+    drive, _ = mock_drive(
+        ({"status": "200", "location": "https://example.test/upload"}, ""),
+        response({"id": "file"}),
+        on_request=send,
+    )
+    progress = Callback()
+    filesystem(drive).put_file(str(source), "root/source", callback=progress)
+    assert (progress.size, progress.value) == (size, size)
 
 
 def test_recursive_get_makes_one_lookup_and_one_download_per_file(
