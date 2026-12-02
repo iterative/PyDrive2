@@ -3769,6 +3769,22 @@ def test_mv_between_folders_repeats_a_read_that_timed_out_and_moves_once(
     assert query(move)["removeParents"] == ["S"]
 
 
+def test_mv_to_another_folder_under_a_new_name_renames_and_moves(mock_drive):
+    drive, requests = mock_drive(
+        listing(folder("dst", "D")),
+        listing(),
+        listing(folder("src", "S")),
+        listing(MOVED_NOTE),
+        PARENTS_READ,
+        response(dict(NOTE, name="renamed", parents=["D"])),
+    )
+    filesystem(drive).mv("root/src/note", "root/dst/renamed")
+    move = requests[-1]
+    assert json.loads(move[2]) == {"name": "renamed"}
+    assert query(move)["addParents"] == ["D"]
+    assert query(move)["removeParents"] == ["S"]
+
+
 def test_info_of_a_bare_id_repeats_a_read_that_timed_out(mock_drive, mocker):
     mocker.patch("time.sleep")
     attempts, on_request = fail_requests(
