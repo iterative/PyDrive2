@@ -3658,6 +3658,38 @@ def test_a_read_stops_after_three_retries_when_the_connection_keeps_failing(
     assert sleep.call_count == 3
 
 
+def test_a_read_repeats_a_timeout_after_fifteen_drive_errors(
+    mock_drive, mocker
+):
+    mocker.patch("time.sleep")
+    attempts, on_request = fail_requests(
+        {16}, TimeoutError("The read operation timed out")
+    )
+    file = {"mimeType": "text/plain", "size": "5"}
+    drive, _ = mock_drive(
+        *[error_response(503, "backendError")] * 15,
+        response(file),
+        on_request=on_request,
+    )
+    assert filesystem(drive, "FileID").info("FileID")["size"] == 5
+    assert len(attempts) == 17
+
+
+def test_a_read_stops_after_sixteen_drive_errors_and_three_timeouts(
+    mock_drive, mocker
+):
+    mocker.patch("time.sleep")
+    attempts, on_request = fail_requests(
+        {1, 2, 3}, TimeoutError("The read operation timed out")
+    )
+    drive, _ = mock_drive(
+        *[error_response(503, "backendError")] * 16, on_request=on_request
+    )
+    with pytest.raises(ApiRequestError):
+        filesystem(drive, "FileID").info("FileID")
+    assert len(attempts) == 19
+
+
 def test_a_read_does_not_repeat_a_certificate_failure(mock_drive, mocker):
     sleep = mocker.patch("time.sleep")
     attempts, on_request = fail_requests(

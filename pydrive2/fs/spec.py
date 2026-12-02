@@ -342,19 +342,23 @@ def _gdrive_retry(func, *, connection_failures=False):
 
     @wraps(func)
     def retrying(*args, **kwargs):
-        connection_retries = _CONNECTION_RETRIES if connection_failures else 0
         # 16 tries, start at 0.5s, multiply by golden ratio, cap at 20s
-        for attempt in range(15):
+        drive_retries = 15
+        connection_retries = _CONNECTION_RETRIES if connection_failures else 0
+        retries = 0
+        while True:
             try:
                 return func(*args, **kwargs)
             except Exception as exc:
                 if connection_retries and _is_connection_failure(exc):
                     connection_retries -= 1
-                elif not should_retry(exc):
+                elif drive_retries and should_retry(exc):
+                    drive_retries -= 1
+                else:
                     raise
                 logger.debug(f"Retrying GDrive API call, error: {exc}.")
-                time.sleep(min(0.5 * 1.618**attempt, 20))
-        return func(*args, **kwargs)
+                time.sleep(min(0.5 * 1.618**retries, 20))
+                retries += 1
 
     return retrying
 
