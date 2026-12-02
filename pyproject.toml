@@ -62,7 +62,7 @@ tests = "pydrive2.__pyinstaller:get_PyInstaller_tests"
 gdrive = "pydrive2.fs:GDriveFileSystem"
 
 [tool.setuptools]
-# Keeps pydrive2/test, which MANIFEST.in adds to the sdist, out of the wheel.
+# Keeps pydrive2/test, which is in the sdist, out of the wheel.
 include-package-data = false
 packages=[
     "pydrive2",
