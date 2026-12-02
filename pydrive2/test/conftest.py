@@ -4,6 +4,7 @@ from googleapiclient.http import HttpMockSequence
 
 from pydrive2.auth import GoogleAuth
 from pydrive2.drive import GoogleDrive
+from pydrive2.test.test_util import settings_file_path, setup_credentials
 
 
 class DriveHttpMock(HttpMockSequence):
@@ -17,6 +18,15 @@ class DriveHttpMock(HttpMockSequence):
         return super().request(
             uri, method, body=body, headers=headers, **kwargs
         )
+
+
+@pytest.fixture(scope="module")
+def service_auth(tmp_path_factory):
+    setup_credentials()
+    tmpdir = tmp_path_factory.mktemp("settings")
+    auth = GoogleAuth(settings_file_path("default.yaml", wkdir=tmpdir))
+    auth.ServiceAuth()
+    return auth
 
 
 @pytest.fixture

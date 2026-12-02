@@ -45,6 +45,11 @@ TOKEN_URI = "https://oauth2.googleapis.com/token"
 EMAIL = "service@example.test"
 
 
+@pytest.fixture(autouse=True)
+def allow_interactive_login(monkeypatch):
+    monkeypatch.delenv("GDRIVE_NON_INTERACTIVE", raising=False)
+
+
 @pytest.fixture(scope="module")
 def key():
     return rsa.generate_private_key(public_exponent=65537, key_size=2048)

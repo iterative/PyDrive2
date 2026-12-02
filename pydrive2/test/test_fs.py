@@ -11,11 +11,9 @@ import fsspec
 import pytest
 from googleapiclient.http import HttpRequest
 
-from pydrive2.auth import GoogleAuth
 from pydrive2.fs import GDriveFileSystem
 from pydrive2.test.test_util import (
     GDRIVE_USER_CREDENTIALS_DATA,
-    settings_file_path,
     setup_credentials,
 )
 
@@ -33,15 +31,6 @@ def base_remote_dir():
 @pytest.fixture
 def remote_dir(base_remote_dir):
     return base_remote_dir + "/" + str(uuid.uuid4())
-
-
-@pytest.fixture(scope="module")
-def service_auth(tmp_path_factory):
-    setup_credentials()
-    tmpdir = tmp_path_factory.mktemp("settings")
-    auth = GoogleAuth(settings_file_path("default.yaml", wkdir=tmpdir))
-    auth.ServiceAuth()
-    return auth
 
 
 @pytest.fixture(scope="module")
