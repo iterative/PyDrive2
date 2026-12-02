@@ -245,11 +245,12 @@ def test_Files_Patch_By_Id(service_auth, temp_file):
 
 @pytest.fixture
 def uploaded_file(service_auth, request):
-    file = GoogleDrive(service_auth).CreateFile(
-        {"name": test_util.CreateRandomFileName()}
-    )
+    drive = GoogleDrive(service_auth)
+    file = drive.CreateFile({"name": test_util.CreateRandomFileName()})
     pydrive_retry(file.Upload)
-    request.addfinalizer(lambda: pydrive_retry(file.Delete))
+    # A test may change the object, so delete by the ID Drive gave.
+    created = drive.CreateFile({"id": file["id"]})
+    request.addfinalizer(lambda: pydrive_retry(created.Delete))
     return file
 
 
