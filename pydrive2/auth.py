@@ -391,11 +391,9 @@ class GoogleAuth(ApiAttributeMixin):
         if backend == "file":
             return backend, self.settings.get("save_credentials_file")
         if backend == "dictionary":
-            return (
-                backend,
-                id(self.settings.get("save_credentials_dict")),
-                self.settings.get("save_credentials_key"),
-            )
+            dictionary = self.settings.get("save_credentials_dict")
+            key = self.settings.get("save_credentials_key")
+            return backend, (id(dictionary), key)
         return None
 
     def _require_cache_from_creation(self, saving=False):
