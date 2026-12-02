@@ -126,9 +126,13 @@ filesystem makes it safe to send again:
   receives it twice.
 - A removal that finds the file already gone on a repeat is done.
 
-Drive creates a Google Docs file or a shortcut only with an ID of its own.
-A copy of one is therefore sent once and not repeated after a connection
-failure.
+Drive creates a Google Docs file only with an ID of its own. A copy of one
+is not repeated after a connection failure or a server error, because Drive
+may have made the copy.
+
+The HTTP library can itself send a request again when a connection closes
+before any answer arrives. A permanent removal that worked can then end in
+``FileNotFoundError``.
 
 Authentication
 --------------

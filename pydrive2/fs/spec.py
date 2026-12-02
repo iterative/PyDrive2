@@ -315,10 +315,11 @@ class _ReadProgress:
 
     def read(self, *args, **kwargs):
         data = self._stream.read(*args, **kwargs)
-        # A repeated upload starts again, and so does the progress.
+        # A repeated upload reads the same bytes again, and they count once.
         position = self._stream.tell()
-        self._update(position - self._reported)
-        self._reported = position
+        if position > self._reported:
+            self._update(position - self._reported)
+            self._reported = position
         return data
 
     def __getattr__(self, name):
@@ -332,14 +333,14 @@ def _is_connection_failure(exc):
     )
 
 
-def _gdrive_retry(func, *, connection_failures=False):
+def _gdrive_retry(func, *, connection_failures=False, server_errors=True):
     def should_retry(exc):
         if not isinstance(exc, ApiRequestError):
             return False
 
         error_code = exc.error.get("code", 0)
         result = False
-        if error_code == 429 or 500 <= error_code < 600:
+        if error_code == 429 or (server_errors and 500 <= error_code < 600):
             result = True
 
         if error_code == 403:
@@ -389,12 +390,9 @@ def _made_by_an_earlier_attempt(exc):
     )
 
 
-def _takes_no_new_id(exc):
-    # Drive answers this for a Docs file, and for a shortcut with a file ID.
-    return exc.GetField("reason") in (
-        "generatedIdNotSupported",
-        "fileIdNotUsable",
-    )
+# Drive's answers when it does not take the ID for this kind of file.
+_NO_GENERATED_ID = "generatedIdNotSupported"  # a Google Docs file
+_ANOTHER_KIND_OF_ID = "fileIdNotUsable"  # a shortcut, given an ID for files
 
 
 @contextmanager
@@ -591,8 +589,7 @@ class GDriveFileSystem(AbstractFileSystem):
         self._root_lock = threading.RLock()
         self._root_metadata: dict = {}
         self._creation_locks: WeakValueDictionary = WeakValueDictionary()
-        self._new_ids: deque[str] = deque()
-        self._new_ids_lock = threading.Lock()
+        self._forget_new_ids()
 
         if not google_auth:
             if use_service_account:
@@ -865,24 +862,33 @@ class GDriveFileSystem(AbstractFileSystem):
             )
         return item_id, metadata.get("mimeType") == FOLDER_MIME_TYPE
 
-    def _new_id(self):
-        """Take one of the IDs Drive generated for files created here."""
+    def _forget_new_ids(self):
+        self._new_ids: dict[str, deque[str]] = {
+            "files": deque(),
+            "shortcuts": deque(),
+        }
+        self._new_ids_lock = threading.Lock()
+        self._new_ids_pid = os.getpid()
+
+    def _new_id(self, kind):
+        """Take one of the IDs Drive generated for items created here."""
+        if self._new_ids_pid != os.getpid():
+            # A forked child must not use the IDs its parent holds.
+            self._forget_new_ids()
         with self._new_ids_lock:
-            if not self._new_ids:
+            ids = self._new_ids[kind]
+            if not ids:
                 space = self._list_params.get("spaces", "drive")
-                self._new_ids.extend(
-                    _gdrive_retry_read(self.client.GenerateIds)(
-                        _NEW_ID_BATCH, space
+                ids.extend(
+                    _gdrive_retry_read(self.client._GenerateIds)(
+                        _NEW_ID_BATCH, space, kind
                     )
                 )
-            return self._new_ids.popleft()
+            return ids.popleft()
 
-    def _gdrive_create(self, send):
-        """Create a file with send(new_id) and return it.
-
-        Every attempt uses the same ID, so Drive makes the file once.
-        """
-        new_id = self._new_id()
+    def _gdrive_create_as(self, kind, send):
+        """Create a file with send(new_id), using one ID for every attempt."""
+        new_id = self._new_id(kind)
 
         @_gdrive_retry_repeatable
         def create():
@@ -896,13 +902,29 @@ class GDriveFileSystem(AbstractFileSystem):
                 item.FetchMetadata()
                 return item
 
+        return create()
+
+    def _gdrive_create(self, send):
+        """Create a file with send(new_id) and return it.
+
+        Drive refuses a second file with the same ID, so the create can be
+        repeated when its answer is lost.
+        """
         try:
-            return create()
+            return self._gdrive_create_as("files", send)
         except ApiRequestError as exc:
-            if not _takes_no_new_id(exc):
+            reason = exc.GetField("reason")
+            if reason not in (_NO_GENERATED_ID, _ANOTHER_KIND_OF_ID):
                 raise
-        # Without an ID of ours a repeat could make a second file.
-        return _gdrive_retry(send)(None)
+        if reason == _ANOTHER_KIND_OF_ID:
+            try:
+                return self._gdrive_create_as("shortcuts", send)
+            except ApiRequestError as exc:
+                if exc.GetField("reason") != _ANOTHER_KIND_OF_ID:
+                    raise
+        # Without an ID of ours a repeat could make a second file, so only
+        # an answer that says Drive did nothing is followed by another try.
+        return _gdrive_retry(send, server_errors=False)(None)
 
     def _gdrive_create_dir(self, parent_id, name):
         def send(new_id):
@@ -913,7 +935,7 @@ class GDriveFileSystem(AbstractFileSystem):
                     "mimeType": FOLDER_MIME_TYPE,
                 }
             )
-            item.Upload(new_id=new_id)
+            item._Upload(None, None, new_id)
             return item
 
         return self._gdrive_create(send)
@@ -1196,7 +1218,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 {"name": name, "parents": [parent_id]}
             )
             item.content = stream
-            item.Upload(new_id=new_id)
+            item._Upload(None, None, new_id)
             return item
 
         return self._gdrive_create(send)
@@ -1216,11 +1238,8 @@ class GDriveFileSystem(AbstractFileSystem):
     def _gdrive_copy_file(self, source_id, parent_id, name):
         source = self.client.CreateFile({"id": source_id})
         self._gdrive_create(
-            lambda new_id: source.Copy(
-                target_folder={"id": parent_id},
-                new_name=name,
-                param={"fields": "id"},
-                new_id=new_id,
+            lambda new_id: source._Copy(
+                {"id": parent_id}, name, {"fields": "id"}, new_id
             )
         )
 
@@ -1230,7 +1249,6 @@ class GDriveFileSystem(AbstractFileSystem):
         root.FetchMetadata(fields="id")
         return root["id"]
 
-    @_gdrive_retry
     def mv(self, path1, path2, recursive=False, maxdepth=None, **kwargs):
         # The third argument used to be maxdepth.
         if maxdepth is not None or not isinstance(recursive, bool):

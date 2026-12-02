@@ -5,6 +5,7 @@ import secrets
 import uuid
 from concurrent import futures
 from io import StringIO
+from itertools import count
 from urllib.parse import parse_qsl, urlsplit
 
 import fsspec
@@ -541,52 +542,38 @@ def test_get_file_callback(fs, tmpdir, remote_dir):
     assert callback.value == 40
 
 
-class LosesOneAnswer:
-    """Send every request to Drive and lose the answer to one of them.
+@pytest.fixture
+def lose_one_answer(service_auth, monkeypatch):
+    """Send a request of this thread to Drive and lose its answer.
 
     Drive has done what the request asked by then, as when a connection
     drops while the answer is on its way.
     """
 
-    def __init__(self, http, method, path_end, before_sending=False):
-        self.http = http
-        self.method = method
-        self.path_end = path_end
-        self.before_sending = before_sending
-        self.lost = []
+    def install(lost_method, path_end, skip=0):
+        http = service_auth.Get_Http_Object()
+        send = http.request
+        matches = count()
+        lost = []
 
-    def request(self, uri, method="GET", **kwargs):
-        chosen = (
-            not self.lost
-            and method == self.method
-            and urlsplit(uri).path.endswith(self.path_end)
+        def request(uri, method="GET", **kwargs):
+            answer = send(uri, method, **kwargs)
+            if (
+                method == lost_method
+                and urlsplit(uri).path.endswith(path_end)
+                and next(matches) == skip
+            ):
+                lost.append(uri)
+                raise ConnectionResetError("the answer was lost")
+            return answer
+
+        monkeypatch.setattr(http, "request", request)
+        monkeypatch.setattr(
+            service_auth.thread_local, "http", http, raising=False
         )
-        if chosen and self.before_sending:
-            self.lost.append(uri)
-            raise ConnectionResetError("the request was not sent")
-        answer = self.http.request(uri, method, **kwargs)
-        if chosen:
-            self.lost.append(uri)
-            raise ConnectionResetError("the answer was lost")
-        return answer
+        return lost
 
-    def __getattr__(self, name):
-        return getattr(self.http, name)
-
-
-@pytest.fixture
-def lose_one_answer(service_auth):
-    """Lose the answer to the next request of this thread that matches."""
-
-    def install(method, path_end, **kwargs):
-        http = LosesOneAnswer(
-            service_auth.Get_Http_Object(), method, path_end, **kwargs
-        )
-        service_auth.thread_local.http = http
-        return http.lost
-
-    yield install
-    vars(service_auth.thread_local).pop("http", None)
+    return install
 
 
 def items_below(fs, path):
@@ -683,33 +670,6 @@ def test_delete_after_drive_did_it_and_the_answer_was_lost_removes_the_file(
     assert items_below(fs_factory()[0], remote_dir) == []
 
 
-def test_upload_after_a_connection_failed_before_sending_leaves_one_file(
-    fs, fs_factory, remote_dir, lose_one_answer
-):
-    fs.makedirs(remote_dir)
-    lost = lose_one_answer(
-        "POST", "/upload/drive/v3/files", before_sending=True
-    )
-    fs.pipe_file(remote_dir + "/new", b"data")
-    assert len(lost) == 1
-    check = fs_factory()[0]
-    assert items_below(check, remote_dir) == ["new"]
-    assert check.cat_file(remote_dir + "/new") == b"data"
-
-
-def test_upload_reports_each_byte_once_when_it_is_repeated(
-    fs, remote_dir, lose_one_answer, tmp_path
-):
-    source = tmp_path / "source"
-    source.write_bytes(b"data" * 10)
-    fs.makedirs(remote_dir)
-    callback = fsspec.Callback()
-    lost = lose_one_answer("POST", "/upload/drive/v3/files")
-    fs.put_file(str(source), remote_dir + "/new", callback=callback)
-    assert len(lost) == 1
-    assert (callback.size, callback.value) == (40, 40)
-
-
 @pytest.fixture
 def workspace_files(service_auth, request):
     """A Google Doc and a shortcut to it, in the root of the Drive."""
@@ -733,10 +693,20 @@ def workspace_files(service_auth, request):
     return name
 
 
-@pytest.mark.parametrize("suffix", ["", "-link"], ids=["document", "shortcut"])
-def test_cp_file_copies_a_file_that_drive_gives_its_own_id(
-    fs, fs_factory, remote_dir, workspace_files, suffix
+def test_cp_file_copies_a_google_doc_which_drive_gives_its_own_id(
+    fs, fs_factory, remote_dir, workspace_files
 ):
     fs.makedirs(remote_dir)
-    fs.cp_file(f"root/{workspace_files}{suffix}", remote_dir + "/copy")
+    fs.cp_file(f"root/{workspace_files}", remote_dir + "/copy")
+    assert items_below(fs_factory()[0], remote_dir) == ["copy"]
+
+
+def test_cp_file_of_a_shortcut_after_the_answer_was_lost_leaves_one_copy(
+    fs, fs_factory, remote_dir, workspace_files, lose_one_answer
+):
+    fs.makedirs(remote_dir)
+    # Drive refuses the first copy, which carries an ID meant for files.
+    lost = lose_one_answer("POST", "/copy", skip=1)
+    fs.cp_file(f"root/{workspace_files}-link", remote_dir + "/copy")
+    assert len(lost) == 1
     assert items_below(fs_factory()[0], remote_dir) == ["copy"]

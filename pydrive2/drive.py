@@ -55,22 +55,10 @@ class GoogleDrive(ApiAttributeMixin):
         )
 
     @LoadAuth
-    def GenerateIds(self, count=10, space="drive"):
-        """Ask Drive for IDs that new files can be created with.
-
-        Pass one to ``Upload(new_id=...)`` or ``Copy(new_id=...)``. Drive
-        refuses a second file with the same ID, so a create whose answer was
-        lost can be repeated without making a duplicate.
-
-        :param count: how many IDs to return.
-        :type count: int
-        :param space: 'drive' or 'appDataFolder', where the files will be.
-        :type space: str
-        :returns: list of str -- unused file IDs.
-        :raises: ApiRequestError
-        """
+    def _GenerateIds(self, count, space, kind):
+        """Ask Drive for IDs that new files or shortcuts can be created with."""
         request = self.auth.service.files().generateIds(
-            count=count, space=space
+            count=count, space=space, type=kind
         )
         try:
             return request.execute(http=self.auth.thread_local.http)["ids"]

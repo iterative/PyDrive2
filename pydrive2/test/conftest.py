@@ -16,7 +16,7 @@ class DriveHttpMock(HttpMockSequence):
     def __init__(self, responses, on_request):
         super().__init__(list(responses))
         self.on_request = on_request
-        self.new_ids = count(1)
+        self.new_ids = {"files": count(1), "shortcuts": count(1)}
 
     def request(self, uri, method="GET", body=None, headers=None, **kwargs):
         if self.on_request is not None:
@@ -25,8 +25,13 @@ class DriveHttpMock(HttpMockSequence):
         if url.path.endswith("/files/generateIds"):
             # IDs for new files are handed out here, so that a test lists
             # only the requests it is about. on_request still sees these.
-            amount = int(parse_qs(url.query)["count"][0])
-            ids = [f"new-{next(self.new_ids)}" for _ in range(amount)]
+            asked = parse_qs(url.query)
+            kind = asked["type"][0]
+            prefix = {"files": "new-", "shortcuts": "new-shortcut-"}[kind]
+            ids = [
+                f"{prefix}{next(self.new_ids[kind])}"
+                for _ in range(int(asked["count"][0]))
+            ]
             return httplib2.Response({"status": "200"}), json.dumps(
                 {"ids": ids}
             )

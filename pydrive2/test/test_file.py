@@ -243,42 +243,6 @@ def test_Files_Patch_By_Id(service_auth, temp_file):
     delete_uploaded_files(drive, [file1["id"]])
 
 
-def test_generate_ids_returns_the_number_of_ids_asked_for(service_auth):
-    drive = GoogleDrive(service_auth)
-    ids = pydrive_retry(drive.GenerateIds, 3)
-    assert len(set(ids)) == 3
-
-
-def test_upload_with_a_new_id_creates_the_file_once(service_auth, request):
-    drive = GoogleDrive(service_auth)
-    (new_id,) = pydrive_retry(drive.GenerateIds, 1)
-    first = drive.CreateFile({"name": test_util.CreateRandomFileName()})
-    first.SetContentString("data")
-    pydrive_retry(first.Upload, new_id=new_id)
-    request.addfinalizer(lambda: pydrive_retry(first.Delete))
-    assert first["id"] == new_id
-
-    again = drive.CreateFile({"name": first["name"]})
-    again.SetContentString("data")
-    with pytest.raises(ApiRequestError) as error:
-        pydrive_retry(again.Upload, new_id=new_id)
-    assert error.value.error["code"] == 409
-    assert error.value.GetField("reason") == "fileIdInUse"
-
-
-def test_copy_with_a_new_id_gives_the_copy_that_id(service_auth, request):
-    drive = GoogleDrive(service_auth)
-    (new_id,) = pydrive_retry(drive.GenerateIds, 1)
-    original = drive.CreateFile({"name": test_util.CreateRandomFileName()})
-    original.SetContentString("data")
-    pydrive_retry(original.Upload)
-    request.addfinalizer(lambda: pydrive_retry(original.Delete))
-
-    copy = pydrive_retry(original.Copy, new_id=new_id)
-    request.addfinalizer(lambda: pydrive_retry(copy.Delete))
-    assert copy["id"] == new_id
-
-
 def test_Files_Patch_Skipping_Content(service_auth, temp_file):
     drive = GoogleDrive(service_auth)
     file1 = drive.CreateFile()

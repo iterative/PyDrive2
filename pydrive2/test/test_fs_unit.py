@@ -1,8 +1,10 @@
 import errno
 import gc
 import json
+import multiprocessing
 import re
 import ssl
+import sys
 import tempfile
 import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
@@ -2927,24 +2929,51 @@ TEXT_FILE = {"name": "a.txt", "id": "A", "mimeType": "text/plain"}
 DOWNLOAD = ({"status": "200"}, b"data")
 
 
-def test_upload_progress_reports_every_byte_sent(mock_drive, tmp_path):
+class ProgressSteps(Callback):
+    """Record every progress value an upload reports."""
+
+    def __init__(self):
+        super().__init__()
+        self.values = []
+
+    def call(self, *args, **kwargs):
+        self.values.append(self.value)
+
+
+@pytest.mark.parametrize(
+    ("connection_lost_at", "attempts"),
+    [(None, 1), (1024 * 1024, 2)],
+    ids=["one-attempt", "connection-lost-half-way"],
+)
+def test_upload_progress_goes_up_to_the_file_size(
+    mock_drive, mocker, tmp_path, connection_lost_at, attempts
+):
+    mocker.patch("time.sleep")
     size = 2 * 1024 * 1024
     source = tmp_path / "source"
     source.write_bytes(bytes(size))
+    failures = [connection_lost_at]
 
     def send(request):
         body = request[2]
         if hasattr(body, "read"):
-            while body.read(8192):
-                pass
+            lost_at = failures.pop() if failures else None
+            read = 0
+            while chunk := body.read(8192):
+                read += len(chunk)
+                if read == lost_at:
+                    raise ConnectionResetError("connection lost")
 
-    drive, _ = mock_drive(
-        ({"status": "200", "location": "https://example.test/upload"}, ""),
-        response({"id": "file"}),
-        on_request=send,
+    session = (
+        {"status": "200", "location": "https://example.test/upload"},
+        "",
     )
-    progress = Callback()
+    drive, _ = mock_drive(
+        *[session] * attempts, response({"id": "file"}), on_request=send
+    )
+    progress = ProgressSteps()
     filesystem(drive).put_file(str(source), "root/source", callback=progress)
+    assert progress.values == sorted(progress.values)
     assert (progress.size, progress.value) == (size, size)
 
 
@@ -3912,6 +3941,78 @@ def test_a_write_that_keeps_timing_out_is_sent_four_times_with_the_same_content(
 
 def as_text(body):
     return body.decode() if isinstance(body, bytes) else body
+
+
+def test_mv_that_keeps_getting_a_server_error_sends_its_change_sixteen_times(
+    mock_drive, mocker
+):
+    mocker.patch("time.sleep")
+    drive, requests = mock_drive(
+        listing(), listing(NOTE), *[error_response(503, "backendError")] * 16
+    )
+    with pytest.raises(ApiRequestError):
+        filesystem(drive).mv("root/note", "root/renamed")
+    assert [request[1] for request in requests] == ["GET", "GET"] + [
+        "PATCH"
+    ] * 16
+
+
+def test_copy_without_an_id_of_ours_is_not_repeated_after_a_server_error(
+    mock_drive, mocker
+):
+    mocker.patch("time.sleep")
+    drive, requests = mock_drive(
+        listing(NOTE),
+        error_response(403, "generatedIdNotSupported"),
+        error_response(503, "backendError"),
+    )
+    with pytest.raises(ApiRequestError):
+        filesystem(drive).cp_file("root/note", "root/copy")
+    copies = [json.loads(request[2]) for request in requests[1:]]
+    assert copies == [
+        {"id": "new-1", "name": "copy", "parents": ["root"]},
+        {"name": "copy", "parents": ["root"]},
+    ]
+
+
+def test_copy_without_an_id_of_ours_is_repeated_after_a_rate_limit(
+    mock_drive, mocker
+):
+    mocker.patch("time.sleep")
+    drive, requests = mock_drive(
+        listing(NOTE),
+        error_response(403, "generatedIdNotSupported"),
+        error_response(429, "rateLimitExceeded"),
+        response({"id": "copy"}),
+    )
+    filesystem(drive).cp_file("root/note", "root/copy")
+    copies = [json.loads(request[2]) for request in requests[1:]]
+    assert copies == [
+        {"id": "new-1", "name": "copy", "parents": ["root"]},
+        {"name": "copy", "parents": ["root"]},
+        {"name": "copy", "parents": ["root"]},
+    ]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="forks the test process")
+def test_mkdir_in_a_forked_child_does_not_send_an_id_the_parent_holds(
+    mock_drive,
+):
+    drive, requests = mock_drive(*[listing(), response({"id": "made"})] * 2)
+    fs = filesystem(drive)
+    fs.mkdir("root/first")
+    fork = multiprocessing.get_context("fork")
+    sent_by_child = fork.SimpleQueue()
+
+    def make_a_folder():
+        fs.mkdir("root/second")
+        sent_by_child.put(json.loads(requests[-1][2])["id"])
+
+    child = fork.Process(target=make_a_folder)
+    child.start()
+    child.join(timeout=60)
+    fs.mkdir("root/second")
+    assert sent_by_child.get() != json.loads(requests[-1][2])["id"]
 
 
 def test_one_request_for_ids_covers_many_new_folders(mock_drive):
