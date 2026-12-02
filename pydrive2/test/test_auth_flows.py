@@ -1,5 +1,4 @@
 import copy
-import ctypes
 import errno
 import json
 import os
@@ -1254,14 +1253,14 @@ def test_default_token_cache_is_under_the_user_cache_folder(
 def test_default_token_cache_on_windows_is_where_the_shell_says(
     tmp_path, monkeypatch, mocker
 ):
+    from ctypes import windll
+
     def local_app_data(owner, folder, token, flags, buffer):
         assert folder == 28
         buffer.value = str(tmp_path)
         return 0
 
-    mocker.patch.object(
-        ctypes.windll.shell32, "SHGetFolderPathW", local_app_data
-    )
+    mocker.patch.object(windll.shell32, "SHGetFolderPathW", local_app_data)
     monkeypatch.delenv("LOCALAPPDATA", raising=False)
     sign_in_with_the_default_token_cache(monkeypatch, mocker)
     (token,) = tmp_path.rglob("default.json")
