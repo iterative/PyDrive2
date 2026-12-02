@@ -871,50 +871,56 @@ def test_empty_settings_dictionary_becomes_the_settings_of_the_instance(
     assert settings["oauth_scope"] is not default_settings["oauth_scope"]
 
 
-def signed_in_user():
-    return Credentials(
-        "token",
-        refresh_token="refresh",
-        client_id="id",
-        client_secret="secret",
-        token_uri=TOKEN_URI,
-    )
-
-
 @pytest.mark.parametrize(
     "use_cache",
     [
         pytest.param(GoogleAuth.LocalWebserverAuth, id="LocalWebserverAuth"),
         pytest.param(lambda auth: auth.Auth("code"), id="Auth"),
         pytest.param(GoogleAuth.Refresh, id="Refresh"),
-        pytest.param(GoogleAuth.LoadCredentials, id="LoadCredentials"),
-        pytest.param(GoogleAuth.SaveCredentials, id="SaveCredentials"),
     ],
 )
-def test_token_cache_use_after_saving_is_turned_on_later_raises_invalid_config(
-    use_cache, tmp_path
+@pytest.mark.parametrize(
+    "cache_settings",
+    [
+        pytest.param({}, id="only-the-flag"),
+        pytest.param(
+            {
+                "save_credentials_backend": "file",
+                "save_credentials_file": "token.json",
+            },
+            id="flag-and-file",
+        ),
+    ],
+)
+def test_sign_in_after_saving_is_turned_on_later_raises_invalid_config(
+    use_cache, cache_settings
 ):
-    cache = tmp_path / "token.json"
     auth = GoogleAuth(settings_file=None)
-    auth.credentials = signed_in_user()
-    auth.settings.update(
-        save_credentials=True,
-        save_credentials_backend="file",
-        save_credentials_file=str(cache),
-    )
+    auth.credentials = Credentials("test")
+    auth.settings.update(cache_settings, save_credentials=True)
     with pytest.raises(InvalidConfigError, match="changed after this"):
         use_cache(auth)
-    assert not cache.exists()
 
 
+@pytest.fixture
+def cache_files(tmp_path):
+    return str(tmp_path / "first.json"), str(tmp_path / "second.json")
+
+
+@pytest.mark.parametrize(
+    "use_cache",
+    [GoogleAuth.LoadCredentials, GoogleAuth.SaveCredentials],
+    ids=["LoadCredentials", "SaveCredentials"],
+)
 @pytest.mark.parametrize(
     "change",
     [
         pytest.param(
-            {"save_credentials_file": "second.json"}, id="another-file"
+            lambda files: {"save_credentials_file": files[1]},
+            id="another-file",
         ),
         pytest.param(
-            {
+            lambda files: {
                 "save_credentials_backend": "dictionary",
                 "save_credentials_dict": {},
                 "save_credentials_key": "user",
@@ -923,43 +929,57 @@ def test_token_cache_use_after_saving_is_turned_on_later_raises_invalid_config(
         ),
     ],
 )
-def test_save_credentials_after_the_cache_settings_change_writes_nothing(
-    change, tmp_path, monkeypatch
+def test_cache_use_after_its_destination_changes_raises_and_writes_nothing(
+    use_cache, change, cache_files
 ):
-    monkeypatch.chdir(tmp_path)
     auth = GoogleAuth(
         settings={
             "client_config_backend": "file",
             "save_credentials": True,
             "save_credentials_backend": "file",
-            "save_credentials_file": "first.json",
+            "save_credentials_file": cache_files[0],
         }
     )
-    auth.credentials = signed_in_user()
-    auth.settings.update(change)
+    auth.credentials = Credentials("test")
+    auth.settings.update(change(cache_files))
     with pytest.raises(InvalidConfigError, match="changed after this"):
-        auth.SaveCredentials()
-    assert not Path("first.json").exists()
-    assert not Path("second.json").exists()
+        use_cache(auth)
+    assert not any(os.path.exists(path) for path in cache_files)
     assert not auth.settings.get("save_credentials_dict")
 
 
-def test_save_credentials_after_the_cache_dictionary_is_replaced_writes_nothing():
-    first = {}
+def dictionary_cache_auth(saved):
     auth = GoogleAuth(
         settings={
             "client_config_backend": "file",
             "save_credentials": True,
             "save_credentials_backend": "dictionary",
-            "save_credentials_dict": first,
+            "save_credentials_dict": saved,
             "save_credentials_key": "user",
         }
     )
-    auth.credentials = signed_in_user()
+    auth.credentials = Credentials("test")
+    return auth
+
+
+def test_save_credentials_after_the_cache_dictionary_is_replaced_writes_nothing():
+    first = {}
+    auth = dictionary_cache_auth(first)
     auth.settings["save_credentials_dict"] = second = {}
     with pytest.raises(InvalidConfigError, match="changed after this"):
         auth.SaveCredentials()
     assert first == second == {}
+
+
+def test_save_credentials_after_an_unused_cache_setting_changes_saves(
+    cache_files,
+):
+    saved = {}
+    auth = dictionary_cache_auth(saved)
+    auth.settings["save_credentials_file"] = cache_files[0]
+    auth.SaveCredentials()
+    assert json.loads(saved["user"])["token"] == "test"
+    assert not os.path.exists(cache_files[0])
 
 
 def test_credentials_file_rejects_symlinks(tmp_path):

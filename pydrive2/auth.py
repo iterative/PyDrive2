@@ -208,7 +208,7 @@ class GoogleAuth(ApiAttributeMixin):
 
         self._configured_store = self._storage_from_settings()
         self._login_store = self._configured_store
-        self._cache_settings_at_creation = self._cache_settings()
+        self._cache_at_creation = self._cache_destination()
 
     @property
     def credentials(self):
@@ -268,7 +268,7 @@ class GoogleAuth(ApiAttributeMixin):
         :raises: AuthenticationRejected, AuthenticationError
         """
         if self.settings.get("save_credentials"):
-            self._require_cache_settings_from_creation()
+            self._require_cache_from_creation(saving=True)
             if self.credentials is None:
                 self._load_credentials(self._login_store)
         if not self.access_token_expired:
@@ -385,17 +385,23 @@ class GoogleAuth(ApiAttributeMixin):
         if self.service is None:
             self.Authorize()
 
-    def _cache_settings(self):
-        return (
-            self.settings.get("save_credentials_backend"),
-            self.settings.get("save_credentials_file"),
-            id(self.settings.get("save_credentials_dict")),
-            self.settings.get("save_credentials_key"),
-        )
+    def _cache_destination(self):
+        """Where the settings say the token cache is."""
+        backend = self.settings.get("save_credentials_backend")
+        if backend == "file":
+            return backend, self.settings.get("save_credentials_file")
+        if backend == "dictionary":
+            return (
+                backend,
+                id(self.settings.get("save_credentials_dict")),
+                self.settings.get("save_credentials_key"),
+            )
+        return None
 
-    def _require_cache_settings_from_creation(self):
+    def _require_cache_from_creation(self, saving=False):
         # The token cache was built from the settings at creation.
-        if self._cache_settings() != self._cache_settings_at_creation:
+        changed = self._cache_destination() != self._cache_at_creation
+        if changed or (saving and self._login_store is None):
             raise InvalidConfigError(
                 "The save_credentials settings changed after this GoogleAuth "
                 "was created, and it keeps the token cache it chose then. "
@@ -438,7 +444,7 @@ class GoogleAuth(ApiAttributeMixin):
     def _storage_for(self, backend, filename=None):
         if filename is not None:
             return CredentialStore(Path(filename))
-        self._require_cache_settings_from_creation()
+        self._require_cache_from_creation()
         store = self._configured_store
         if store is None or store.backend != backend:
             raise InvalidConfigError(
@@ -682,7 +688,7 @@ class GoogleAuth(ApiAttributeMixin):
                 raise RefreshError("No credential to refresh.")
             user = isinstance(self.credentials, user_credentials.Credentials)
             if user and self.settings.get("save_credentials"):
-                self._require_cache_settings_from_creation()
+                self._require_cache_from_creation(saving=True)
             if user and not (
                 self.credentials.refresh_token
                 or self.credentials.refresh_handler
@@ -737,7 +743,7 @@ class GoogleAuth(ApiAttributeMixin):
         :raises: AuthenticationError
         """
         if self.settings.get("save_credentials"):
-            self._require_cache_settings_from_creation()
+            self._require_cache_from_creation(saving=True)
         if self.flow is None:
             self.GetFlow()
         try:
