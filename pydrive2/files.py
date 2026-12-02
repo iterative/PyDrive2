@@ -545,12 +545,14 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
         metadata = self._Execute(request)
         # Edits made before this read are still waiting for an upload.
         pending = self.GetChanges()
+        # Drive found the file under this ID, so the ID is not one of them.
         pending.pop("id", None)
         self.uploaded = True
-        self.UpdateMetadata(metadata)
+        # What Drive is known to hold: earlier answers, then this one.
+        self.metadata = {**self.metadata, "id": file_id, **metadata}
+        self.update(metadata)
         self.update(pending)
-        for key in pending.keys() - metadata.keys():
-            del self.metadata[key]
+        self["id"] = self.metadata["id"]
 
     def FetchContent(self, mimetype=None, remove_bom=False):
         """Download file content or a Workspace export into memory."""
