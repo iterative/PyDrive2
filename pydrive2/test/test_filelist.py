@@ -54,6 +54,18 @@ def test_get_list_returns_all_matching_files(service_auth, title, file_list):
     assert sorted(ids_once_listed(drive, title, uploaded)) == sorted(uploaded)
 
 
+def test_get_list_called_twice_returns_the_files_both_times(
+    service_auth, title, file_list
+):
+    drive = GoogleDrive(service_auth)
+    uploaded = {file["id"] for file in file_list}
+    listing = drive.ListFile({"q": f"name = '{title}' and trashed = false"})
+    first = [file["id"] for file in pydrive_retry(listing.GetList)]
+    second = [file["id"] for file in pydrive_retry(listing.GetList)]
+    assert uploaded <= set(first)
+    assert sorted(second) == sorted(first)
+
+
 def test_iteration_returns_files_across_pages(service_auth, title, file_list):
     drive = GoogleDrive(service_auth)
     query = f"name = '{title}' and trashed = false"
