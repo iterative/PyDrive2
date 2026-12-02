@@ -785,6 +785,60 @@ def test_filesystem_refresh_error_leaves_out_the_token_response(
     assert "secret-value" not in str(error.value)
 
 
+SERVICE_ACCOUNT_SETTINGS = {
+    "client_config_backend": "service",
+    "service_config": {"client_json_file_path": "service-account.json"},
+}
+
+
+@pytest.mark.parametrize(
+    "sign_in",
+    [
+        pytest.param(GoogleAuth.LocalWebserverAuth, id="LocalWebserverAuth"),
+        pytest.param(GoogleAuth.CommandLineAuth, id="CommandLineAuth"),
+        pytest.param(GoogleAuth.GetAuthUrl, id="GetAuthUrl"),
+        pytest.param(lambda auth: auth.Auth("code"), id="Auth"),
+        pytest.param(
+            lambda auth: GoogleDrive(auth).ListFile().GetList(),
+            id="first-drive-call",
+        ),
+    ],
+)
+def test_user_sign_in_with_service_account_settings_says_to_call_service_auth(
+    sign_in,
+):
+    auth = GoogleAuth(settings=copy.deepcopy(SERVICE_ACCOUNT_SETTINGS))
+    with pytest.raises(InvalidConfigError, match=r"Call ServiceAuth\(\)"):
+        sign_in(auth)
+
+
+def test_non_interactive_sign_in_with_service_account_settings_says_to_call_service_auth(
+    monkeypatch,
+):
+    monkeypatch.setenv("GDRIVE_NON_INTERACTIVE", "true")
+    auth = GoogleAuth(settings=copy.deepcopy(SERVICE_ACCOUNT_SETTINGS))
+    with pytest.raises(InvalidConfigError, match=r"Call ServiceAuth\(\)"):
+        GoogleDrive(auth).ListFile().GetList()
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        pytest.param({}, id="default-settings"),
+        pytest.param(
+            {"client_config_backend": "service", "service_config": {}},
+            id="empty-service-config",
+        ),
+    ],
+)
+def test_service_auth_without_a_service_account_key_names_the_setting(
+    settings,
+):
+    auth = GoogleAuth(settings=settings)
+    with pytest.raises(InvalidConfigError, match="'service_config' setting"):
+        auth.ServiceAuth()
+
+
 DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
 
 

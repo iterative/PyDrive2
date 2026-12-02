@@ -277,6 +277,8 @@ class GoogleAuth(ApiAttributeMixin):
         ):
             self._refresh_if_expired()
             return
+        if self.flow is None and not self._oauth_client_loaded():
+            self._reject_service_settings()
         if os.getenv("GDRIVE_NON_INTERACTIVE"):
             raise AuthenticationError(
                 "Non interactive mode (GDRIVE_NON_INTERACTIVE env) is enabled"
@@ -583,17 +585,18 @@ class GoogleAuth(ApiAttributeMixin):
             "client_pkcs12_file_path",
         ]
 
+        service_config = self.settings.get("service_config") or {}
         for config in configs:
-            value = self.settings["service_config"].get(config)
+            value = service_config.get(config)
             if value:
                 self.client_config[config] = value
                 break
         else:
             raise InvalidConfigError(
-                f"One of {configs} is required for service authentication"
+                f"Service authentication needs one of {configs} "
+                "in the 'service_config' setting"
             )
 
-        service_config = self.settings["service_config"]
         self.client_config["client_user_email"] = service_config.get(
             "client_user_email"
         )
@@ -621,14 +624,26 @@ class GoogleAuth(ApiAttributeMixin):
                     "Insufficient client config in settings"
                 ) from None
 
+    def _oauth_client_loaded(self):
+        return all(
+            config in self.client_config for config in self.CLIENT_CONFIGS_LIST
+        )
+
+    def _reject_service_settings(self):
+        if self.settings.get("client_config_backend") == "service":
+            raise InvalidConfigError(
+                "client_config_backend is 'service', so there is no OAuth "
+                "client for a browser sign-in. Call ServiceAuth() to sign in "
+                "with the service account."
+            )
+
     def GetFlow(self):
         """Gets Flow object from client configuration.
 
         :raises: InvalidConfigError
         """
-        if not all(
-            config in self.client_config for config in self.CLIENT_CONFIGS_LIST
-        ):
+        if not self._oauth_client_loaded():
+            self._reject_service_settings()
             self.LoadClientConfig()
         redirect_uri = self.client_config["redirect_uri"]
         if redirect_uri == "urn:ietf:wg:oauth:2.0:oob":
