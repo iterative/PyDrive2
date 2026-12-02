@@ -1,5 +1,6 @@
 import errno
 import gc
+import io
 import json
 import multiprocessing
 import re
@@ -3994,22 +3995,22 @@ def test_copy_without_an_id_of_ours_is_repeated_after_a_rate_limit(
     ]
 
 
-def test_put_file_is_not_sent_again_when_the_callback_fails(
-    mock_drive, mocker, tmp_path
-):
+def test_upload_is_not_tried_again_when_the_callback_fails(mock_drive, mocker):
     sleep = mocker.patch("time.sleep")
-    source = tmp_path / "source"
-    source.write_bytes(b"data")
-    failures = [TimeoutError("The progress report timed out")]
+    reports = []
 
-    def fail_once(size, value):
-        raise failures.pop()
+    def fail(size, value):
+        reports.append(value)
+        raise TimeoutError("The progress report timed out")
 
     drive, requests = mock_drive()
     with pytest.raises(TimeoutError, match="progress report"):
-        filesystem(drive).put_file(
-            str(source), "root/new", callback=Callback(hooks={"f": fail_once})
+        filesystem(drive).upload_fobj(
+            io.BytesIO(b"data"),
+            "root/new",
+            callback=Callback(hooks={"f": fail}),
         )
+    assert reports == [4]
     assert requests == []
     sleep.assert_not_called()
 
