@@ -1,6 +1,8 @@
+from googleapiclient import errors
+
 from .apiattr import ApiAttributeMixin
 from .auth import LoadAuth
-from .files import GoogleDriveFile, GoogleDriveFileList
+from .files import ApiRequestError, GoogleDriveFile, GoogleDriveFileList
 
 
 class GoogleDrive(ApiAttributeMixin):
@@ -51,3 +53,26 @@ class GoogleDrive(ApiAttributeMixin):
             .get(fields=fields or "*")
             .execute(http=self.http)
         )
+
+    @LoadAuth
+    def GenerateIds(self, count=10, space="drive"):
+        """Ask Drive for IDs that new files can be created with.
+
+        Pass one to ``Upload(new_id=...)`` or ``Copy(new_id=...)``. Drive
+        refuses a second file with the same ID, so a create whose answer was
+        lost can be repeated without making a duplicate.
+
+        :param count: how many IDs to return.
+        :type count: int
+        :param space: 'drive' or 'appDataFolder', where the files will be.
+        :type space: str
+        :returns: list of str -- unused file IDs.
+        :raises: ApiRequestError
+        """
+        request = self.auth.service.files().generateIds(
+            count=count, space=space
+        )
+        try:
+            return request.execute(http=self.auth.thread_local.http)["ids"]
+        except errors.HttpError as error:
+            raise ApiRequestError(error) from error

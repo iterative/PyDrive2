@@ -1,3 +1,8 @@
+import json
+from itertools import count
+from urllib.parse import parse_qs, urlsplit
+
+import httplib2
 import pytest
 from google.oauth2.credentials import Credentials
 from googleapiclient.http import HttpMockSequence
@@ -11,10 +16,20 @@ class DriveHttpMock(HttpMockSequence):
     def __init__(self, responses, on_request):
         super().__init__(list(responses))
         self.on_request = on_request
+        self.new_ids = count(1)
 
     def request(self, uri, method="GET", body=None, headers=None, **kwargs):
         if self.on_request is not None:
             self.on_request((uri, method, body, headers))
+        url = urlsplit(uri)
+        if url.path.endswith("/files/generateIds"):
+            # IDs for new files are handed out here, so that a test lists
+            # only the requests it is about. on_request still sees these.
+            amount = int(parse_qs(url.query)["count"][0])
+            ids = [f"new-{next(self.new_ids)}" for _ in range(amount)]
+            return httplib2.Response({"status": "200"}), json.dumps(
+                {"ids": ids}
+            )
         return super().request(
             uri, method, body=body, headers=headers, **kwargs
         )

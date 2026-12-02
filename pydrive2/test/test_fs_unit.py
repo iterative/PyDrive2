@@ -2767,7 +2767,11 @@ def test_copy_creates_missing_directories_and_copies_on_drive(mock_drive):
     assert "'new' in parents" in query(nested_lookup)["q"][0]
     assert json.loads(nested_folder[2])["parents"] == ["new"]
     assert urlsplit(copy[0]).path == "/drive/v3/files/source/copy"
-    assert json.loads(copy[2]) == {"name": "copy", "parents": ["nested"]}
+    assert json.loads(copy[2]) == {
+        "id": "new-3",
+        "name": "copy",
+        "parents": ["nested"],
+    }
 
 
 @pytest.mark.parametrize(
@@ -2974,7 +2978,7 @@ def test_recursive_put_uploads_files_and_creates_empty_folders(
     filesystem(drive).put(str(tmp_path / "source"), "root/up", recursive=True)
     up, upload, empty = (r for r in requests if r[1] == "POST")
     assert json.loads(up[2])["name"] == "up"
-    assert b'{"name": "a.txt", "parents": ["U"]}' in upload[2]
+    assert b'{"name": "a.txt", "parents": ["U"], "id": "new-2"}' in upload[2]
     assert b"data" in upload[2]
     assert json.loads(empty[2])["parents"] == ["U"]
 
@@ -2992,7 +2996,11 @@ def test_recursive_copy_puts_the_contents_of_a_folder_into_the_root(
     filesystem(drive).copy("root/source/", "root", recursive=True)
     copy = requests[-1]
     assert urlsplit(copy[0]).path == "/drive/v3/files/A/copy"
-    assert json.loads(copy[2]) == {"name": "a.txt", "parents": ["root"]}
+    assert json.loads(copy[2]) == {
+        "id": "new-1",
+        "name": "a.txt",
+        "parents": ["root"],
+    }
 
 
 def test_get_file_of_a_listed_folder_creates_it_locally_without_requests(
@@ -3228,11 +3236,17 @@ def test_makedirs_creates_empty_drive_folders(mock_drive):
     assert len(requests) == cold_requests
     assert [json.loads(req[2]) for req in requests if req[1] == "POST"] == [
         {
+            "id": "new-1",
             "name": "parent",
             "parents": ["shared"],
             "mimeType": FOLDER_MIME_TYPE,
         },
-        {"name": "leaf", "parents": ["A"], "mimeType": FOLDER_MIME_TYPE},
+        {
+            "id": "new-2",
+            "name": "leaf",
+            "parents": ["A"],
+            "mimeType": FOLDER_MIME_TYPE,
+        },
     ]
 
 
@@ -3855,32 +3869,61 @@ def test_a_read_does_not_repeat_a_certificate_failure(mock_drive, mocker):
 
 
 @pytest.mark.parametrize(
-    ("lookups", "write"),
+    ("lookups", "write", "sent"),
     [
-        ([listing()], lambda fs: fs.makedirs("root/new")),
-        ([listing(NOTE)], lambda fs: fs.cp_file("root/note", "root/copy")),
-        ([listing(NOTE)], lambda fs: fs.rm_file("root/note")),
+        ([listing()], lambda fs: fs.makedirs("root/new"), '"id": "new-1"'),
+        (
+            [listing(NOTE)],
+            lambda fs: fs.cp_file("root/note", "root/copy"),
+            '"id": "new-1"',
+        ),
+        (
+            [listing(NOTE)],
+            lambda fs: fs.rm_file("root/note"),
+            '"trashed": true',
+        ),
         (
             [listing(), listing(NOTE)],
             lambda fs: fs.mv("root/note", "root/renamed"),
+            '"name": "renamed"',
         ),
-        ([], lambda fs: fs.pipe_file("root/new", b"data")),
+        ([], lambda fs: fs.pipe_file("root/new", b"data"), '"id": "new-1"'),
     ],
     ids=["create folder", "copy", "remove", "move", "upload"],
 )
-def test_a_write_that_timed_out_is_not_repeated(
-    mock_drive, mocker, lookups, write
+def test_a_write_that_keeps_timing_out_is_sent_four_times_with_the_same_content(
+    mock_drive, mocker, lookups, write, sent
 ):
-    sleep = mocker.patch("time.sleep")
-    methods = []
+    mocker.patch("time.sleep")
+    writes = []
 
     def time_out_on_write(request):
-        methods.append(request[1])
-        if request[1] != "GET":
+        uri, method, body, _ = request
+        if method != "GET":
+            writes.append((method, uri, sent in as_text(body)))
             raise TimeoutError("The read operation timed out")
 
     drive, _ = mock_drive(*lookups, on_request=time_out_on_write)
     with pytest.raises(TimeoutError):
         write(filesystem(drive))
-    assert len([method for method in methods if method != "GET"]) == 1
-    sleep.assert_not_called()
+    assert writes == [writes[0]] * 4
+    assert writes[0][2]
+
+
+def as_text(body):
+    return body.decode() if isinstance(body, bytes) else body
+
+
+def test_one_request_for_ids_covers_many_new_folders(mock_drive):
+    asked = []
+    drive, _ = mock_drive(
+        *[listing(), response({"id": "made"})] * 3,
+        on_request=lambda request: asked.append(
+            urlsplit(request[0]).path.endswith("/generateIds")
+        ),
+    )
+    fs = filesystem(drive)
+    fs.mkdir("root/a")
+    fs.mkdir("root/b")
+    fs.mkdir("root/c")
+    assert asked.count(True) == 1

@@ -112,16 +112,23 @@ Failed requests
 ---------------
 
 The filesystem repeats a request that Drive answers with a server error or
-a rate limit. A lookup, a listing, a metadata read or a download is also
-repeated, up to three times, after a timeout or a lost connection. A
-download, or a read from a file opened with ``open()``, resumes at the
-chunk that failed.
+a rate limit. Every request is also repeated, up to three times, after a
+timeout or a lost connection. A download, or a read from a file opened with
+``open()``, resumes at the chunk that failed.
 
-PyDrive2 does not repeat an upload, copy, move or removal after a
-connection failure: Drive may have completed it, so the filesystem raises
-the error and leaves the decision to the caller. The HTTP library can
-still send such a request twice when the connection closes before any
-response arrives.
+A write may have reached Drive before the connection failed, so the
+filesystem makes it safe to send again:
+
+- A new folder, an upload or a copy is sent with a file ID that Drive
+  generated beforehand. Drive refuses a second file with that ID, and the
+  filesystem then uses the one the first attempt made.
+- A move, a rename or a move to the trash has the same result when Drive
+  receives it twice.
+- A removal that finds the file already gone on a repeat is done.
+
+Drive creates a Google Docs file or a shortcut only with an ID of its own.
+A copy of one is therefore sent once and not repeated after a connection
+failure.
 
 Authentication
 --------------

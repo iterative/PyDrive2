@@ -254,6 +254,37 @@ example uploads the contents of a local image into that folder.
     image.SetContentFile("cat.png")
     image.Upload()
 
+Upload again after a lost answer
+--------------------------------
+
+A timeout or a dropped connection does not tell you whether Drive created
+the file. To make the upload safe to repeat, ask Drive for a file ID first
+and create the file with it. Drive answers a second create with that ID
+with a 409 error, so there is never a duplicate.
+
+.. code-block:: python
+
+    from pydrive2.files import ApiRequestError
+
+    (new_id,) = drive.GenerateIds(1)
+    file1 = drive.CreateFile({'name': 'report.pdf'})
+    file1.SetContentFile('report.pdf')
+    try:
+        file1.Upload(new_id=new_id)
+    except TimeoutError:
+        try:
+            file1.Upload(new_id=new_id)  # Safe to send again.
+        except ApiRequestError as error:
+            if error.error['code'] != 409:
+                raise
+            # The first attempt created the file.
+            file1 = drive.CreateFile({'id': new_id})
+
+:meth:`~pydrive2.files.GoogleDriveFile.Copy` takes ``new_id`` in the same
+way. Drive accepts such an ID for folders and for files with content, but
+not for Google Docs files, imports into them, or shortcuts. The
+:doc:`fsspec filesystem <fsspec>` does all of this for you.
+
 Download file content
 ---------------------
 

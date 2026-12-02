@@ -575,18 +575,25 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
         self.has_bom = not remove_bom
         self._export_mimetype = mimetype
 
-    def Upload(self, param=None, *, media_mime_type=None):
+    def Upload(self, param=None, *, media_mime_type=None, new_id=None):
         """Create or update a file, optionally importing uploaded media.
 
         For a Workspace import, set the destination MIME type in the file
         metadata and pass the source MIME type as media_mime_type.
+
+        To create a file that is safe to upload again after a lost answer,
+        pass an ID from ``GoogleDrive.GenerateIds()`` as new_id. Drive answers
+        409 to a second create with that ID. It takes no such ID for a
+        Workspace file other than a folder.
         """
         # A metadata read marks local keys clean, so check the whole file.
         _reject_v2_file_metadata(self)
-        self._Upload(param, media_mime_type)
+        if new_id is not None and (self.uploaded or self.get("id")):
+            raise ValueError("new_id is for a file that is not on Drive yet")
+        self._Upload(param, media_mime_type, new_id)
 
     @LoadAuth
-    def _Upload(self, param, media_mime_type):
+    def _Upload(self, param, media_mime_type, new_id=None):
         params = dict(param or {}, supportsAllDrives=True)
         params["fields"] = params.get("fields") or DEFAULT_FILE_FIELDS
         body = self.GetChanges()
@@ -617,6 +624,8 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
             request = files.update(fileId=file_id, body=body, **params)
         else:
             params["fields"] = _ensure_field(params["fields"], "id")
+            if new_id is not None:
+                body["id"] = new_id
             request = files.create(body=body, **params)
         metadata = self._Execute(request)
         if (
@@ -681,7 +690,7 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
         self._Execute(self.auth.service.files().delete(**params))
 
     @LoadAuth
-    def Copy(self, target_folder=None, new_name=None, param=None):
+    def Copy(self, target_folder=None, new_name=None, param=None, new_id=None):
         """Creates a copy of this file. Folders cannot be copied.
 
         :param target_folder: Folder where the file will be copied.
@@ -690,6 +699,9 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
         :type new_name: str, optional
         :param param: addition parameters to pass.
         :type param: dict, optional
+        :param new_id: ID for the copy, from ``GoogleDrive.GenerateIds()``.
+            Drive answers 409 to a second copy with that ID.
+        :type new_id: str, optional
         :raises: ApiRequestError
         :return: the copied file
         :rtype: GoogleDriveFile
@@ -704,6 +716,8 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
             body["parents"] = [target_folder["id"]]
         if new_name is not None:
             body["name"] = new_name
+        if new_id is not None:
+            body["id"] = new_id
         request = self.auth.service.files().copy(
             fileId=self._FileId(), body=body, **params
         )

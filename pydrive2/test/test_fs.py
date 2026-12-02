@@ -11,9 +11,11 @@ import fsspec
 import pytest
 from googleapiclient.http import HttpRequest
 
+from pydrive2.drive import GoogleDrive
 from pydrive2.fs import GDriveFileSystem
 from pydrive2.test.test_util import (
     GDRIVE_USER_CREDENTIALS_DATA,
+    pydrive_retry,
     setup_credentials,
 )
 
@@ -537,3 +539,204 @@ def test_get_file_callback(fs, tmpdir, remote_dir):
 
     assert callback.size == 40
     assert callback.value == 40
+
+
+class LosesOneAnswer:
+    """Send every request to Drive and lose the answer to one of them.
+
+    Drive has done what the request asked by then, as when a connection
+    drops while the answer is on its way.
+    """
+
+    def __init__(self, http, method, path_end, before_sending=False):
+        self.http = http
+        self.method = method
+        self.path_end = path_end
+        self.before_sending = before_sending
+        self.lost = []
+
+    def request(self, uri, method="GET", **kwargs):
+        chosen = (
+            not self.lost
+            and method == self.method
+            and urlsplit(uri).path.endswith(self.path_end)
+        )
+        if chosen and self.before_sending:
+            self.lost.append(uri)
+            raise ConnectionResetError("the request was not sent")
+        answer = self.http.request(uri, method, **kwargs)
+        if chosen:
+            self.lost.append(uri)
+            raise ConnectionResetError("the answer was lost")
+        return answer
+
+    def __getattr__(self, name):
+        return getattr(self.http, name)
+
+
+@pytest.fixture
+def lose_one_answer(service_auth):
+    """Lose the answer to the next request of this thread that matches."""
+
+    def install(method, path_end, **kwargs):
+        http = LosesOneAnswer(
+            service_auth.Get_Http_Object(), method, path_end, **kwargs
+        )
+        service_auth.thread_local.http = http
+        return http.lost
+
+    yield install
+    vars(service_auth.thread_local).pop("http", None)
+
+
+def items_below(fs, path):
+    """Every file and folder below a path, twice if Drive has it twice."""
+    found = fs.find(path, withdirs=True)
+    return sorted(name.removeprefix(path).strip("/") for name in found)[1:]
+
+
+def move_to_another_folder(fs, path):
+    fs.makedirs(path + "/sub")
+    fs.mv(path + "/source", path + "/sub/new")
+
+
+@pytest.mark.parametrize(
+    ("method", "path_end", "write", "left"),
+    [
+        pytest.param(
+            "POST",
+            "/drive/v3/files",
+            lambda fs, path: fs.makedirs(path + "/new"),
+            ["new", "source"],
+            id="create folder",
+        ),
+        pytest.param(
+            "POST",
+            "/upload/drive/v3/files",
+            lambda fs, path: fs.pipe_file(path + "/new", b"data"),
+            ["new", "source"],
+            id="upload",
+        ),
+        pytest.param(
+            "POST",
+            "/copy",
+            lambda fs, path: fs.cp_file(path + "/source", path + "/new"),
+            ["new", "source"],
+            id="copy",
+        ),
+        pytest.param(
+            "PATCH",
+            "",
+            lambda fs, path: fs.mv(path + "/source", path + "/new"),
+            ["new"],
+            id="rename",
+        ),
+        pytest.param(
+            "PATCH",
+            "",
+            move_to_another_folder,
+            ["sub", "sub/new"],
+            id="move",
+        ),
+        pytest.param(
+            "PATCH",
+            "",
+            lambda fs, path: fs.rm_file(path + "/source"),
+            [],
+            id="trash",
+        ),
+    ],
+)
+def test_write_after_drive_did_it_and_the_answer_was_lost_leaves_one_result(
+    fs, fs_factory, remote_dir, lose_one_answer, method, path_end, write, left
+):
+    fs.pipe_file(remote_dir + "/source", b"data")
+    lost = lose_one_answer(method, path_end)
+    write(fs, remote_dir)
+    assert len(lost) == 1
+    assert items_below(fs_factory()[0], remote_dir) == left
+
+
+def test_large_upload_after_the_answer_to_its_last_part_was_lost_leaves_one_file(
+    fs, fs_factory, remote_dir, lose_one_answer
+):
+    data = os.urandom(2 * 1024 * 1024)
+    fs.makedirs(remote_dir)
+    lost = lose_one_answer("PUT", "")
+    fs.pipe_file(remote_dir + "/large", data)
+    assert len(lost) == 1
+    check = fs_factory()[0]
+    assert items_below(check, remote_dir) == ["large"]
+    assert check.cat_file(remote_dir + "/large") == data
+
+
+def test_delete_after_drive_did_it_and_the_answer_was_lost_removes_the_file(
+    base_remote_dir, service_auth, fs, fs_factory, remote_dir, lose_one_answer
+):
+    fs.pipe_file(remote_dir + "/source", b"data")
+    deleting = GDriveFileSystem(
+        base_remote_dir, service_auth, trash_only=False
+    )
+    lost = lose_one_answer("DELETE", "")
+    deleting.rm_file(remote_dir + "/source")
+    assert len(lost) == 1
+    assert items_below(fs_factory()[0], remote_dir) == []
+
+
+def test_upload_after_a_connection_failed_before_sending_leaves_one_file(
+    fs, fs_factory, remote_dir, lose_one_answer
+):
+    fs.makedirs(remote_dir)
+    lost = lose_one_answer(
+        "POST", "/upload/drive/v3/files", before_sending=True
+    )
+    fs.pipe_file(remote_dir + "/new", b"data")
+    assert len(lost) == 1
+    check = fs_factory()[0]
+    assert items_below(check, remote_dir) == ["new"]
+    assert check.cat_file(remote_dir + "/new") == b"data"
+
+
+def test_upload_reports_each_byte_once_when_it_is_repeated(
+    fs, remote_dir, lose_one_answer, tmp_path
+):
+    source = tmp_path / "source"
+    source.write_bytes(b"data" * 10)
+    fs.makedirs(remote_dir)
+    callback = fsspec.Callback()
+    lost = lose_one_answer("POST", "/upload/drive/v3/files")
+    fs.put_file(str(source), remote_dir + "/new", callback=callback)
+    assert len(lost) == 1
+    assert (callback.size, callback.value) == (40, 40)
+
+
+@pytest.fixture
+def workspace_files(service_auth, request):
+    """A Google Doc and a shortcut to it, in the root of the Drive."""
+    drive = GoogleDrive(service_auth)
+    name = uuid.uuid4().hex
+    document = drive.CreateFile(
+        {"name": name, "mimeType": "application/vnd.google-apps.document"}
+    )
+    document.SetContentString("text")
+    pydrive_retry(document.Upload, media_mime_type="text/plain")
+    request.addfinalizer(lambda: pydrive_retry(document.Delete))
+    shortcut = drive.CreateFile(
+        {
+            "name": name + "-link",
+            "mimeType": "application/vnd.google-apps.shortcut",
+            "shortcutDetails": {"targetId": document["id"]},
+        }
+    )
+    pydrive_retry(shortcut.Upload)
+    request.addfinalizer(lambda: pydrive_retry(shortcut.Delete))
+    return name
+
+
+@pytest.mark.parametrize("suffix", ["", "-link"], ids=["document", "shortcut"])
+def test_cp_file_copies_a_file_that_drive_gives_its_own_id(
+    fs, fs_factory, remote_dir, workspace_files, suffix
+):
+    fs.makedirs(remote_dir)
+    fs.cp_file(f"root/{workspace_files}{suffix}", remote_dir + "/copy")
+    assert items_below(fs_factory()[0], remote_dir) == ["copy"]

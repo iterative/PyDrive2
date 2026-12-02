@@ -252,6 +252,15 @@ def test_upload_rejects_a_drive_v2_field_before_signing_in(monkeypatch):
         drive.CreateFile({"title": "new"}).Upload()
 
 
+def test_upload_with_a_new_id_rejects_a_file_that_has_an_id_before_signing_in(
+    monkeypatch,
+):
+    monkeypatch.setenv("GDRIVE_NON_INTERACTIVE", "1")
+    drive = GoogleDrive(GoogleAuth(settings_file=None))
+    with pytest.raises(ValueError, match="not on Drive yet"):
+        drive.CreateFile({"id": "existing"}).Upload(new_id="generated")
+
+
 def test_insert_permission_rejects_a_drive_v2_field_before_signing_in(
     monkeypatch,
 ):
