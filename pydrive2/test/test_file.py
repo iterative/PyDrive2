@@ -243,6 +243,49 @@ def test_Files_Patch_By_Id(service_auth, temp_file):
     delete_uploaded_files(drive, [file1["id"]])
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("name", "renamed before the read"),
+        ("description", "set before the read"),
+        ("starred", True),
+    ],
+)
+def test_upload_after_a_metadata_read_sends_the_edit_made_before_it(
+    service_auth, request, field, value
+):
+    drive = GoogleDrive(service_auth)
+    original = drive.CreateFile({"name": test_util.CreateRandomFileName()})
+    pydrive_retry(original.Upload)
+    request.addfinalizer(lambda: pydrive_retry(original.Delete))
+
+    edited = drive.CreateFile({"id": original["id"], field: value})
+    # Reading a key the object does not have fetches the file's metadata.
+    assert pydrive_retry(edited.__getitem__, "mimeType")
+    pydrive_retry(edited.Upload)
+
+    stored = drive.CreateFile({"id": original["id"]})
+    pydrive_retry(stored.FetchMetadata, fields=field)
+    assert stored.get(field) == value
+
+
+def test_upload_after_fetch_metadata_on_an_uploaded_file_sends_the_edit(
+    service_auth, request
+):
+    drive = GoogleDrive(service_auth)
+    file = drive.CreateFile({"name": test_util.CreateRandomFileName()})
+    pydrive_retry(file.Upload)
+    request.addfinalizer(lambda: pydrive_retry(file.Delete))
+
+    file["name"] = "renamed before the read"
+    pydrive_retry(file.FetchMetadata, fields="permissions")
+    pydrive_retry(file.Upload)
+
+    stored = drive.CreateFile({"id": file["id"]})
+    pydrive_retry(stored.FetchMetadata, fields="name")
+    assert stored["name"] == "renamed before the read"
+
+
 def test_Files_Patch_Skipping_Content(service_auth, temp_file):
     drive = GoogleDrive(service_auth)
     file1 = drive.CreateFile()
