@@ -334,6 +334,19 @@ when the item is in the trash. Opening or downloading by ID requests the
 content directly. Drive can still serve a trashed file this way if the
 account has access.</p>
 </section>
+<section id="failed-requests">
+<h2>Failed requests<a class="headerlink" href="#failed-requests" title="Link to this heading">¶</a></h2>
+<p>The filesystem repeats a request that Drive answers with a server error or
+a rate limit. A lookup, a listing, a metadata read or a download is also
+repeated, up to three times, after a timeout or a lost connection. A
+download, or a read from a file opened with <code class="docutils literal notranslate"><span class="pre">open()</span></code>, resumes at the
+chunk that failed.</p>
+<p>PyDrive2 does not repeat an upload, copy, move or removal after a
+connection failure: Drive may have completed it, so the filesystem raises
+the error and leaves the decision to the caller. The HTTP library can
+still send such a request twice when the connection closes before any
+response arrives.</p>
+</section>
 <section id="authentication">
 <h2>Authentication<a class="headerlink" href="#authentication" title="Link to this heading">¶</a></h2>
 <section id="local-webserver">
@@ -419,6 +432,11 @@ permanent deletion.</p>
 <dt class="field-even">acknowledge_abuse (bool)<span class="colon">:</span></dt>
 <dd class="field-even"><p>Acknowledge the risk when downloading a file flagged as abusive.
 See <a class="reference internal" href="../filemanagement/#abusive-files"><span class="std std-ref">Abusive files</span></a>.</p>
+</dd>
+<dt class="field-odd">http_timeout (float)<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Seconds a Drive request may make no progress before it fails
+(default: 60). <code class="docutils literal notranslate"><span class="pre">None</span></code> waits without a limit. Used when the
+filesystem signs in itself.</p>
 </dd>
 </dl>
 </section>
@@ -512,6 +530,7 @@ about and manipulating files, refer to fsspec docs on
 <li><a class="reference internal" href="#listings">Listings</a></li>
 <li><a class="reference internal" href="#directory-cache">Directory cache</a></li>
 <li><a class="reference internal" href="#trashed-items">Trashed items</a></li>
+<li><a class="reference internal" href="#failed-requests">Failed requests</a></li>
 <li><a class="reference internal" href="#authentication">Authentication</a><ul>
 <li><a class="reference internal" href="#local-webserver">Local webserver</a></li>
 <li><a class="reference internal" href="#service-account">Service account</a></li>
@@ -530,7 +549,7 @@ about and manipulating files, refer to fsspec docs on
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=a54e935b"></script>
+</div><script src="../_static/documentation_options.js?v=eb915920"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>
