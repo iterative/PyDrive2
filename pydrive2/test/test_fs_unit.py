@@ -3711,6 +3711,64 @@ def test_rmdir_repeats_an_emptiness_check_that_timed_out(mock_drive, mocker):
     assert requests[-1][1] == "PATCH"
 
 
+MOVED_NOTE = dict(NOTE, parents=["S"])
+PARENTS_READ = response({"parents": ["S"]})
+ROOT_ID_READ = response({"id": "RealRoot"})
+
+
+@pytest.mark.parametrize(
+    ("target", "lookups", "reads", "timed_out", "added"),
+    [
+        (
+            "root/dst/note",
+            [listing(folder("dst", "D")), listing()],
+            [PARENTS_READ],
+            "/files/A?fields=parents",
+            "D",
+        ),
+        (
+            "root/note",
+            [listing()],
+            [PARENTS_READ, ROOT_ID_READ],
+            "/files/A?fields=parents",
+            "RealRoot",
+        ),
+        (
+            "root/note",
+            [listing()],
+            [PARENTS_READ, ROOT_ID_READ],
+            "/files/root?",
+            "RealRoot",
+        ),
+    ],
+    ids=["parents read", "parents read, into the root", "root ID read"],
+)
+def test_mv_between_folders_repeats_a_read_that_timed_out_and_moves_once(
+    mock_drive, mocker, target, lookups, reads, timed_out, added
+):
+    mocker.patch("time.sleep")
+    failed = []
+
+    def time_out_once(request):
+        if timed_out in request[0] and not failed:
+            failed.append(request)
+            raise TimeoutError("The read operation timed out")
+
+    drive, requests = mock_drive(
+        *lookups,
+        listing(folder("src", "S")),
+        listing(MOVED_NOTE),
+        *reads,
+        response(dict(NOTE, parents=[added])),
+        on_request=time_out_once,
+    )
+    filesystem(drive).mv("root/src/note", target)
+    assert failed
+    (move,) = [request for request in requests if request[1] == "PATCH"]
+    assert query(move)["addParents"] == [added]
+    assert query(move)["removeParents"] == ["S"]
+
+
 def test_info_of_a_bare_id_repeats_a_read_that_timed_out(mock_drive, mocker):
     mocker.patch("time.sleep")
     attempts, on_request = fail_requests(

@@ -1148,6 +1148,12 @@ class GDriveFileSystem(AbstractFileSystem):
             param={"fields": "id"},
         )
 
+    @_gdrive_retry_read
+    def _gdrive_root_id(self):
+        root = self.client.CreateFile({"id": "root"})
+        root.FetchMetadata(fields="id")
+        return root["id"]
+
     @_gdrive_retry
     def mv(self, path1, path2, recursive=False, maxdepth=None, **kwargs):
         # The third argument used to be maxdepth.
@@ -1171,8 +1177,6 @@ class GDriveFileSystem(AbstractFileSystem):
         match, generation = self._lookup_path(source)
         file1_id = _select_item_id(path1, match.ids)
         file1 = self.client.CreateFile({"id": file1_id})
-        if src_name != dst_name:
-            file1["name"] = dst_name
 
         destination_parent = None
         if src_parent != dst_parent:
@@ -1182,7 +1186,15 @@ class GDriveFileSystem(AbstractFileSystem):
             destination_parent = _select_item_id(
                 dst_parent, parent_match.folders
             )
-            file1["parents"] = [destination_parent]
+            # The move needs the current parents and the root's real ID.
+            # Read both here, where a failed read is repeated.
+            _gdrive_retry_read(file1.FetchMetadata)(fields="parents")
+            new_parent = destination_parent
+            if new_parent == "root":
+                new_parent = self._gdrive_root_id()
+            file1["parents"] = [new_parent]
+        if src_name != dst_name:
+            file1["name"] = dst_name
 
         file1.Upload()
         if (
