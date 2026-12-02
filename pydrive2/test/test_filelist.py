@@ -13,6 +13,23 @@ from pydrive2.test.test_util import pydrive_list_item, pydrive_retry
 pytestmark = pytest.mark.drive
 
 
+def ids_once_listed(drive, title, expected):
+    """Search by name until every expected ID shows, then return all IDs."""
+    query = f"name = '{title}' and trashed = false"
+
+    def search():
+        ids = [file["id"] for file in drive.ListFile({"q": query}).GetList()]
+        missing = set(expected).difference(ids)
+        if missing:
+            # A successful upload can take time to appear in name searches.
+            raise test_util.PyDriveRetriableError(
+                f"Drive does not list {len(missing)} of {len(expected)} items"
+            )
+        return ids
+
+    return pydrive_retry(search)
+
+
 @pytest.fixture(scope="module")
 def title():
     return test_util.CreateRandomFileName()
@@ -27,28 +44,17 @@ def file_list(request, service_auth, title):
         pydrive_retry(file.Upload)
         request.addfinalizer(partial(pydrive_retry, file.Delete))
         files.append(file)
+    ids_once_listed(drive, title, [file["id"] for file in files])
     return files
 
 
-def test_01_Files_List_GetList(service_auth, title, file_list):
+def test_get_list_returns_all_matching_files(service_auth, title, file_list):
     drive = GoogleDrive(service_auth)
-    query = f"name = '{title}' and trashed = false"
-    uploaded = {file["id"] for file in file_list}
-
-    def list_uploaded_files():
-        files = drive.ListFile({"q": query}).GetList()
-        listed = uploaded.intersection(file["id"] for file in files)
-        if listed != uploaded:
-            # A successful upload can take time to appear in name searches.
-            raise test_util.PyDriveRetriableError(
-                f"Drive lists {len(listed)} of {len(uploaded)} uploads"
-            )
-        return listed
-
-    assert pydrive_retry(list_uploaded_files) == uploaded
+    uploaded = [file["id"] for file in file_list]
+    assert sorted(ids_once_listed(drive, title, uploaded)) == sorted(uploaded)
 
 
-def test_02_Files_List_ForLoop(service_auth, title, file_list):
+def test_iteration_returns_files_across_pages(service_auth, title, file_list):
     drive = GoogleDrive(service_auth)
     query = f"name = '{title}' and trashed = false"
     files = list(pydrive_list_item(drive, query, 2))
@@ -60,7 +66,9 @@ def test_02_Files_List_ForLoop(service_auth, title, file_list):
         assert found
 
 
-def test_03_Files_List_GetList_Iterate(service_auth, title, file_list):
+def test_get_list_with_page_size_returns_successive_pages(
+    service_auth, title, file_list
+):
     drive = GoogleDrive(service_auth)
     flist = drive.ListFile(
         {
@@ -84,7 +92,9 @@ def test_03_Files_List_GetList_Iterate(service_auth, title, file_list):
         assert found
 
 
-def test_File_List_Folders(service_auth, title, file_list):
+def test_get_list_returns_a_folder_with_the_files(
+    service_auth, title, file_list
+):
     drive = GoogleDrive(service_auth)
     folder1 = drive.CreateFile(
         {
@@ -94,9 +104,8 @@ def test_File_List_Folders(service_auth, title, file_list):
     )
     pydrive_retry(folder1.Upload)
     try:
-        query = f"name = '{title}' and trashed = false"
-        assert sorted(
-            file["id"] for file in pydrive_list_item(drive, query)
-        ) == sorted([file["id"] for file in file_list] + [folder1["id"]])
+        expected = [file["id"] for file in file_list] + [folder1["id"]]
+        listed = ids_once_listed(drive, title, expected)
+        assert sorted(listed) == sorted(expected)
     finally:
         pydrive_retry(folder1.Delete)

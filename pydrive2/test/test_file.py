@@ -3,6 +3,7 @@ import json
 import os
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from itertools import count
 from pathlib import Path
 from time import time
 from unittest.mock import MagicMock
@@ -92,8 +93,10 @@ def delete_uploaded_files(drive, ids):
 
 @pytest.fixture
 def temp_file(tmp_path):
+    numbers = count()
+
     def make(prefix="", content=""):
-        filename = os.path.join(tmp_path, prefix + str(time()))
+        filename = os.path.join(tmp_path, f"{prefix}{next(numbers)}")
         if content:
             create_file(filename, content)
         return filename
@@ -1084,8 +1087,10 @@ def test_CopyFileDifferentFolder(service_auth, temp_file):
     assert file2.GetContentString() == content
 
     files = pydrive_retry(
-        drive.ListFile, {"q": f"'{temp_dir['id']}' in parents"}
-    ).GetList()
+        lambda: drive.ListFile(
+            {"q": f"'{temp_dir['id']}' in parents"}
+        ).GetList()
+    )
     assert "copytestfile_copy" in [f["name"] for f in files]
 
     delete_uploaded_files(drive, [file1["id"], file2["id"], temp_dir["id"]])
