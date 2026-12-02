@@ -56,10 +56,10 @@ directory and sign in once.
 The client configuration identifies your OAuth application. The separate
 ``credentials.json`` file contains the user's tokens. Give the application a
 writable cache directory so it can lock and atomically replace the token
-file on refresh. The lock is a ``credentials.json.lock`` file beside the
-token file, and it stays there between runs. In containers, mount the
-directory. For an existing cache from an earlier release, see
-:doc:`upgrading`.
+file on refresh. The lock is a ``credentials.json.lock`` file created
+beside the token file. It can remain after the lock is released; whether
+it does depends on the platform. In containers, mount the directory. For
+an existing cache from an earlier release, see :doc:`upgrading`.
 
 Settings reference
 ------------------

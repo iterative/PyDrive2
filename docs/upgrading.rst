@@ -81,4 +81,18 @@ custom selector when you will operate on the returned files.
 See :doc:`filemanagement` for a Workspace import example and Google's
 `Drive v2 to v3 reference`_ for the full API mapping.
 
+Removed names
+-------------
+
+The ``pydrive2.files.LoadMetadata`` decorator is removed. A subclass that
+used it can fetch the metadata at the start of the method:
+
+.. code-block:: python
+
+    if not self.uploaded:
+        self.FetchMetadata()
+
+The ``revoke_uri`` client setting is no longer read. A settings file that
+still has it keeps working.
+
 .. _Drive v2 to v3 reference: https://developers.google.com/workspace/drive/api/guides/v2-to-v3-reference
