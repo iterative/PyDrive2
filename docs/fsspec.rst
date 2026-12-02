@@ -112,10 +112,13 @@ Failed requests
 ---------------
 
 The filesystem repeats a request that Drive answers with a server error or
-a rate limit. A lookup, listing or download is also repeated, up to three
-times, after a timeout or a lost connection. An upload, copy, move or
-removal is not: Drive may have completed it, so the filesystem raises the
-connection error and leaves the decision to the caller.
+a rate limit. A lookup, a listing, a metadata read or a download is also
+repeated, up to three times, after a timeout or a lost connection. A file
+opened with ``open()`` is covered up to its first chunk of data.
+
+An upload, copy, move or removal is not repeated after a connection
+failure: Drive may have completed it, so the filesystem raises the error
+and leaves the decision to the caller.
 
 Authentication
 --------------

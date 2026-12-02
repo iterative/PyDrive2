@@ -3612,6 +3612,27 @@ def test_get_file_repeats_a_read_that_timed_out(
     assert len(attempts) == 3
 
 
+def test_info_repeats_a_metadata_read_that_timed_out(mock_drive, mocker):
+    mocker.patch("time.sleep")
+    attempts, on_request = fail_requests(
+        {2}, TimeoutError("The read operation timed out")
+    )
+    drive, _ = mock_drive(listing(NOTE), response(NOTE), on_request=on_request)
+    assert filesystem(drive).info("root/note")["size"] == 5
+    assert len(attempts) == 3
+
+
+def test_open_repeats_a_first_read_that_timed_out(mock_drive, mocker):
+    mocker.patch("time.sleep")
+    attempts, on_request = fail_requests(
+        {2}, TimeoutError("The read operation timed out")
+    )
+    drive, _ = mock_drive(listing(NOTE), DOWNLOAD, on_request=on_request)
+    with filesystem(drive).open("root/note") as stream:
+        assert stream.read() == b"data"
+    assert len(attempts) == 3
+
+
 def test_info_of_a_bare_id_repeats_a_read_that_timed_out(mock_drive, mocker):
     mocker.patch("time.sleep")
     attempts, on_request = fail_requests(
