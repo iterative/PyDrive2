@@ -61,7 +61,6 @@ SETTINGS_STRUCT = {
                 "required": True,
                 "default": "http://localhost",
             },
-            "revoke_uri": {"type": str, "required": True, "default": None},
         },
     },
     "service_config": {
@@ -177,7 +176,9 @@ def _ValidateSettingsElement(data, struct, key):
         try:
             default = struct[key]["default"]
         except KeyError:
-            raise InvalidConfigError(f"Missing required setting {key}")
+            raise InvalidConfigError(
+                f"Missing required setting {key}"
+            ) from None
         else:
             data[key] = copy.deepcopy(default)
     # If data exists, Check type of the data

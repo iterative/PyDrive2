@@ -1,4 +1,3 @@
-include AUTHORS
 include CHANGES
 include LICENSE
 include MANIFEST.in

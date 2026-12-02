@@ -18,6 +18,9 @@ both packages are installed, ``fsspec.open("gdrive://...")`` uses PyDrive2's
 paths and credentials. To select the other backend, instantiate
 ``gdrive_fsspec.GoogleDriveFileSystem`` directly.
 
+Paths
+-----
+
 The first path component is a case-sensitive Drive ID, ``root``, or
 ``appDataFolder``. Open an existing file by ID, or name a file relative to a
 folder that the account can access:
@@ -39,6 +42,9 @@ folder that the account can access:
     fs = fsspec.filesystem("gdrive", path="FOLDER_ID", **options)
     names = fs.ls("FOLDER_ID")
 
+Removing folders
+----------------
+
 Use ``fs.rmdir("FOLDER_ID/empty")`` to remove an empty folder. A nonempty
 folder raises ``OSError`` with ``errno.ENOTEMPTY``. If the name is
 ambiguous, open a filesystem at the intended folder ID and remove it by
@@ -52,6 +58,9 @@ the granted scopes alongside the token. Drive checks emptiness and performs the
 removal in separate requests, so coordinate concurrent writers when using
 this operation.
 
+One root per filesystem
+-----------------------
+
 A filesystem instance is scoped to one root. Use URLs under the same folder
 ID or root alias in a single ``fsspec.open_files`` call. Sibling URLs reuse
 the filesystem and its directory ID cache. Reads by file ID skip name
@@ -59,6 +68,9 @@ lookups. Reads are sequential. To create a file, use a folder ID or root
 alias followed by a filename. As with the direct PyDrive2 filesystem,
 a write creates a Drive item even when a sibling has the same name. All
 reads require credentials, including files shared by link.
+
+Listings
+--------
 
 The filesystem extra requires fsspec 2024.2.0 or newer. Use
 ``find(path, detail=True)`` to request metadata. The second positional
@@ -72,6 +84,9 @@ visits every matching folder. If a file and a folder both match the
 starting path, the default ``withdirs=False`` lists only files inside
 the folder.
 
+Directory cache
+---------------
+
 Named directory lookups reuse cached Drive IDs. Listing a parent refreshes
 the folders seen under that parent. If a listing discovers a folder under
 a new name, its cached children follow the folder's Drive ID. If another
@@ -84,14 +99,20 @@ Only folder IDs are cached between calls. Both ``ls()`` and ``find()``
 build their results in memory, so larger listings use more memory during
 the call.
 
+Trashed items
+-------------
+
 Drive queries for directory entries exclude trashed items. For a bare file
 ID, ``exists()`` returns false and ``info()`` raises ``FileNotFoundError``
 when the item is in the trash. Opening or downloading by ID requests the
 content directly. Drive can still serve a trashed file this way if the
 account has access.
 
+Authentication
+--------------
+
 Local webserver
----------------
+~~~~~~~~~~~~~~~
 
 .. code-block:: python
 
@@ -145,7 +166,7 @@ To load saved user credentials from a JSON string, pass ``client_json``.
     )
 
 Service account
----------------
+~~~~~~~~~~~~~~~
 
 Give the service account access to the folder and mount its ID.
 

@@ -23,7 +23,7 @@ jobs:
       run: |
         pip install -U -r docs/requirements.txt
         pip install ".[fsspec]"
-        sphinx-build docs dist/site -b dirhtml -a
+        sphinx-build -W --keep-going docs dist/site -b dirhtml -a
 
     - name: Publish
       if: ${{ github.event_name == 'push' && github.ref_name == 'main' }}

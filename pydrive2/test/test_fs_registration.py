@@ -8,9 +8,10 @@ from urllib.parse import urlsplit
 import fsspec
 import pytest
 
+from pydrive2.auth import AuthError
 from pydrive2.files import ApiRequestError
 from pydrive2.fs import GDriveFileSystem
-from pydrive2.fs.spec import FOLDER_MIME_TYPE
+from pydrive2.fs.spec import FOLDER_MIME_TYPE, GDriveAuthError
 from pydrive2.test.http_mock import error_response, query, response
 
 
@@ -200,3 +201,13 @@ def test_trashed_file_id_is_absent_from_metadata(mock_drive):
     assert all(
         "trashed" in query(req)["fields"][0].split(",") for req in metadata
     )
+
+
+def test_filesystem_login_failure_can_be_caught_as_an_auth_error(tmp_path):
+    with pytest.raises(AuthError) as error:
+        GDriveFileSystem(
+            "root",
+            use_service_account=True,
+            client_json_file_path=str(tmp_path / "missing.json"),
+        )
+    assert isinstance(error.value, GDriveAuthError)
