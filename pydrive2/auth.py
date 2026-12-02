@@ -78,6 +78,19 @@ def _refresh_failure(exc):
 _auth_creation_lock = threading.Lock()
 
 
+def _sign_in_if_expired(auth):
+    if not auth.access_token_expired:
+        return
+    if auth.credentials is not None and not isinstance(
+        auth.credentials, user_credentials.Credentials
+    ):
+        auth._refresh_if_expired()
+    elif auth.credentials is None and auth.auth_method == "service":
+        auth.ServiceAuth()
+    else:
+        auth.LocalWebserverAuth()
+
+
 def LoadAuth(decoratee):
     """Decorator to check if the auth is valid and loads auth if not."""
 
@@ -95,21 +108,15 @@ def LoadAuth(decoratee):
                     self.auth = GoogleAuth()
         # Re-create access token if it expired.
         if self.auth.access_token_expired:
-            if self.auth.credentials is not None and not isinstance(
-                self.auth.credentials, user_credentials.Credentials
-            ):
-                self.auth._refresh_if_expired()
-            elif (
-                self.auth.credentials is None
-                and self.auth.auth_method == "service"
-            ):
-                self.auth.ServiceAuth()
-            else:
-                self.auth.LocalWebserverAuth()
+            # A second thread waits here until the first has signed in.
+            with self.auth._refresh_lock:
+                _sign_in_if_expired(self.auth)
 
         # Initialise service if not built yet.
         if self.auth.service is None:
-            self.auth.Authorize()
+            with self.auth._refresh_lock:
+                if self.auth.service is None:
+                    self.auth.Authorize()
 
         # Ensure that a thread-safe HTTP object is provided.
         transport = None

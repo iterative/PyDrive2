@@ -94,3 +94,30 @@ def test_first_calls_from_two_threads_on_a_drive_without_auth_share_one_login(
         results = list(pool.map(lambda _: drive.GetAbout(), range(2)))
     assert results == [about, about]
     assert len(created) == 1
+
+
+def test_first_calls_from_two_threads_on_a_signed_out_auth_sign_in_once(
+    mock_drive, monkeypatch
+):
+    about = {"user": {"displayName": "Drive User"}}
+    drive, _ = mock_drive()
+    auth = drive.auth
+    credentials = auth.credentials
+    auth.credentials = None
+    auth.Get_Http_Object = lambda: HttpMockSequence([response(about)])
+    sign_ins = []
+    both_signing_in = threading.Barrier(2)
+
+    def sign_in():
+        sign_ins.append(threading.get_ident())
+        # Without a lock, both threads get here before either is signed in.
+        with suppress(threading.BrokenBarrierError):
+            both_signing_in.wait(timeout=0.2)
+        auth.credentials = credentials
+        auth.Authorize()
+
+    monkeypatch.setattr(auth, "LocalWebserverAuth", sign_in)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: drive.GetAbout(), range(2)))
+    assert results == [about, about]
+    assert len(sign_ins) == 1
