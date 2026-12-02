@@ -17,7 +17,7 @@ from google.auth.exceptions import RefreshError as GoogleRefreshError
 from google.oauth2 import credentials as user_credentials
 from google.oauth2 import service_account
 from google_auth_httplib2 import AuthorizedHttp, Request
-from google_auth_oauthlib.flow import InstalledAppFlow
+from google_auth_oauthlib.flow import InstalledAppFlow, WSGITimeoutError
 from googleapiclient.discovery import build
 from oauthlib.oauth2 import AccessDeniedError, OAuth2Error
 
@@ -66,6 +66,8 @@ def LoadAuth(decoratee):
 
     @wraps(decoratee)
     def _decorated(self, *args, **kwargs):
+        # A call that does not fit the method fails before any sign-in.
+        call = call_signature.bind(self, *args, **kwargs)
         # Initialize auth if needed.
         if self.auth is None:
             self.auth = GoogleAuth()
@@ -90,7 +92,6 @@ def LoadAuth(decoratee):
         # Ensure that a thread-safe HTTP object is provided.
         transport = None
         if "param" in call_signature.parameters:
-            call = call_signature.bind(self, *args, **kwargs)
             params = call.arguments.get("param")
             if params and "http" in params:
                 params = dict(params)
@@ -133,7 +134,6 @@ class GoogleAuth(ApiAttributeMixin):
         "client_secret",
         "auth_uri",
         "token_uri",
-        "revoke_uri",
         "redirect_uri",
     ]
     settings = ApiAttribute("settings")
@@ -147,7 +147,7 @@ class GoogleAuth(ApiAttributeMixin):
     def __init__(
         self,
         settings_file=_DEFAULT_SETTINGS_FILE,
-        http_timeout=None,
+        http_timeout=60,
         settings=None,
     ):
         """Create an instance of GoogleAuth.
@@ -155,6 +155,9 @@ class GoogleAuth(ApiAttributeMixin):
         :param settings_file: path of settings file. Without it,
             'settings.yaml' is used when it exists.
         :type settings_file: str.
+        :param http_timeout: socket timeout in seconds for Drive requests
+            and token refreshes. None waits without a limit.
+        :type http_timeout: float | None.
         :param settings: settings dict.
         :type settings: dict.
         """
@@ -284,6 +287,11 @@ class GoogleAuth(ApiAttributeMixin):
                 if exc.errno not in (errno.EADDRINUSE, errno.EACCES):
                     raise
                 continue
+            except WSGITimeoutError:
+                raise AuthenticationError(
+                    f"No sign-in response reached {self.flow.redirect_uri}. "
+                    "Check that the browser can open that address."
+                ) from None
             except AccessDeniedError as exc:
                 raise AuthenticationRejected(
                     "User rejected authentication"
@@ -536,7 +544,6 @@ class GoogleAuth(ApiAttributeMixin):
                 "auth_uri": info["auth_uri"],
                 "token_uri": info["token_uri"],
                 "redirect_uri": redirect_uris[0],
-                "revoke_uri": info.get("revoke_uri"),
             }
         except (OSError, KeyError, IndexError, TypeError, ValueError) as exc:
             if isinstance(exc, OSError):
@@ -596,7 +603,7 @@ class GoogleAuth(ApiAttributeMixin):
             except KeyError:
                 raise InvalidConfigError(
                     "Insufficient client config in settings"
-                )
+                ) from None
 
     def GetFlow(self):
         """Gets Flow object from client configuration.
@@ -700,21 +707,11 @@ class GoogleAuth(ApiAttributeMixin):
             raise AuthenticationError(
                 f"OAuth2 code exchange failed: {exc}"
             ) from exc
-        print("Authentication successful.")
 
     def _build_http(self):
         http = httplib2.Http(timeout=self.http_timeout)
-        # 308's are used by several Google APIs (Drive, YouTube)
-        # for Resumable Uploads rather than Permanent Redirects.
-        # This asks httplib2 to exclude 308s from the status codes
-        # it treats as redirects
-        # See also: https://stackoverflow.com/a/59850170/298182
-        try:
-            http.redirect_codes = http.redirect_codes - {308}
-        except AttributeError:
-            # http.redirect_codes does not exist in previous versions
-            # of httplib2, so pass
-            pass
+        # Drive answers 308 to continue a resumable upload, not to redirect.
+        http.redirect_codes = http.redirect_codes - {308}
         return http
 
     def Authorize(self):

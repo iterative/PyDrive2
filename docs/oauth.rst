@@ -29,7 +29,10 @@ To open the sign-in URL yourself, call
 :meth:`~pydrive2.auth.GoogleAuth.CommandLineAuth`. Both print the URL and
 wait for the same local callback. The browser must be able to reach the
 callback on the machine running PyDrive2. Unattended jobs can use a saved
-refresh token or a service account.
+refresh token or a service account. Set the ``GDRIVE_NON_INTERACTIVE``
+environment variable to any non-empty value to make
+``LocalWebserverAuth()`` raise ``AuthenticationError`` when it would
+otherwise start a browser sign-in. ``0`` and ``false`` count as set.
 
 .. _automatic-and-custom-authentication-with-settings-yaml:
 .. _sample-settings-yaml:
@@ -54,8 +57,25 @@ directory and sign in once.
 The client configuration identifies your OAuth application. The separate
 ``credentials.json`` file contains the user's tokens. Give the application a
 writable cache directory so it can lock and atomically replace the token
-file on refresh. In containers, mount the directory. For an existing cache
-from an earlier release, see :doc:`upgrading`.
+file on refresh. The lock is a ``credentials.json.lock`` file created
+beside the token file. It can remain after the lock is released; whether
+it does depends on the platform. In containers, mount the directory. For
+an existing cache from an earlier release, see :doc:`upgrading`.
+
+Request timeout
+---------------
+
+Drive requests and token refreshes use a socket timeout of 60 seconds. A
+connect, send or read that makes no progress for that long fails, and a
+Drive call then raises ``TimeoutError``. A request that keeps making
+progress can take longer. Change the limit with
+``GoogleAuth(http_timeout=120)``, or pass ``http_timeout=None`` to wait
+without a limit. ``GDriveFileSystem`` takes the same option for the
+sign-in it does itself.
+
+The timeout does not cover the browser sign-in: ``LocalWebserverAuth()``
+and ``CommandLineAuth()`` exchange the authorization code over a separate
+connection.
 
 Settings reference
 ------------------
@@ -74,8 +94,7 @@ directory and ignores it when it is missing.
     For the ``settings`` backend, provide ``client_id`` and ``client_secret``.
     PyDrive2 supplies Google's ``auth_uri`` and ``token_uri`` and defaults
     ``redirect_uri`` to ``http://localhost``. For a web callback, set
-    ``redirect_uri`` to the URI registered for the client. The optional
-    ``revoke_uri`` field defaults to null.
+    ``redirect_uri`` to the URI registered for the client.
 ``oauth_scope``
     A list of OAuth scope URLs. The default is
     ``https://www.googleapis.com/auth/drive``. Choose scopes that grant

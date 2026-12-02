@@ -3,6 +3,7 @@ import errno
 import json
 import os
 import pickle
+import socket
 import subprocess
 import sys
 import traceback
@@ -17,6 +18,7 @@ from pathlib import Path
 from threading import Barrier, Event
 from urllib.parse import parse_qs, urlencode, urlparse
 
+import fsspec
 import httplib2
 import pytest
 import requests
@@ -609,6 +611,20 @@ def test_client_secrets_file_that_is_not_a_client_object_says_what_is_expected(
         auth.LoadClientConfigFile(path)
 
 
+def test_client_config_with_a_revoke_uri_is_accepted():
+    auth = GoogleAuth(
+        settings={
+            "client_config_backend": "settings",
+            "client_config": {
+                "client_id": "id",
+                "client_secret": "secret",
+                "revoke_uri": "https://oauth2.googleapis.com/revoke",
+            },
+        }
+    )
+    assert "client_id=id" in auth.GetAuthUrl()
+
+
 def test_filesystem_error_for_a_missing_key_file_names_the_file(tmp_path):
     path = tmp_path / "missing.json"
     with pytest.raises(GDriveAuthError, match="No such file") as error:
@@ -1129,7 +1145,9 @@ def test_noninteractive_refresh_handler(monkeypatch):
 
 
 def test_fsspec_upgrade_uses_new_cache(tmp_path, mocker):
-    mocker.patch("appdirs.user_cache_dir", return_value=str(tmp_path))
+    mocker.patch(
+        "pydrive2.fs.spec._user_cache_dir", return_value=str(tmp_path)
+    )
     legacy = json.dumps({"_class": "OAuth2Credentials", "access_token": "old"})
     old_path = tmp_path / "client" / "default.json"
     old_path.parent.mkdir()
@@ -1215,6 +1233,98 @@ def test_windows_compressed_cache(tmp_path):
     auth = GoogleAuth(settings_file=None)
     auth.LoadCredentialsFile(path)
     assert auth.credentials.token == "compressed"
+
+
+def _sign_in_with_default_token_cache(monkeypatch, mocker):
+    monkeypatch.delenv("GDRIVE_NON_INTERACTIVE", raising=False)
+    mocker.patch(
+        "google_auth_oauthlib.flow.InstalledAppFlow.run_local_server",
+        return_value=Credentials("token"),
+    )
+    GDriveFileSystem(
+        "root",
+        client_id="client",
+        client_secret="secret",
+        skip_instance_cache=True,
+    )
+
+
+XDG_PLATFORMS = pytest.mark.skipif(
+    sys.platform in ("win32", "darwin"),
+    reason="Windows and macOS do not read XDG_CACHE_HOME",
+)
+MACOS = pytest.mark.skipif(
+    sys.platform != "darwin", reason="only macOS uses ~/Library/Caches"
+)
+
+
+@pytest.mark.parametrize(
+    ("xdg_cache_home", "cache_folder"),
+    [
+        pytest.param("xdg", "xdg", marks=XDG_PLATFORMS, id="xdg-set"),
+        pytest.param("", ".cache", marks=XDG_PLATFORMS, id="xdg-empty"),
+        pytest.param("xdg", "Library/Caches", marks=MACOS, id="macos"),
+    ],
+)
+def test_default_token_cache_is_in_the_user_cache_folder(
+    tmp_path, monkeypatch, mocker, xdg_cache_home, cache_folder
+):
+    home = tmp_path / "home"
+    working_folder = tmp_path / "work"
+    working_folder.mkdir()
+    monkeypatch.chdir(working_folder)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv(
+        "XDG_CACHE_HOME", xdg_cache_home and str(home / xdg_cache_home)
+    )
+    _sign_in_with_default_token_cache(monkeypatch, mocker)
+    cache = home / cache_folder / "pydrive2fs"
+    assert (cache / "v2" / "client" / "default.json").is_file()
+    assert not list(working_folder.iterdir())
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="only Windows asks the shell"
+)
+def test_default_token_cache_on_windows_uses_shell_local_appdata(
+    tmp_path, monkeypatch, mocker
+):
+    from ctypes import windll
+
+    def local_app_data(owner, folder, token, flags, buffer):
+        assert folder == 28
+        buffer.value = str(tmp_path)
+        return 0
+
+    mocker.patch.object(windll.shell32, "SHGetFolderPathW", local_app_data)
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    _sign_in_with_default_token_cache(monkeypatch, mocker)
+    (token,) = tmp_path.rglob("default.json")
+    assert token.parts[-5:] == (
+        "pydrive2fs",
+        "Cache",
+        "v2",
+        "client",
+        "default.json",
+    )
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="only Windows asks the shell"
+)
+def test_default_token_cache_on_windows_raises_when_the_shell_lookup_fails(
+    tmp_path, monkeypatch, mocker
+):
+    from ctypes import windll
+
+    file_not_found = -2147024894
+    mocker.patch.object(
+        windll.shell32, "SHGetFolderPathW", return_value=file_not_found
+    )
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(OSError, match="Local AppData folder"):
+        _sign_in_with_default_token_cache(monkeypatch, mocker)
+    assert not list(tmp_path.iterdir())
 
 
 def test_missing_default_settings_file_gives_the_default_settings(
@@ -1333,3 +1443,90 @@ def test_settings_file_in_utf16_is_read(tmp_path):
     path = tmp_path / "settings.yaml"
     path.write_bytes("get_refresh_token: true\n".encode("utf-16"))
     assert GoogleAuth(path).settings["get_refresh_token"] is True
+
+
+CLIENT_SETTINGS = {
+    "client_config_backend": "settings",
+    "client_config": {"client_id": "id", "client_secret": "secret"},
+}
+
+
+def test_requests_time_out_after_60_seconds_by_default():
+    assert GoogleAuth(settings_file=None).Get_Http_Object().timeout == 60
+
+
+def test_http_timeout_none_waits_without_a_limit():
+    auth = GoogleAuth(settings_file=None, http_timeout=None)
+    assert auth.Get_Http_Object().timeout is None
+
+
+def test_filesystem_passes_http_timeout_to_a_user_login():
+    fs = fsspec.filesystem(
+        "gdrive",
+        client_id="id",
+        client_secret="secret",
+        client_json=Credentials("token").to_json(),
+        http_timeout=7,
+        skip_instance_cache=True,
+    )
+    assert fs.client.auth.Get_Http_Object().timeout == 7
+
+
+def test_filesystem_passes_http_timeout_to_a_service_account(
+    service_info, monkeypatch
+):
+    timeouts = []
+
+    def request(self, uri, *args, **kwargs):
+        timeouts.append(self.timeout)
+        token = {"access_token": "token", "expires_in": 3600}
+        return httplib2.Response({"status": "200"}), json.dumps(token).encode()
+
+    monkeypatch.setattr(httplib2.Http, "request", request)
+    fs = fsspec.filesystem(
+        "gdrive",
+        use_service_account=True,
+        client_json=json.dumps(service_info),
+        http_timeout=7,
+        skip_instance_cache=True,
+    )
+    assert timeouts == [7]
+    assert fs.client.auth.Get_Http_Object().timeout == 7
+
+
+def test_login_that_gets_no_callback_names_the_address_it_listened_on(
+    mocker, monkeypatch
+):
+    monkeypatch.delenv("GDRIVE_NON_INTERACTIVE", raising=False)
+    auth = GoogleAuth(settings=dict(CLIENT_SETTINGS))
+    address = None
+
+    def connect_without_a_request(url, **kwargs):
+        nonlocal address
+        address = parse_qs(urlparse(url).query)["redirect_uri"][0]
+        callback = urlparse(address)
+        socket.create_connection((callback.hostname, callback.port), 5).close()
+        return True
+
+    monkeypatch.setattr(
+        webbrowser,
+        "get",
+        lambda *args: mocker.Mock(open=connect_without_a_request),
+    )
+    with pytest.raises(AuthenticationError) as error:
+        auth.LocalWebserverAuth(host_name="127.0.0.1", port_numbers=[0])
+    assert urlparse(address).port
+    assert f"No sign-in response reached {address}." in str(error.value)
+
+
+def test_authenticate_prints_nothing(mocker, capsys):
+    auth = GoogleAuth(settings=dict(CLIENT_SETTINGS))
+    auth.GetFlow()
+    mocker.patch.object(auth.flow, "fetch_token")
+    auth.flow.oauth2session.token = {
+        "access_token": "token",
+        "expires_at": 4102444800,
+    }
+    auth.Authenticate("code")
+    assert auth.credentials.token == "token"
+    assert capsys.readouterr().out == ""

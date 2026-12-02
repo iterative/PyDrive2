@@ -3,7 +3,6 @@ import io
 import json
 import mimetypes
 import os
-from functools import wraps
 
 from googleapiclient import errors
 from googleapiclient.http import (
@@ -45,12 +44,45 @@ _V2_FILE_FIELDS = {
     "indexableText": "{'contentHints': {'indexableText': text}}",
     "thumbnail": "{'contentHints': {'thumbnail': thumbnail}}",
 }
+_V2_READ_ONLY_FILE_FIELDS = {
+    "fileSize": "'size'",
+    "alternateLink": "'webViewLink'",
+}
 _V2_PERMISSION_FIELDS = {
     "value": "'emailAddress' or 'domain' (or omit it for type 'anyone')",
     "withLink": "'allowFileDiscovery' with the opposite value",
     "additionalRoles": "a 'role' such as 'commenter'",
     "expirationDate": "'expirationTime'",
 }
+
+# One request must send its whole body within http_timeout, so keep it small.
+_SINGLE_REQUEST_UPLOAD_SIZE = 1024 * 1024
+# The Google client cannot put these in a one-request body as raw bytes.
+_RESUMABLE_ONLY_MAIN_TYPES = {"message", "multipart"}
+
+
+def _fits_one_request(size, mime_type):
+    main_type, _, subtype = mime_type.partition("/")
+    return (
+        size <= _SINGLE_REQUEST_UPLOAD_SIZE
+        and bool(subtype)
+        and main_type.lower() not in _RESUMABLE_ONLY_MAIN_TYPES
+    )
+
+
+def _read_from_start(stream, size):
+    """Read size bytes, asking again when a read returns fewer."""
+    stream.seek(0)
+    data = bytearray()
+    while len(data) < size:
+        part = stream.read(size - len(data))
+        if not part:
+            raise EOFError(
+                f"The content ended after {len(data)} of {size} bytes"
+            )
+        data += part
+    return bytes(data)
+
 
 # Usage: MIME_TYPE_TO_BOM['<Google Drive mime type>']['<download mimetype>'].
 MIME_TYPE_TO_BOM = {
@@ -128,21 +160,6 @@ class ApiRequestError(IOError):
 
 class FileNotDownloadableError(RuntimeError):
     """Error trying to download file that is not downloadable."""
-
-
-def LoadMetadata(decoratee):
-    """Decorator to check if the file has metadata and fetches it if not.
-
-    :raises: ApiRequestError, FileNotUploadedError
-    """
-
-    @wraps(decoratee)
-    def _decorated(self, *args, **kwargs):
-        if not self.uploaded:
-            self.FetchMetadata()
-        return decoratee(self, *args, **kwargs)
-
-    return _decorated
 
 
 class _FileMetadataPages(ApiResourceList):
@@ -310,16 +327,20 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
         :returns: value of Files resource
         :raises: KeyError, FileNotUploadedError
         """
+        if key not in self and not self.uploaded:
+            if not self.get("id"):
+                raise FileNotUploadedError()
+            self.FetchMetadata()
         try:
             return dict.__getitem__(self, key)
-        except KeyError as e:
-            if self.uploaded:
-                raise KeyError(e)
-            if self.get("id"):
-                self.FetchMetadata()
-                return dict.__getitem__(self, key)
-            else:
-                raise FileNotUploadedError()
+        except KeyError as error:
+            renamed = _V2_FILE_FIELDS | _V2_READ_ONLY_FILE_FIELDS
+            if key in renamed:
+                error.add_note(
+                    f"{key!r} is a Drive API v2 field. "
+                    f"Drive API v3 uses {renamed[key]}."
+                )
+            raise
 
     @property
     def content(self):
@@ -579,9 +600,13 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
                 or self.get("mimeType")
                 or "application/octet-stream"
             )
-            params["media_body"] = MediaIoBaseUpload(
+            media = MediaIoBaseUpload(
                 self.content, source_type, resumable=True
             )
+            if _fits_one_request(media.size(), source_type):
+                data = _read_from_start(self.content, media.size())
+                media = MediaIoBaseUpload(io.BytesIO(data), source_type)
+            params["media_body"] = media
             # The destination type determines whether we can reuse the source bytes.
             if not self.get("mimeType"):
                 params["fields"] = _ensure_field(params["fields"], "mimeType")
@@ -656,13 +681,13 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
         self._Execute(self.auth.service.files().delete(**params))
 
     @LoadAuth
-    def Copy(self, target_folder=None, new_title=None, param=None):
+    def Copy(self, target_folder=None, new_name=None, param=None):
         """Creates a copy of this file. Folders cannot be copied.
 
         :param target_folder: Folder where the file will be copied.
         :type target_folder: GoogleDriveFile, optional
-        :param new_title: Name of the new file.
-        :type new_title: str, optional
+        :param new_name: Name of the new file.
+        :type new_name: str, optional
         :param param: addition parameters to pass.
         :type param: dict, optional
         :raises: ApiRequestError
@@ -677,8 +702,8 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
         body = {}
         if target_folder is not None:
             body["parents"] = [target_folder["id"]]
-        if new_title is not None:
-            body["name"] = new_title
+        if new_name is not None:
+            body["name"] = new_name
         request = self.auth.service.files().copy(
             fileId=self._FileId(), body=body, **params
         )

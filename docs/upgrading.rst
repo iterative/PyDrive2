@@ -4,6 +4,9 @@ Upgrade to PyDrive2 2.0
 PyDrive2 2.0 requires Python 3.11 or newer, authenticates with google-auth,
 and uses Google Drive API v3. Drive file and folder IDs remain valid.
 
+PyDrive2 no longer installs ``appdirs``, ``funcy`` or ``tqdm``. If your
+project imports one of them, add it to your own dependencies.
+
 Credentials
 -----------
 
@@ -37,6 +40,11 @@ The token cache is chosen when the instance is created. To give each
 account its own cache, pass ``save_credentials_file`` or
 ``save_credentials_key`` in ``GoogleAuth(settings=...)`` or in the settings
 file. Changing these on an existing instance has no effect.
+
+Drive requests and token refreshes now use a socket timeout of 60 seconds:
+a connection that makes no progress for that long fails. They used to wait
+without a limit. Pass ``GoogleAuth(http_timeout=None)`` to keep the old
+behaviour. The browser sign-in is not covered.
 
 Filesystem directory lookups
 ----------------------------
@@ -78,6 +86,8 @@ Drive v3 field names.
      - Use ``emailAddress`` for a user or group. For link sharing, set
        ``allowFileDiscovery=False``. The notification request parameter
        is now ``sendNotificationEmail`` (singular).
+   * - ``Copy(new_title=...)``
+     - ``Copy(new_name=...)``
    * - Upload option ``convert``
      - Set the destination Workspace MIME type in the file metadata and
        pass the source MIME type as ``media_mime_type`` to ``Upload()``.
@@ -96,5 +106,19 @@ custom selector when you will operate on the returned files.
 
 See :doc:`filemanagement` for a Workspace import example and Google's
 `Drive v2 to v3 reference`_ for the full API mapping.
+
+Removed names
+-------------
+
+The ``pydrive2.files.LoadMetadata`` decorator is removed. A subclass that
+used it can fetch the metadata at the start of the method:
+
+.. code-block:: python
+
+    if not self.uploaded:
+        self.FetchMetadata()
+
+The ``revoke_uri`` client setting is no longer read. A settings file that
+still has it keeps working.
 
 .. _Drive v2 to v3 reference: https://developers.google.com/workspace/drive/api/guides/v2-to-v3-reference

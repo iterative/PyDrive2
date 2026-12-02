@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=45", "setuptools_scm[toml]>=6.2"]
+requires = ["setuptools>=77", "setuptools_scm[toml]>=6.2"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -13,7 +13,7 @@ maintainers = [
     {name = "DataChain team", email = "support@datachain.ai"},
 ]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -32,12 +32,10 @@ dependencies = [
     "oauthlib>=3.0.0",
     "PyYAML>=6.0.1",
     "cryptography>=3.4",
-    "appdirs>=1.4.3",
-    "funcy>=1.14",
-    "tqdm>=4.65.0",
     "pywin32>=305; sys_platform == 'win32'",
 ]
-license = {text = "Apache License 2.0"}
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 dynamic = ["version"]
 
 [project.urls]

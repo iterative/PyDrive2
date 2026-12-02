@@ -8,9 +8,10 @@ from urllib.parse import urlsplit
 import fsspec
 import pytest
 
+from pydrive2.auth import AuthError
 from pydrive2.files import ApiRequestError
 from pydrive2.fs import GDriveFileSystem
-from pydrive2.fs.spec import FOLDER_MIME_TYPE
+from pydrive2.fs.spec import FOLDER_MIME_TYPE, GDriveAuthError
 from pydrive2.test.http_mock import error_response, query, response
 
 
@@ -32,8 +33,30 @@ def test_fsspec_discovers_backend_without_eager_import():
     )
 
 
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({"client_json": "{}"}, "client_id and client_secret"),
+        ({"client_json_file_path": "token"}, "client_id and client_secret"),
+        ({"client_id": "id"}, "client_id and client_secret"),
+        (
+            {
+                "use_service_account": True,
+                "client_id": "id",
+                "client_secret": "secret",
+            },
+            "service account needs its key",
+        ),
+    ],
+    ids=["token-only", "token-file-only", "no-secret", "service-no-key"],
+)
+def test_filesystem_names_the_credentials_it_needs(options, expected):
+    with pytest.raises(ValueError, match=expected):
+        GDriveFileSystem("root", **options)
+
+
 def test_filesystem_factory(mock_drive):
-    with pytest.raises(ValueError, match="Specify credentials"):
+    with pytest.raises(ValueError, match="client_id and client_secret"):
         fsspec.filesystem("gdrive")
     drive, requests = mock_drive()
     fs = fsspec.filesystem("gdrive", google_auth=drive.auth)
@@ -200,3 +223,13 @@ def test_trashed_file_id_is_absent_from_metadata(mock_drive):
     assert all(
         "trashed" in query(req)["fields"][0].split(",") for req in metadata
     )
+
+
+def test_filesystem_login_failure_can_be_caught_as_an_auth_error(tmp_path):
+    with pytest.raises(AuthError) as error:
+        GDriveFileSystem(
+            "root",
+            use_service_account=True,
+            client_json_file_path=str(tmp_path / "missing.json"),
+        )
+    assert isinstance(error.value, GDriveAuthError)

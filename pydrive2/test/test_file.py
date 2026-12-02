@@ -1041,7 +1041,7 @@ def test_CopyFileSameFolder(service_auth, temp_file):
     pydrive_retry(file1.Upload)
 
     # copy the file
-    file2 = pydrive_retry(file1.Copy, new_title="copytestfile_copy")
+    file2 = pydrive_retry(file1.Copy, new_name="copytestfile_copy")
 
     assert file2 is not None
 
@@ -1077,7 +1077,7 @@ def test_CopyFileDifferentFolder(service_auth, temp_file):
 
     # copy the file into the new folder
     file2 = pydrive_retry(
-        file1.Copy, target_folder=temp_dir, new_title="copytestfile_copy"
+        file1.Copy, target_folder=temp_dir, new_name="copytestfile_copy"
     )
 
     assert file2 is not None

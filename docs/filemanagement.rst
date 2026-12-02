@@ -90,6 +90,9 @@ with a field mask or use ``fetch_all=True`` to request all available fields.
 
 See the `Drive API v3 file resource`_ for available fields.
 
+Permissions
+-----------
+
 Insert permissions
 __________________
 
@@ -151,7 +154,7 @@ field such as ``mimeType`` in a Drive v3 search. See the
     files = drive.ListFile(query).GetList()
 
 List revisions
-______________
+--------------
 
 Use ``GetRevisions()`` on a file that has been uploaded or opened by ID.
 
