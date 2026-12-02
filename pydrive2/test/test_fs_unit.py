@@ -6,6 +6,7 @@ import ssl
 import tempfile
 import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
+from http.client import IncompleteRead
 from itertools import pairwise
 from threading import Event
 from urllib.parse import urlsplit
@@ -2770,7 +2771,12 @@ def test_copy_creates_missing_directories_and_copies_on_drive(mock_drive):
 
 
 @pytest.mark.parametrize(
-    ("code", "reason"), [(503, "backendError"), (403, "rateLimitExceeded")]
+    ("code", "reason"),
+    [
+        (503, "backendError"),
+        (403, "rateLimitExceeded"),
+        (429, "rateLimitExceeded"),
+    ],
 )
 def test_copy_retries_only_copy_request(mock_drive, code, reason):
     source = {"name": "payload", "id": "source", "mimeType": "text/plain"}
@@ -3582,6 +3588,7 @@ def fail_requests(numbers, failure):
     [
         TimeoutError("The read operation timed out"),
         ConnectionResetError(errno.ECONNRESET, "Connection reset by peer"),
+        IncompleteRead(b"partial", 50),
         ssl.SSLEOFError(8, "EOF occurred in violation of protocol"),
         ServerNotFoundError("Unable to find the server"),
         TransportError("Unable to reach the token endpoint"),
@@ -3631,6 +3638,77 @@ def test_open_repeats_a_first_read_that_timed_out(mock_drive, mocker):
     with filesystem(drive).open("root/note") as stream:
         assert stream.read() == b"data"
     assert len(attempts) == 3
+
+
+TWO_CHUNKS = [
+    ({"status": "206", "content-range": "bytes 0-1/3"}, b"xy"),
+    ({"status": "206", "content-range": "bytes 2-2/3"}, b"z"),
+]
+
+
+def test_get_file_resumes_at_the_chunk_that_timed_out(
+    mock_drive, mocker, tmp_path
+):
+    mocker.patch("time.sleep")
+    attempts, on_request = fail_requests(
+        {3}, TimeoutError("The read operation timed out")
+    )
+    drive, requests = mock_drive(
+        listing(NOTE), *TWO_CHUNKS, on_request=on_request
+    )
+    filesystem(drive).get_file("root/note", tmp_path / "note", block_size=2)
+    assert (tmp_path / "note").read_bytes() == b"xyz"
+    assert len(attempts) == 4
+    assert [request[3]["range"] for request in requests[1:]] == [
+        "bytes=0-1",
+        "bytes=2-3",
+    ]
+
+
+def test_open_resumes_at_the_chunk_that_timed_out(mock_drive, mocker):
+    mocker.patch("time.sleep")
+    attempts, on_request = fail_requests(
+        {3}, TimeoutError("The read operation timed out")
+    )
+    drive, _ = mock_drive(listing(NOTE), *TWO_CHUNKS, on_request=on_request)
+    with filesystem(drive).open("root/note", block_size=2) as stream:
+        assert stream.read() == b"xyz"
+    assert len(attempts) == 4
+
+
+def test_get_file_does_not_download_again_when_the_callback_fails(
+    mock_drive, mocker, tmp_path
+):
+    sleep = mocker.patch("time.sleep")
+
+    def fail(size, value):
+        raise TimeoutError("The progress report timed out")
+
+    drive, requests = mock_drive(listing(NOTE), DOWNLOAD)
+    with pytest.raises(TimeoutError, match="progress report"):
+        filesystem(drive).get_file(
+            "root/note",
+            tmp_path / "note",
+            callback=Callback(hooks={"f": fail}),
+        )
+    assert len(requests) == 2
+    sleep.assert_not_called()
+
+
+def test_rmdir_repeats_an_emptiness_check_that_timed_out(mock_drive, mocker):
+    mocker.patch("time.sleep")
+    attempts, on_request = fail_requests(
+        {2}, TimeoutError("The read operation timed out")
+    )
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        listing(),
+        response({}),
+        on_request=on_request,
+    )
+    filesystem(drive).rmdir("root/dir")
+    assert len(attempts) == 4
+    assert requests[-1][1] == "PATCH"
 
 
 def test_info_of_a_bare_id_repeats_a_read_that_timed_out(mock_drive, mocker):

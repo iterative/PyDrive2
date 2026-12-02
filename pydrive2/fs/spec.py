@@ -15,6 +15,7 @@ import warnings
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from functools import wraps
+from http.client import IncompleteRead
 from itertools import islice, pairwise
 from operator import attrgetter
 from weakref import WeakValueDictionary
@@ -54,6 +55,7 @@ _CONNECTION_RETRIES = 3
 _CONNECTION_ERRORS = (
     TimeoutError,
     ConnectionError,
+    IncompleteRead,
     ssl.SSLError,
     ServerNotFoundError,
     TransportError,
@@ -330,7 +332,7 @@ def _gdrive_retry(func, *, connection_failures=False):
 
         error_code = exc.error.get("code", 0)
         result = False
-        if 500 <= error_code < 600:
+        if error_code == 429 or 500 <= error_code < 600:
             result = True
 
         if error_code == 403:
@@ -1227,29 +1229,28 @@ class GDriveFileSystem(AbstractFileSystem):
                 item_id, lpath, callback=callback, block_size=block_size
             )
 
-    @_gdrive_retry_read
     def _gdrive_get_file(self, item_id, lpath, callback=None, block_size=None):
         param = {"id": item_id}
         # it does not create a file on the remote
         gdrive_file = self.client.CreateFile(param)
 
-        extra_args = {"acknowledge_abuse": self._acknowledge_abuse}
+        options = {"acknowledge_abuse": self._acknowledge_abuse}
         if block_size:
-            extra_args["chunksize"] = block_size
+            options["chunksize"] = block_size
 
-        if callback:
-            reported_size = None
-
-            def cb(value, total):
-                nonlocal reported_size
-                if total is not None and total != reported_size:
-                    callback.set_size(total)
-                    reported_size = total
-                callback.absolute_update(value)
-
-            extra_args["callback"] = cb
-
-        gdrive_file.GetContentFile(lpath, **extra_args)
+        # Each chunk is retried by itself, so a failure resumes the download.
+        stream = _gdrive_retry_read(gdrive_file.GetContentIOBuffer)(**options)
+        reported_size = None
+        with open(lpath, "wb") as fd:
+            for chunk in iter(_gdrive_retry_read(stream.read), None):
+                fd.write(chunk)
+                # Release the response body before the next HTTP request.
+                del chunk
+                if callback:
+                    if stream.size not in (None, reported_size):
+                        callback.set_size(stream.size)
+                        reported_size = stream.size
+                    callback.absolute_update(stream.progress)
 
     def _open(self, path, mode, block_size=None, **kwargs):
         if mode not in {"rb", "wb"}:
@@ -1263,7 +1264,6 @@ class GDriveFileSystem(AbstractFileSystem):
             item_id = self._get_item_id(path)
             return self._gdrive_open_file(item_id, block_size)
 
-    @_gdrive_retry_read
     def _gdrive_open_file(self, item_id, block_size=None):
         param = {"id": item_id}
         # it does not create a file on the remote
@@ -1271,10 +1271,10 @@ class GDriveFileSystem(AbstractFileSystem):
         options = {}
         if block_size not in (None, "default") and block_size > 0:
             options["chunksize"] = block_size
-        fd = gdrive_file.GetContentIOBuffer(
+        fd = _gdrive_retry_read(gdrive_file.GetContentIOBuffer)(
             acknowledge_abuse=self._acknowledge_abuse, **options
         )
-        return IterStream(iter(fd))
+        return IterStream(iter(_gdrive_retry_read(fd.read), None))
 
     def rmdir(self, path):
         """Remove one empty Drive folder, honoring the trash_only setting."""
@@ -1337,7 +1337,8 @@ class GDriveFileSystem(AbstractFileSystem):
                 fields="nextPageToken,incompleteSearch,files(id)",
             )
         )
-        for page in pages:
+        get_page = _gdrive_retry_read(lambda: next(pages, None))
+        for page in iter(get_page, None):
             if page:
                 raise OSError(
                     errno.ENOTEMPTY, os.strerror(errno.ENOTEMPTY), path
