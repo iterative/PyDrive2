@@ -35,6 +35,7 @@ from pydrive2.auth import (
     AuthenticationError,
     GoogleAuth,
     InvalidCredentialsError,
+    RefreshError,
 )
 from pydrive2.drive import GoogleDrive
 from pydrive2.fs import GDriveFileSystem
@@ -222,6 +223,113 @@ def test_refresh_retries_failed_cache_write(tmp_path, mocker, token_endpoint):
     auth.Refresh()
     assert len(token_endpoint) == 1
     assert json.loads(path.read_text())["token"] == "fresh"
+
+
+@pytest.mark.parametrize(
+    ("status", "response", "message"),
+    [
+        pytest.param(
+            "400",
+            json.dumps(
+                {
+                    "error": "invalid_grant",
+                    "error_description": "Token has been revoked.",
+                    "refresh_token": "secret-value",
+                }
+            ),
+            "Access token refresh failed: "
+            "(invalid_grant) Token has been revoked.",
+            id="oauth-error",
+        ),
+        pytest.param(
+            "400",
+            json.dumps(
+                {"error": "invalid_client", "id_token": "secret-value"}
+            ),
+            "Access token refresh failed: (invalid_client)",
+            id="oauth-error-without-description",
+        ),
+        pytest.param(
+            "400",
+            json.dumps(
+                {
+                    "error": "invalid_grant",
+                    "error_description": ["secret-value"],
+                }
+            ),
+            "Access token refresh failed: (invalid_grant)",
+            id="description-that-is-not-text",
+        ),
+        pytest.param(
+            "400",
+            json.dumps({"error": {"token": "secret-value"}}),
+            "Access token refresh failed.",
+            id="error-that-is-not-text",
+        ),
+        pytest.param(
+            "200",
+            json.dumps({"id_token": "secret-value"}),
+            "Access token refresh failed.",
+            id="no-access-token",
+        ),
+        pytest.param(
+            "400",
+            json.dumps({"message": "secret-value"}),
+            "Access token refresh failed.",
+            id="json-without-an-error",
+        ),
+        pytest.param(
+            "403",
+            "<html>secret-value</html>",
+            "Access token refresh failed.",
+            id="not-json",
+        ),
+    ],
+)
+def test_refresh_after_a_failed_token_response_reports_only_its_oauth_error(
+    monkeypatch, status, response, message
+):
+    def request(http, uri, method="GET", body=None, **kwargs):
+        return httplib2.Response({"status": status}), response.encode()
+
+    monkeypatch.setattr(httplib2.Http, "request", request)
+    auth = GoogleAuth(settings_file=None)
+    auth.credentials = Credentials(
+        "old",
+        refresh_token="refresh",
+        client_id="id",
+        client_secret="secret",
+        token_uri=TOKEN_URI,
+    )
+    with pytest.raises(RefreshError) as error:
+        auth.Refresh()
+    assert str(error.value) == message
+
+
+def test_service_auth_after_a_failed_token_response_reports_its_oauth_error(
+    monkeypatch, service_info
+):
+    def request(http, uri, method="GET", body=None, **kwargs):
+        response = {
+            "error": "invalid_grant",
+            "error_description": "Invalid JWT Signature.",
+        }
+        return httplib2.Response({"status": "400"}), json.dumps(
+            response
+        ).encode()
+
+    monkeypatch.setattr(httplib2.Http, "request", request)
+    auth = GoogleAuth(
+        settings={
+            "client_config_backend": "service",
+            "service_config": {"client_json_dict": service_info},
+        }
+    )
+    with pytest.raises(RefreshError) as error:
+        auth.ServiceAuth()
+    assert str(error.value) == (
+        "Access token refresh failed: (invalid_grant) Invalid JWT Signature."
+    )
 
 
 def test_concurrent_login_refreshes_and_saves_once(mocker, token_endpoint):
