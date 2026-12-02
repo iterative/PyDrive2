@@ -7,6 +7,9 @@ and uses Google Drive API v3. Drive file and folder IDs remain valid.
 PyDrive2 no longer installs ``appdirs``, ``funcy`` or ``tqdm``. If your
 project imports one of them, add it to your own dependencies.
 
+The wheel no longer contains the test suite, ``pydrive2.test``. The tests
+are still in the repository and in the source distribution.
+
 Credentials
 -----------
 
