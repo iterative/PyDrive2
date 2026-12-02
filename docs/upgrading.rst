@@ -39,7 +39,8 @@ create the instance, or set a value such as
 The token cache is chosen when the instance is created. To give each
 account its own cache, pass ``save_credentials_file`` or
 ``save_credentials_key`` in ``GoogleAuth(settings=...)`` or in the settings
-file. Changing these on an existing instance has no effect.
+file. Changing these on an existing instance raises ``InvalidConfigError``
+the next time the cache is used.
 
 Drive requests and token refreshes now use a socket timeout of 60 seconds:
 a connection that makes no progress for that long fails. They used to wait
