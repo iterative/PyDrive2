@@ -280,14 +280,69 @@ def test_upload_after_a_metadata_read_sends_the_edits_made_before_it(
     )
 
 
-def test_upload_after_fetch_metadata_on_an_uploaded_file_sends_the_edit(
+def test_upload_after_a_partial_read_sends_only_the_edit(
     service_auth, uploaded_file
 ):
-    uploaded_file["name"] = "renamed before the read"
+    drive = GoogleDrive(service_auth)
+    uploaded_file["description"] = "set before the read"
+    # Someone else renames the file, which this object does not learn.
+    elsewhere = drive.CreateFile(
+        {"id": uploaded_file["id"], "name": "renamed elsewhere"}
+    )
+    pydrive_retry(elsewhere.Upload)
+
     pydrive_retry(uploaded_file.FetchMetadata, fields="permissions")
     pydrive_retry(uploaded_file.Upload)
+
+    assert stored(service_auth, uploaded_file["id"], "name,description") == {
+        "name": "renamed elsewhere",
+        "description": "set before the read",
+    }
+
+
+def test_upload_after_an_edit_is_undone_across_a_read_changes_nothing(
+    service_auth, uploaded_file
+):
+    drive = GoogleDrive(service_auth)
+    name = uploaded_file["name"]
+    uploaded_file["name"] = "renamed before the read"
+    elsewhere = drive.CreateFile(
+        {"id": uploaded_file["id"], "name": "renamed elsewhere"}
+    )
+    pydrive_retry(elsewhere.Upload)
+
+    pydrive_retry(uploaded_file.FetchMetadata, fields="mimeType")
+    uploaded_file["name"] = name
+    pydrive_retry(uploaded_file.Upload)
+
     assert stored(service_auth, uploaded_file["id"], "name") == {
-        "name": "renamed before the read"
+        "name": "renamed elsewhere"
+    }
+
+
+@pytest.fixture
+def new_folder(service_auth, request):
+    folder = GoogleDrive(service_auth).CreateFile(
+        {
+            "name": test_util.CreateRandomFileName(),
+            "mimeType": "application/vnd.google-apps.folder",
+        }
+    )
+    pydrive_retry(folder.Upload)
+    request.addfinalizer(lambda: pydrive_retry(folder.Delete))
+    return folder
+
+
+# new_folder comes first, so that the file in it is deleted before it.
+def test_move_after_a_partial_read_puts_the_file_in_the_new_folder(
+    service_auth, new_folder, uploaded_file
+):
+    uploaded_file["parents"] = [new_folder["id"]]
+    pydrive_retry(uploaded_file.FetchMetadata, fields="mimeType")
+    pydrive_retry(uploaded_file.Upload)
+
+    assert stored(service_auth, uploaded_file["id"], "parents") == {
+        "parents": [new_folder["id"]]
     }
 
 

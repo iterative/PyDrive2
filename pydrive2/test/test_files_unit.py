@@ -125,67 +125,6 @@ def test_upload_updates_listed_file_with_id(mock_drive):
     assert json.loads(update[2]) == {"name": "renamed"}
 
 
-LISTED_FILE = {
-    "id": "A",
-    "name": "original",
-    "description": "kept",
-    "parents": ["P"],
-}
-
-
-@pytest.mark.parametrize(
-    "read",
-    [{"mimeType": "text/plain"}, {"mimeType": "text/plain", "name": "theirs"}],
-    ids=["read-omits-the-edited-field", "read-returns-the-edited-field"],
-)
-def test_upload_after_a_partial_read_sends_only_the_edit(mock_drive, read):
-    drive, requests = mock_drive(
-        response({"files": [LISTED_FILE]}),
-        response(read),
-        response({"id": "A"}),
-    )
-    (file,) = drive.ListFile().GetList()
-    file["name"] = "renamed"
-    file.FetchMetadata(fields="mimeType,name")
-    file.Upload()
-    update = requests[-1]
-    assert urlsplit(update[0]).path == "/drive/v3/files/A"
-    assert json.loads(update[2]) == {"name": "renamed"}
-
-
-def test_move_after_a_partial_read_uses_the_parent_it_already_knows(
-    mock_drive,
-):
-    drive, requests = mock_drive(
-        response({"files": [LISTED_FILE]}),
-        response({"mimeType": "text/plain"}),
-        response({"id": "A"}),
-    )
-    (file,) = drive.ListFile().GetList()
-    file["parents"] = ["Q"]
-    file.FetchMetadata(fields="mimeType")
-    file.Upload()
-    _, _, move = requests
-    assert query(move)["removeParents"] == ["P"]
-    assert query(move)["addParents"] == ["Q"]
-
-
-def test_upload_after_an_edit_is_undone_across_a_read_sends_no_change(
-    mock_drive,
-):
-    drive, requests = mock_drive(
-        response({"files": [LISTED_FILE]}),
-        response({"mimeType": "text/plain"}),
-        response({"id": "A"}),
-    )
-    (file,) = drive.ListFile().GetList()
-    file["name"] = "renamed"
-    file.FetchMetadata(fields="mimeType")
-    file["name"] = "original"
-    file.Upload()
-    assert json.loads(requests[-1][2]) == {}
-
-
 def test_move_fetches_current_parent_after_projected_update(mock_drive):
     drive, requests = mock_drive(
         response({"parents": ["A"]}),
