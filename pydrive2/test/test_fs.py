@@ -734,3 +734,96 @@ def test_cp_file_of_a_shortcut_after_the_answer_was_lost_leaves_one_copy(
     fs.cp_file(f"root/{workspace_files}-link", remote_dir + "/copy")
     assert len(lost) == 1
     assert items_below(fs_factory()[0], remote_dir) == ["copy"]
+
+
+@pytest.fixture
+def files_in_base(service_auth, fs_factory, base_remote_dir):
+    """Create files under the base folder with the core API; return IDs."""
+    _, base = fs_factory()
+    drive = GoogleDrive(service_auth)
+
+    def create(name, content):
+        file = drive.CreateFile({"name": name, "parents": [base["id"]]})
+        file.SetContentString(content)
+        pydrive_retry(file.Upload)
+        return file["id"]
+
+    return create
+
+
+def content_on_drive(service_auth, file_id):
+    file = GoogleDrive(service_auth).CreateFile({"id": file_id})
+    return b"".join(pydrive_retry(file.GetContentIOBuffer))
+
+
+def pipe(fs, path, data, tmp_path):
+    fs.pipe_file(path, data)
+
+
+def put(fs, path, data, tmp_path):
+    source = tmp_path / "source"
+    source.write_bytes(data)
+    fs.put_file(str(source), path)
+
+
+def write_through_open(fs, path, data, tmp_path):
+    with fs.open(path, "wb") as stream:
+        stream.write(data)
+
+
+@pytest.mark.parametrize(
+    ("write", "data"),
+    [
+        (pipe, b"new"),
+        (write_through_open, b"new"),
+        # Larger than one request, so the upload is resumable.
+        (put, os.urandom(2 * 1024 * 1024)),
+    ],
+    ids=["pipe_file", "open", "put_file-2MiB"],
+)
+def test_write_to_a_file_path_replaces_the_content_and_keeps_the_file(
+    service_auth,
+    fs,
+    fs_factory,
+    base_remote_dir,
+    files_in_base,
+    tmp_path,
+    write,
+    data,
+):
+    name = uuid.uuid4().hex
+    path = f"{base_remote_dir}/{name}"
+    file_id = files_in_base(name, "old")
+
+    write(fs, path, data, tmp_path)
+
+    assert content_on_drive(service_auth, file_id) == data
+    listed = fs_factory()[0].ls(base_remote_dir)
+    assert listed.count(path) == 1
+
+
+def test_write_to_a_path_two_files_share_replaces_the_one_reads_return(
+    service_auth, fs, fs_factory, base_remote_dir, files_in_base
+):
+    name = uuid.uuid4().hex
+    path = f"{base_remote_dir}/{name}"
+    files = {
+        files_in_base(name, "one"): b"one",
+        files_in_base(name, "two"): b"two",
+    }
+    read_id, other_id = sorted(files)
+
+    fs.pipe_file(path, b"new")
+
+    assert fs_factory()[0].cat_file(path) == b"new"
+    assert content_on_drive(service_auth, read_id) == b"new"
+    assert content_on_drive(service_auth, other_id) == files[other_id]
+
+
+def test_write_to_a_folder_path_raises_and_creates_no_file(
+    fs, fs_factory, remote_dir
+):
+    fs.makedirs(remote_dir + "/dir")
+    with pytest.raises(IsADirectoryError):
+        fs.pipe_file(remote_dir + "/dir", b"data")
+    assert fs_factory()[0].ls(remote_dir) == [remote_dir + "/dir/"]

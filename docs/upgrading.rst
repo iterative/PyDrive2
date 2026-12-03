@@ -65,6 +65,11 @@ Filesystem directories
 Both raise ``FileExistsError`` if the folder already exists. Use
 ``fs.makedirs(path, exist_ok=True)`` when repeating a setup step.
 
+Writing to the path of an existing file, with ``pipe_file()``,
+``put_file()`` or ``open(path, "wb")``, now replaces that file's content.
+It used to add a second file with the same name. Writing to the path of a
+folder raises ``IsADirectoryError``.
+
 The :doc:`fsspec filesystem <fsspec>` now caches folders returned by
 ``ls()``. Later calls such as ``exists("root/data")`` can reuse those IDs.
 If another client moves or removes a folder, list its parent again or
