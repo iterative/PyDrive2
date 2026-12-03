@@ -58,6 +58,14 @@ the granted scopes alongside the token. Drive checks emptiness and performs the
 removal in separate requests, so coordinate concurrent writers when using
 this operation.
 
+``fs.rm(path)`` and ``fs.rm_file(path)`` remove a folder the same way: only
+when it is empty. ``fs.rm(path, recursive=True)`` removes a folder and
+everything in it with one request, moving it to the trash or deleting it
+for good as ``trash_only`` says. It first lists the folder's contents and
+raises ``PermissionError``, removing nothing, if this account cannot remove
+some of them, such as files that other people own. A Drive root cannot be
+removed.
+
 One root per filesystem
 -----------------------
 

@@ -1503,10 +1503,96 @@ class GDriveFileSystem(AbstractFileSystem):
                 path,
             )
 
-    def rm_file(self, path):
-        item_id, known_folder = self._lookup_item(path)
+    def rm(self, path, recursive=False, maxdepth=None):
+        """Remove files, and with recursive=True whole folders.
+
+        A folder is removed with one request, after a listing checks that
+        this account can remove everything in it.
+        """
+        if not recursive or maxdepth is not None:
+            super().rm(path, recursive=recursive, maxdepth=maxdepth)
+            return
+        removed: list[str] = []
+        # A folder sorts before what is in it, which goes with the folder.
+        for item in sorted(self.expand_path(path)):
+            if any(item.startswith(folder + "/") for folder in removed):
+                continue
+            self._refuse_root_alias(item)
+            item_id, is_folder = self._lookup_item(item)
+            if is_folder:
+                self._remove_folder(item_id, item)
+                removed.append(item.rstrip("/"))
+            else:
+                self._gdrive_delete_file(item_id)
+                self._invalidate_folder(item_id, item, known_folder=False)
+
+    def _refuse_root_alias(self, path):
+        root, base = self._split_mounted_path(path)
+        if not base and root in _ROOT_ALIASES:
+            raise PermissionError(
+                errno.EPERM, "Cannot remove a Drive root", path
+            )
+
+    def _remove_folder(self, item_id, path):
+        capability = "canTrash" if self._trash_only else "canDelete"
+        action = "moved to the trash" if self._trash_only else "deleted"
+        folder = self.client.CreateFile({"id": item_id})
+        with _translate_not_found(path):
+            _gdrive_retry_repeatable(folder.FetchMetadata)(
+                fields=f"driveId,capabilities/{capability}"
+            )
+        if folder.get("driveId") == item_id:
+            raise PermissionError(
+                errno.EPERM, "Cannot remove a Drive root", path
+            )
+        if not folder.get("capabilities", {}).get(capability):
+            raise PermissionError(
+                errno.EACCES, f"This account cannot have it {action}", path
+            )
+        stays = self._items_that_would_stay(item_id, path, capability)
+        if stays:
+            raise PermissionError(
+                errno.EACCES,
+                f"Nothing was removed: {len(stays)} item(s) in the folder "
+                f"cannot be {action} by this account, such as {stays[0]}",
+                path,
+            )
         self._gdrive_delete_file(item_id)
-        self._invalidate_folder(item_id, path, known_folder=known_folder)
+        self._invalidate_folder(item_id, path, known_folder=True)
+
+    def _items_that_would_stay(self, folder_id, path, capability):
+        """Paths below a folder that removing the folder would not remove."""
+        fields = (
+            "nextPageToken,incompleteSearch,"
+            f"files(id,name,mimeType,parents,capabilities/{capability})"
+        )
+        stays = []
+        frontier = {folder_id: path.rstrip("/")}
+        visited = set(frontier)
+        while frontier:
+            batch = dict(islice(frontier.items(), _MAX_QUERY_TERMS))
+            for parent in batch:
+                del frontier[parent]
+            for item in self._query_children(batch, fields=fields):
+                parents = [p for p in item.get("parents", ()) if p in batch]
+                parent_path = batch[parents[0]] if parents else path
+                item_path = posixpath.join(parent_path, item["name"])
+                if not item.get("capabilities", {}).get(capability):
+                    stays.append(item_path)
+                is_folder = item["mimeType"] == FOLDER_MIME_TYPE
+                if is_folder and item["id"] not in visited:
+                    visited.add(item["id"])
+                    frontier[item["id"]] = item_path
+        return stays
+
+    def rm_file(self, path):
+        self._refuse_root_alias(path)
+        item_id, is_folder = self._lookup_item(path)
+        # Like rmdir, a folder is removed only when it is empty.
+        self._gdrive_delete_file(
+            item_id, empty_directory=path if is_folder else None
+        )
+        self._invalidate_folder(item_id, path, known_folder=is_folder)
 
     def _gdrive_delete_file(self, item_id, *, empty_directory=None):
         attempts = count()
