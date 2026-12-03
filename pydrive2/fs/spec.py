@@ -1411,13 +1411,51 @@ class GDriveFileSystem(AbstractFileSystem):
         param = {"id": item_id}
         # it does not create a file on the remote
         gdrive_file = self.client.CreateFile(param)
-        options = {}
+        # Each read() asks Drive for one block, so a short read stays short.
+        options = {"chunksize": self.blocksize}
         if block_size not in (None, "default") and block_size > 0:
             options["chunksize"] = block_size
         fd = _gdrive_retry_repeatable(gdrive_file.GetContentIOBuffer)(
             acknowledge_abuse=self._acknowledge_abuse, **options
         )
         return IterStream(iter(_gdrive_retry_repeatable(fd.read), None))
+
+    def cat_file(self, path, start=None, end=None, **kwargs):
+        """Return the file's bytes, or bytes start to end, as a slice would.
+
+        A range is read with one request that asks Drive for those bytes.
+        """
+        if start is None and end is None:
+            return super().cat_file(path, **kwargs)
+        start = start or 0
+        if end is not None and (start < 0 or end < 0):
+            size = self.info(path)["size"]
+            if size is None:  # A Google Workspace file has no size.
+                return super().cat_file(path)[start:end]
+            start, end, _ = slice(start, end).indices(size)
+        if end is not None and end <= start:
+            return b""
+        with _translate_not_found(path):
+            item_id = self._get_item_id(path)
+        file = self.client.CreateFile({"id": item_id})
+        read = _gdrive_retry_repeatable(file._GetContentRange)
+        try:
+            return read(
+                start,
+                None if end is None else end - 1,
+                acknowledge_abuse=self._acknowledge_abuse,
+            )
+        except ApiRequestError as error:
+            if error.GetField("reason") != "fileNotDownloadable":
+                raise
+        # Drive exports a Google Workspace file only as a whole.
+        return super().cat_file(path)[start:end]
+
+    def head(self, path, size=1024):
+        return self.cat_file(path, 0, size)
+
+    def tail(self, path, size=1024):
+        return self.cat_file(path, -size)
 
     def rmdir(self, path):
         """Remove one empty Drive folder, honoring the trash_only setting."""

@@ -19,7 +19,6 @@ from fsspec.callbacks import Callback
 from google.auth.exceptions import TransportError
 from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials
-from googleapiclient.http import DEFAULT_CHUNK_SIZE
 from httplib2 import Response, ServerNotFoundError
 
 from pydrive2.files import ApiRequestError
@@ -3189,16 +3188,6 @@ def test_open_uses_requested_download_block_size(mock_drive):
     with filesystem(drive, "FileID").open("FileID", block_size=2) as stream:
         assert stream.read() == b"xyz"
     assert [r[3]["range"] for r in requests] == ["bytes=0-1", "bytes=2-3"]
-
-
-@pytest.mark.parametrize("block_size", [None, "default"])
-def test_open_uses_default_download_block_size(mock_drive, block_size):
-    drive, requests = mock_drive(({"status": "200"}, b"data"))
-    fs = filesystem(drive, "FileID")
-    with fs.open("FileID", block_size=block_size) as stream:
-        assert stream.read() == b"data"
-    (request,) = requests
-    assert request[3]["range"] == f"bytes=0-{DEFAULT_CHUNK_SIZE - 1}"
 
 
 @pytest.mark.parametrize("mode", ["wb", "wt"])

@@ -555,6 +555,32 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
         return open_stream(request, export_type)
 
     @LoadAuth
+    def _GetContentRange(self, first, last=None, acknowledge_abuse=False):
+        """Bytes first to last of the content, both included, in one request.
+
+        As in an HTTP range, last=None reads to the end, and a negative first
+        with last=None reads the last -first bytes. Google Workspace files
+        cannot be read this way: Drive answers 403 fileNotDownloadable.
+        """
+        request = self.auth.service.files().get_media(
+            fileId=self._FileId(),
+            acknowledgeAbuse=acknowledge_abuse,
+            supportsAllDrives=True,
+        )
+        if first < 0:
+            request.headers["Range"] = f"bytes={first}"
+        else:
+            end = "" if last is None else last
+            request.headers["Range"] = f"bytes={first}-{end}"
+        try:
+            return self._Execute(request)
+        except ApiRequestError as error:
+            # The range starts past the end, as for any range of an empty file.
+            if error.error.get("code") == 416:
+                return b""
+            raise
+
+    @LoadAuth
     def FetchMetadata(self, fields=None, fetch_all=False):
         """Download file's metadata from id using Files.get().
 
