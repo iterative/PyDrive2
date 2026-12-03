@@ -69,24 +69,25 @@ def test_fs_oauth():
     )
 
 
-def test_fs_service_json_file(base_remote_dir, tmp_path):
-    creds = auth_test_settings("default.yaml", tmp_path)["service_config"][
-        "client_json_file_path"
-    ]
-    GDriveFileSystem(
+def test_fs_service_json_file(base_remote_dir):
+    creds = "credentials/fs.dat"
+    setup_credentials(creds)
+    fs = GDriveFileSystem(
         base_remote_dir,
         use_service_account=True,
         client_json_file_path=creds,
     )
+    assert fs.exists(base_remote_dir)
 
 
 def test_fs_service_json(base_remote_dir):
     creds = os.environ[GDRIVE_USER_CREDENTIALS_DATA]
-    GDriveFileSystem(
+    fs = GDriveFileSystem(
         base_remote_dir,
         use_service_account=True,
         client_json=creds,
     )
+    assert fs.exists(base_remote_dir)
 
 
 def test_info(fs, remote_dir):

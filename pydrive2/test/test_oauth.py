@@ -3,9 +3,12 @@ import os
 import re
 
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.serialization import pkcs12
 from google.oauth2.credentials import Credentials
 
 from pydrive2.auth import AuthenticationError, GoogleAuth
+from pydrive2.drive import GoogleDrive
 from pydrive2.test.test_util import (
     GDRIVE_USER_CREDENTIALS_DATA,
     auth_test_settings,
@@ -68,17 +71,6 @@ def test_05_ConfigFromSettingsWithoutOauthScope(tmp_path):
     assert not ga.access_token_expired
 
 
-@pytest.mark.drive
-def test_08_ServiceAuthFromJsonFileNoCredentialsSaving(tmp_path):
-    # Test that no credentials are saved and API is still functional
-    # We are testing that there are no exceptions at least
-    ga = GoogleAuth(
-        settings=auth_test_settings("test_oauth_test_08.yaml", tmp_path)
-    )
-    assert not ga.settings["save_credentials"]
-    ga.ServiceAuth()
-
-
 def test_09_SaveLoadCredentialsUsesDefaultStorage(mocker, tmp_path):
     # Regression for #163: use the same storage lock for loads and saves.
     auth = GoogleAuth(
@@ -102,38 +94,75 @@ def test_09_SaveLoadCredentialsUsesDefaultStorage(mocker, tmp_path):
     load.assert_called_once_with()
 
 
-@pytest.mark.drive
-def test_11_ServiceAuthFromJsonNoCredentialsSaving():
-    client_json = os.environ[GDRIVE_USER_CREDENTIALS_DATA]
-    settings = {
-        "client_config_backend": "service",
-        "service_config": {
-            "client_json": client_json,
-        },
-        "oauth_scope": ["https://www.googleapis.com/auth/drive"],
+def key_info():
+    return json.loads(os.environ[GDRIVE_USER_CREDENTIALS_DATA])
+
+
+def pkcs12_settings(tmp_path):
+    """The CI key as the PKCS12 file the Google Cloud console also offers."""
+    info = key_info()
+    key = serialization.load_pem_private_key(
+        info["private_key"].encode(), password=None
+    )
+    path = tmp_path / "key.p12"
+    path.write_bytes(
+        pkcs12.serialize_key_and_certificates(
+            None,
+            key,
+            None,
+            None,
+            serialization.BestAvailableEncryption(b"notasecret"),
+        )
+    )
+    return {
+        "client_pkcs12_file_path": str(path),
+        "client_service_email": info["client_email"],
     }
-    # Test that no credentials are saved and API is still functional
-    # We are testing that there are no exceptions at least
-    ga = GoogleAuth(settings=settings)
-    assert not ga.settings["save_credentials"]
-    ga.ServiceAuth()
+
+
+def service_login(service_config):
+    return GoogleAuth(
+        settings={
+            "client_config_backend": "service",
+            "service_config": service_config,
+        }
+    )
 
 
 @pytest.mark.drive
-def test_12_ServiceAuthFromJsonDictNoCredentialsSaving():
-    client_json_dict = json.loads(os.environ[GDRIVE_USER_CREDENTIALS_DATA])
-    settings = {
-        "client_config_backend": "service",
-        "service_config": {
-            "client_json_dict": client_json_dict,
-        },
-        "oauth_scope": ["https://www.googleapis.com/auth/drive"],
-    }
-    # Test that no credentials are saved and API is still functional
-    # We are testing that there are no exceptions at least
-    ga = GoogleAuth(settings=settings)
-    assert not ga.settings["save_credentials"]
-    ga.ServiceAuth()
+@pytest.mark.parametrize(
+    "login",
+    [
+        pytest.param(
+            lambda tmp_path: GoogleAuth(
+                settings_file_path("test_oauth_test_08.yaml")
+            ),
+            id="json-file-from-settings-file",
+        ),
+        pytest.param(
+            lambda tmp_path: service_login(
+                {"client_json": json.dumps(key_info())}
+            ),
+            id="json-string",
+        ),
+        pytest.param(
+            lambda tmp_path: service_login({"client_json_dict": key_info()}),
+            id="json-dict",
+        ),
+        pytest.param(
+            lambda tmp_path: service_login(pkcs12_settings(tmp_path)),
+            id="pkcs12-file",
+        ),
+    ],
+)
+def test_service_auth_with_each_key_form_signs_in_and_reads_drive(
+    tmp_path, login
+):
+    auth = login(tmp_path)
+    assert not auth.settings["save_credentials"]
+    auth.ServiceAuth()
+    about = GoogleDrive(auth).GetAbout(fields="user")
+    assert about["user"]["emailAddress"] == key_info()["client_email"]
 
 
 def test_13_LocalWebServerAuthNonInterativeRaises(monkeypatch):
