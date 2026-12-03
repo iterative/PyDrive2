@@ -2,6 +2,7 @@ import errno
 import os
 import posixpath
 import secrets
+import time
 import uuid
 from concurrent import futures
 from io import StringIO
@@ -813,8 +814,18 @@ def test_rm_recursive_removes_a_folder_tree_with_one_write(
     assert len(writes) == 1
     assert len(sent_requests) <= 5
     assert not GDriveFileSystem("root", service_auth).exists(path)
+    # Drive removes what is in a folder in the background.
     for file_id in ids.values():
-        assert state_on_drive(service_auth, file_id) == removed_file
+        assert state_once_settled(service_auth, file_id) == removed_file
+
+
+def state_once_settled(service_auth, file_id, timeout=180):
+    deadline = time.monotonic() + timeout
+    while True:
+        state = state_on_drive(service_auth, file_id)
+        if state != "is in place" or time.monotonic() > deadline:
+            return state
+        time.sleep(5)
 
 
 def state_on_drive(service_auth, file_id):
