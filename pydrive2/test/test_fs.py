@@ -588,14 +588,18 @@ def move_to_another_folder(fs, path):
     fs.mv(path + "/source", path + "/sub/new")
 
 
+CREATE_FOLDER = pytest.param(
+    "POST",
+    "/drive/v3/files",
+    lambda fs, path: fs.makedirs(path + "/new"),
+    ["new", "source"],
+    id="create folder",
+)
+MOVE = pytest.param(
+    "PATCH", "", move_to_another_folder, ["sub", "sub/new"], id="move"
+)
 WRITES = [
-    pytest.param(
-        "POST",
-        "/drive/v3/files",
-        lambda fs, path: fs.makedirs(path + "/new"),
-        ["new", "source"],
-        id="create folder",
-    ),
+    CREATE_FOLDER,
     pytest.param(
         "POST",
         "/upload/drive/v3/files",
@@ -617,13 +621,7 @@ WRITES = [
         ["new"],
         id="rename",
     ),
-    pytest.param(
-        "PATCH",
-        "",
-        move_to_another_folder,
-        ["sub", "sub/new"],
-        id="move",
-    ),
+    MOVE,
     pytest.param(
         "PATCH",
         "",
@@ -645,7 +643,10 @@ def test_write_after_drive_did_it_and_the_answer_was_lost_leaves_one_result(
     assert items_below(fs_factory()[0], remote_dir) == left
 
 
-@pytest.mark.parametrize(("method", "path_end", "write", "left"), WRITES)
+# One write that Drive refuses to do twice, and one that it does again.
+@pytest.mark.parametrize(
+    ("method", "path_end", "write", "left"), [CREATE_FOLDER, MOVE]
+)
 def test_write_whose_answers_keep_getting_lost_stops_with_one_result(
     fs,
     fs_factory,

@@ -60,7 +60,11 @@ class GoogleDrive(ApiAttributeMixin):
         request = self.auth.service.files().generateIds(
             count=count, space=space, type=kind
         )
+        return self._Execute(request)["ids"]
+
+    def _Execute(self, request):
         try:
-            return request.execute(http=self.auth.thread_local.http)["ids"]
+            # Threads share this object, so self.http may be another thread's.
+            return request.execute(http=self.auth.thread_local.http)
         except errors.HttpError as error:
             raise ApiRequestError(error) from error
