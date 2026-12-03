@@ -66,10 +66,14 @@ ID or root alias in a single ``fsspec.open_files`` call. Sibling URLs reuse
 the filesystem and its directory ID cache. Reads by file ID skip name
 lookups. Reads are sequential. To create a file, use a folder ID or root
 alias followed by a filename. Writing to the path of an existing file
-replaces its content and keeps the file, with its ID and sharing. When
-several files share the name, the write replaces the one that reads
-return. Writing to the path of a folder raises ``IsADirectoryError``. All
-reads require credentials, including files shared by link.
+replaces its content and keeps the file, with its ID, type and sharing.
+When several files share the path, the write replaces the one that reads
+return. Writing to the path of a folder raises ``IsADirectoryError``, and
+to the path of a Google Docs file or a shortcut ``PermissionError``.
+Threads that write one path through the same filesystem instance take
+turns. Other instances and other clients do not wait, so two of them can
+still create two files with the same name. All reads require credentials,
+including files shared by link.
 
 Listings
 --------

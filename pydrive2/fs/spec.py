@@ -49,6 +49,8 @@ _INFO_FIELDS = "mimeType,size,md5Checksum"
 _LIST_FIELDS = (
     f"nextPageToken,incompleteSearch,files(id,name,parents,{_INFO_FIELDS})"
 )
+# Folders, Google Docs, Sheets and the like, and shortcuts.
+_WORKSPACE_TYPE_PREFIX = "application/vnd.google-apps."
 _NAME_FIELDS = "nextPageToken,incompleteSearch,files(id,name,parents,mimeType)"
 _MAX_QUERY_TERMS = 50
 _CONNECTION_RETRIES = 3
@@ -85,7 +87,7 @@ class _ListedChild:
     id: str
     parent: str | None
     name: str
-    is_folder: bool
+    mime_type: str
     ambiguous: bool
     size: int | None
     checksum: str | None
@@ -97,11 +99,16 @@ class _ListedChild:
             id=item["id"],
             parent=parent,
             name=item["name"],
-            is_folder=item["mimeType"] == FOLDER_MIME_TYPE,
+            # Listed items share a few types, so they share the strings.
+            mime_type=sys.intern(item["mimeType"]),
             ambiguous=len(item.get("parents", ())) > 1,
             size=int(size) if size is not None else None,
             checksum=item.get("md5Checksum"),
         )
+
+    @property
+    def is_folder(self):
+        return self.mime_type == FOLDER_MIME_TYPE
 
     def entry(self, name, detail=True):
         if not detail:
@@ -1229,35 +1236,57 @@ class GDriveFileSystem(AbstractFileSystem):
 
     def upload_fobj(self, stream, rpath, callback=None, **kwargs):
         """Write a file. A file already at the path gets the new content."""
+        _, base = self._split_mounted_path(rpath)
         parent, name = self._split_file_path(rpath)
-        parent_id = self._get_item_id(parent, create=True)
-        existing = self._file_to_replace(rpath, parent_id, name)
+        _, parent_base = self._split_mounted_path(parent)
+        resolver = self._resolver()
+        parents = (
+            resolver.directory(parent_base, create=True).folders
+            if parent_base
+            else [self.root]
+        )
+        parent_id = min(parents)
         if callback:
             stream = _ReadProgress(stream, callback.relative_update)
-        with _unwrap_not_retried():
-            if existing is None:
-                item = self._gdrive_upload_fobj(name, parent_id, stream)
-            else:
-                item = self._gdrive_replace_content(existing, stream)
-        self._dirs.file_added(parent_id, name)
-        return item
+        # Threads of this filesystem that write the same path take turns.
+        with self._creation_lock(parent_id, name):
+            existing = self._file_to_replace(
+                resolver, rpath, base, parents, name
+            )
+            with _unwrap_not_retried():
+                if existing is None:
+                    item = self._gdrive_upload_fobj(name, parent_id, stream)
+                    self._dirs.file_added(parent_id, name)
+                    return item
+                with _translate_not_found(rpath):
+                    return self._gdrive_replace_content(existing, stream)
 
-    def _file_to_replace(self, path, parent_id, name):
-        """The ID of the file a write to the path replaces, if there is one."""
-        _, base = self._split_mounted_path(path)
-        match, _ = self._resolver().child(
-            [parent_id], base, name, folders_only=False
-        )
+    def _file_to_replace(self, resolver, path, base, parents, name):
+        """The file a write to the path replaces, as reads find it."""
+        match, _ = resolver.child(parents, base, name, folders_only=False)
         if match.folders:
             raise IsADirectoryError(
                 errno.EISDIR, os.strerror(errno.EISDIR), path
             )
+        if not match.files:
+            return None
         # Reads of a name that several files share use the lowest ID.
-        return min((file.id for file in match.files), default=None)
+        existing = min(match.files, key=attrgetter("id"))
+        if existing.mime_type.startswith(_WORKSPACE_TYPE_PREFIX):
+            raise PermissionError(
+                errno.EPERM,
+                "Drive cannot replace a Google Workspace file or a "
+                "shortcut with bytes",
+                path,
+            )
+        return existing
 
-    def _gdrive_replace_content(self, file_id, stream):
+    def _gdrive_replace_content(self, existing, stream):
         def send():
-            item = self.client.CreateFile({"id": file_id})
+            # Without the type, Drive sets it from the uploaded content.
+            item = self.client.CreateFile(
+                {"id": existing.id, "mimeType": existing.mime_type}
+            )
             item.content = stream
             item.Upload()
             return item

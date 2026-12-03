@@ -7,6 +7,7 @@ import re
 import ssl
 import sys
 import tempfile
+import time
 import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
 from http.client import IncompleteRead
@@ -2225,46 +2226,87 @@ def test_rmdir_checks_emptiness_again_after_transient_failure(mock_drive):
     assert [r[1] for r in requests] == ["GET", "GET", "DELETE", "GET"]
 
 
-def test_upload_while_mkdir_is_waiting_for_drive_keeps_both_matches(
-    mock_drive,
-):
-    started, release = Event(), Event()
+def reporting(http, on_request):
+    """A mock connection that reports each request before answering it."""
+    http.on_request = on_request
+    return http
 
-    def pause_create(request):
-        if request[1] == "POST":
+
+def run_while_paused(first, second, pause_method):
+    """Start second while first waits for Drive's answer to pause_method.
+
+    Return the methods second sent before first was answered.
+    """
+    started, release = Event(), Event()
+    early = []
+
+    def pause(request):
+        if request[1] == pause_method:
             started.set()
             assert release.wait(5)
 
-    directory = folder("item", "Z")
-    file = {"id": "A", "name": "item", "mimeType": "text/plain"}
-    creator, _ = mock_drive(
-        listing(), response(directory), on_request=pause_create
-    )
-    drive, requests = mock_drive(
-        listing(),  # The folder has not been created yet.
-        response(file),
-        listing(file, directory),
-        ({"status": "200", "content-length": "1"}, b"x"),
-    )
-    fs = filesystem(drive)
-    http = creator.auth.thread_local.http
+    def record(request):
+        if not release.is_set():
+            early.append(request[1])
 
-    def create():
-        drive.auth.thread_local.http = http
-        fs.mkdir("root/item")
-
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        pending = pool.submit(create)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = pool.submit(first, pause)
         try:
             assert started.wait(5)
-            fs.touch("root/item")
+            later = pool.submit(second, record)
+            # Give the second thread time to send a request if it can.
+            time.sleep(0.2)
         finally:
             release.set()
         pending.result(timeout=5)
+        return early, later
 
-    with fs.open("root/item", "rb") as stream:
-        assert stream.read() == b"x"
-    assert urlsplit(requests[-1][0]).path.endswith("/files/A")
+
+def test_write_waits_for_mkdir_of_the_same_name_and_raises_is_a_directory_error(
+    mock_drive,
+):
+    creator, _ = mock_drive(listing(), response(folder("item", "Z")))
+    writer, _ = mock_drive()
+    fs = filesystem(creator)
+    threads = creator.auth.thread_local
+    creator_http = creator.auth.thread_local.http
+    writer_http = writer.auth.thread_local.http
+
+    def make_folder(on_request):
+        threads.http = reporting(creator_http, on_request)
+        fs.mkdir("root/item")
+
+    def write(on_request):
+        threads.http = reporting(writer_http, on_request)
+        fs.touch("root/item")
+
+    early, later = run_while_paused(make_folder, write, "POST")
+    assert early == []
+    with pytest.raises(IsADirectoryError):
+        later.result(timeout=5)
+
+
+def test_two_threads_writing_one_new_path_create_one_file(mock_drive):
+    file = {"id": "A", "name": "new", "mimeType": "text/plain"}
+    first, _ = mock_drive(listing(), response(file))
+    second, second_requests = mock_drive(listing(file), response(file))
+    fs = filesystem(first)
+    threads = first.auth.thread_local
+    first_http = first.auth.thread_local.http
+    second_http = second.auth.thread_local.http
+
+    def write_first(on_request):
+        threads.http = reporting(first_http, on_request)
+        fs.pipe_file("root/new", b"one")
+
+    def write_second(on_request):
+        threads.http = reporting(second_http, on_request)
+        fs.pipe_file("root/new", b"two")
+
+    early, later = run_while_paused(write_first, write_second, "POST")
+    later.result(timeout=5)
+    assert early == []
+    assert [r[1] for r in second_requests] == ["GET", "PATCH"]
 
 
 def overlap_requests(

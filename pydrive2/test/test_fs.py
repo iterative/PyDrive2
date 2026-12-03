@@ -893,24 +893,42 @@ def test_cp_file_of_a_shortcut_after_the_answer_was_lost_leaves_one_copy(
     assert items_below(fs_factory()[0], remote_dir) == ["copy"]
 
 
-@pytest.fixture
-def files_in_base(service_auth, fs_factory, base_remote_dir):
-    """Create files under the base folder with the core API; return IDs."""
-    _, base = fs_factory()
-    drive = GoogleDrive(service_auth)
-
-    def create(name, content):
-        file = drive.CreateFile({"name": name, "parents": [base["id"]]})
+def create_on_drive(service_auth, parent_id, name, content=None, **extra):
+    """Create a file, or a folder without content, as another client would."""
+    metadata = {"name": name, "parents": [parent_id], **extra}
+    if content is None:
+        metadata["mimeType"] = FOLDER_MIME_TYPE
+    file = GoogleDrive(service_auth).CreateFile(metadata)
+    if content is not None:
         file.SetContentString(content)
-        pydrive_retry(file.Upload)
-        return file["id"]
+    pydrive_retry(file.Upload)
+    return file["id"]
 
-    return create
+
+@pytest.fixture
+def remote_dir_id(service_auth, fs_factory, remote_dir):
+    """Create remote_dir with the core API and return its ID."""
+    _, base = fs_factory()
+    return create_on_drive(
+        service_auth, base["id"], posixpath.basename(remote_dir)
+    )
 
 
 def content_on_drive(service_auth, file_id):
     file = GoogleDrive(service_auth).CreateFile({"id": file_id})
     return b"".join(pydrive_retry(file.GetContentIOBuffer))
+
+
+def metadata_on_drive(service_auth, file_id, fields):
+    file = GoogleDrive(service_auth).CreateFile({"id": file_id})
+    pydrive_retry(file.FetchMetadata, fields=fields)
+    return file
+
+
+def ids_in(service_auth, folder_id):
+    query = f"'{folder_id}' in parents and trashed=false"
+    listing = GoogleDrive(service_auth).ListFile({"q": query})
+    return [item["id"] for item in pydrive_retry(listing.GetList)]
 
 
 def pipe(fs, path, data, tmp_path):
@@ -929,52 +947,97 @@ def write_through_open(fs, path, data, tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("write", "data"),
+    ("write", "size"),
     [
-        (pipe, b"new"),
-        (write_through_open, b"new"),
+        (pipe, 3),
+        (write_through_open, 3),
         # Larger than one request, so the upload is resumable.
-        (put, os.urandom(2 * 1024 * 1024)),
+        (put, 2 * 1024 * 1024),
     ],
     ids=["pipe_file", "open", "put_file-2MiB"],
 )
 def test_write_to_a_file_path_replaces_the_content_and_keeps_the_file(
-    service_auth,
-    fs,
-    fs_factory,
-    base_remote_dir,
-    files_in_base,
-    tmp_path,
-    write,
-    data,
+    service_auth, fs, remote_dir, remote_dir_id, tmp_path, write, size
 ):
-    name = uuid.uuid4().hex
-    path = f"{base_remote_dir}/{name}"
-    file_id = files_in_base(name, "old")
+    data = (b"0123456789abcdef" * (size // 16 + 1))[:size]
+    file_id = create_on_drive(
+        service_auth,
+        remote_dir_id,
+        "a.json",
+        "{}",
+        mimeType="application/json",
+    )
 
-    write(fs, path, data, tmp_path)
+    write(fs, remote_dir + "/a.json", data, tmp_path)
 
+    assert ids_in(service_auth, remote_dir_id) == [file_id]
     assert content_on_drive(service_auth, file_id) == data
-    listed = fs_factory()[0].ls(base_remote_dir)
-    assert listed.count(path) == 1
+    kept = metadata_on_drive(service_auth, file_id, "mimeType")
+    assert kept["mimeType"] == "application/json"
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        lambda fs, path: fs.touch(path),
+        lambda fs, path: fs.pipe_file(path, b""),
+    ],
+    ids=["touch", "pipe_file"],
+)
+def test_empty_write_to_a_file_path_empties_the_file(
+    service_auth, fs, remote_dir, remote_dir_id, write
+):
+    file_id = create_on_drive(service_auth, remote_dir_id, "file", "old")
+
+    write(fs, remote_dir + "/file")
+
+    assert ids_in(service_auth, remote_dir_id) == [file_id]
+    assert content_on_drive(service_auth, file_id) == b""
 
 
 def test_write_to_a_path_two_files_share_replaces_the_one_reads_return(
-    service_auth, fs, fs_factory, base_remote_dir, files_in_base
+    service_auth, fs, fs_factory, remote_dir, remote_dir_id
 ):
-    name = uuid.uuid4().hex
-    path = f"{base_remote_dir}/{name}"
     files = {
-        files_in_base(name, "one"): b"one",
-        files_in_base(name, "two"): b"two",
+        create_on_drive(service_auth, remote_dir_id, "file", "one"): b"one",
+        create_on_drive(service_auth, remote_dir_id, "file", "two"): b"two",
     }
     read_id, other_id = sorted(files)
 
-    fs.pipe_file(path, b"new")
+    fs.pipe_file(remote_dir + "/file", b"new")
 
-    assert fs_factory()[0].cat_file(path) == b"new"
+    assert fs_factory()[0].cat_file(remote_dir + "/file") == b"new"
     assert content_on_drive(service_auth, read_id) == b"new"
     assert content_on_drive(service_auth, other_id) == files[other_id]
+
+
+def test_write_below_two_folders_with_one_name_replaces_the_file_in_either(
+    service_auth, fs, remote_dir, remote_dir_id
+):
+    folders = sorted(
+        create_on_drive(service_auth, remote_dir_id, "dup") for _ in range(2)
+    )
+    # Writes would create a new file in the folder with the lower ID.
+    file_id = create_on_drive(service_auth, folders[1], "file", "old")
+
+    fs.pipe_file(remote_dir + "/dup/file", b"new")
+
+    assert ids_in(service_auth, folders[0]) == []
+    assert ids_in(service_auth, folders[1]) == [file_id]
+    assert content_on_drive(service_auth, file_id) == b"new"
+
+
+def test_replace_after_drive_did_it_and_the_answer_was_lost_keeps_one_file(
+    service_auth, fs, remote_dir, remote_dir_id, lose_answers
+):
+    file_id = create_on_drive(service_auth, remote_dir_id, "file", "old")
+    lost = lose_answers("PATCH", "")
+
+    fs.pipe_file(remote_dir + "/file", b"new")
+
+    assert len(lost) == 1
+    assert ids_in(service_auth, remote_dir_id) == [file_id]
+    assert content_on_drive(service_auth, file_id) == b"new"
 
 
 def test_write_to_a_folder_path_raises_and_creates_no_file(
@@ -984,3 +1047,11 @@ def test_write_to_a_folder_path_raises_and_creates_no_file(
     with pytest.raises(IsADirectoryError):
         fs.pipe_file(remote_dir + "/dir", b"data")
     assert fs_factory()[0].ls(remote_dir) == [remote_dir + "/dir/"]
+
+
+@pytest.mark.parametrize("suffix", ["", "-link"], ids=["doc", "shortcut"])
+def test_write_to_a_google_doc_or_shortcut_path_raises_permission_error(
+    fs, workspace_files, suffix
+):
+    with pytest.raises(PermissionError):
+        fs.pipe_file(f"root/{workspace_files}{suffix}", b"data")
