@@ -48,10 +48,30 @@ def file_list(request, service_auth, title):
     return files
 
 
-def test_get_list_returns_all_matching_files(service_auth, title, file_list):
+def test_get_list_returns_all_matching_files_each_time_it_is_called(
+    service_auth, title, file_list
+):
     drive = GoogleDrive(service_auth)
-    uploaded = [file["id"] for file in file_list]
-    assert sorted(ids_once_listed(drive, title, uploaded)) == sorted(uploaded)
+    uploaded = sorted(file["id"] for file in file_list)
+    listing = drive.ListFile({"q": f"name = '{title}' and trashed = false"})
+    first = sorted(file["id"] for file in pydrive_retry(listing.GetList))
+    second = sorted(file["id"] for file in pydrive_retry(listing.GetList))
+    assert first == uploaded
+    assert second == uploaded
+
+
+def test_get_list_from_a_given_page_returns_the_same_files_each_time(
+    service_auth, title, file_list
+):
+    drive = GoogleDrive(service_auth)
+    query = f"name = '{title}' and trashed = false"
+    pages = drive.ListFile({"q": query, "pageSize": 4})
+    first_page = [file["id"] for file in pydrive_retry(pages.GetList)]
+    rest = drive.ListFile({"q": query, "pageToken": pages["pageToken"]})
+    first = sorted(file["id"] for file in pydrive_retry(rest.GetList))
+    second = sorted(file["id"] for file in pydrive_retry(rest.GetList))
+    assert sorted(first_page + first) == sorted(f["id"] for f in file_list)
+    assert second == first
 
 
 def test_iteration_returns_files_across_pages(service_auth, title, file_list):

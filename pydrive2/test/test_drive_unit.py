@@ -2,7 +2,8 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from pydrive2.test.http_mock import query, response
+from pydrive2.files import ApiRequestError
+from pydrive2.test.http_mock import error_response, query, response
 
 
 def test_list_retains_next_page_token(mock_drive):
@@ -20,6 +21,29 @@ def test_list_retains_next_page_token(mock_drive):
     )
     assert query(first)["fields"] == ["nextPageToken,files(name)"]
     assert query(second)["pageToken"] == ["more"]
+
+
+def test_get_list_after_a_page_failed_lists_from_the_first_page_again(
+    mock_drive,
+):
+    first_page = response({"nextPageToken": "more", "files": [{"id": "1"}]})
+    second_page = response({"files": [{"id": "2"}]})
+    drive, requests = mock_drive(
+        first_page,
+        error_response(500, "backendError"),
+        first_page,
+        second_page,
+    )
+    listing = drive.ListFile()
+    with pytest.raises(ApiRequestError):
+        listing.GetList()
+    assert [item["id"] for item in listing.GetList()] == ["1", "2"]
+    assert [query(request).get("pageToken") for request in requests] == [
+        None,
+        ["more"],
+        None,
+        ["more"],
+    ]
 
 
 def test_list_wildcard_includes_page_token(mock_drive):
