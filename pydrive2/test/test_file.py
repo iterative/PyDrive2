@@ -243,6 +243,128 @@ def test_Files_Patch_By_Id(service_auth, temp_file):
     delete_uploaded_files(drive, [file1["id"]])
 
 
+@pytest.fixture
+def uploaded_file(service_auth, request):
+    drive = GoogleDrive(service_auth)
+    file = drive.CreateFile({"name": test_util.CreateRandomFileName()})
+    pydrive_retry(file.Upload)
+    # A test may change the object, so delete by the ID Drive gave.
+    created = drive.CreateFile({"id": file["id"]})
+    request.addfinalizer(lambda: pydrive_retry(created.Delete))
+    return file
+
+
+def stored(service_auth, file_id, fields):
+    """What Drive holds for a file now."""
+    file = GoogleDrive(service_auth).CreateFile({"id": file_id})
+    pydrive_retry(file.FetchMetadata, fields=fields)
+    return {field: file.get(field) for field in fields.split(",")}
+
+
+def test_upload_after_a_metadata_read_sends_the_edits_made_before_it(
+    service_auth, uploaded_file
+):
+    edits = {
+        "name": "renamed before the read",
+        "description": "set before the read",
+        "starred": True,
+    }
+    file = GoogleDrive(service_auth).CreateFile(
+        {"id": uploaded_file["id"], **edits}
+    )
+    # Reading a key the object does not have fetches the file's metadata.
+    assert pydrive_retry(file.__getitem__, "mimeType")
+    pydrive_retry(file.Upload)
+    assert (
+        stored(service_auth, file["id"], "name,description,starred") == edits
+    )
+
+
+def test_upload_after_a_partial_read_sends_only_the_edit(
+    service_auth, uploaded_file
+):
+    drive = GoogleDrive(service_auth)
+    uploaded_file["description"] = "set before the read"
+    # Someone else renames the file, which this object does not learn.
+    elsewhere = drive.CreateFile(
+        {"id": uploaded_file["id"], "name": "renamed elsewhere"}
+    )
+    pydrive_retry(elsewhere.Upload)
+
+    pydrive_retry(uploaded_file.FetchMetadata, fields="permissions")
+    pydrive_retry(uploaded_file.Upload)
+
+    assert stored(service_auth, uploaded_file["id"], "name,description") == {
+        "name": "renamed elsewhere",
+        "description": "set before the read",
+    }
+
+
+def test_upload_after_an_edit_is_undone_across_a_read_changes_nothing(
+    service_auth, uploaded_file
+):
+    drive = GoogleDrive(service_auth)
+    name = uploaded_file["name"]
+    uploaded_file["name"] = "renamed before the read"
+    elsewhere = drive.CreateFile(
+        {"id": uploaded_file["id"], "name": "renamed elsewhere"}
+    )
+    pydrive_retry(elsewhere.Upload)
+
+    pydrive_retry(uploaded_file.FetchMetadata, fields="mimeType")
+    uploaded_file["name"] = name
+    pydrive_retry(uploaded_file.Upload)
+
+    assert stored(service_auth, uploaded_file["id"], "name") == {
+        "name": "renamed elsewhere"
+    }
+
+
+@pytest.fixture
+def new_folder(service_auth, request):
+    folder = GoogleDrive(service_auth).CreateFile(
+        {
+            "name": test_util.CreateRandomFileName(),
+            "mimeType": "application/vnd.google-apps.folder",
+        }
+    )
+    pydrive_retry(folder.Upload)
+    request.addfinalizer(lambda: pydrive_retry(folder.Delete))
+    return folder
+
+
+# new_folder comes first, so that the file in it is deleted before it.
+def test_move_after_a_partial_read_puts_the_file_in_the_new_folder(
+    service_auth, new_folder, uploaded_file
+):
+    uploaded_file["parents"] = [new_folder["id"]]
+    pydrive_retry(uploaded_file.FetchMetadata, fields="mimeType")
+    pydrive_retry(uploaded_file.Upload)
+
+    assert stored(service_auth, uploaded_file["id"], "parents") == {
+        "parents": [new_folder["id"]]
+    }
+
+
+def test_changing_the_id_of_an_uploaded_file_raises_and_changes_neither_file(
+    service_auth, uploaded_file, request
+):
+    other = GoogleDrive(service_auth).CreateFile({"name": "other file"})
+    pydrive_retry(other.Upload)
+    request.addfinalizer(lambda: pydrive_retry(other.Delete))
+    file_id, name = uploaded_file["id"], uploaded_file["name"]
+
+    uploaded_file["id"] = other["id"]
+    uploaded_file["name"] = "renamed before the read"
+    with pytest.raises(ValueError, match="'id' was changed"):
+        uploaded_file.FetchMetadata(fields="mimeType")
+    with pytest.raises(ValueError, match="'id' was changed"):
+        uploaded_file.Upload()
+
+    assert stored(service_auth, file_id, "name") == {"name": name}
+    assert stored(service_auth, other["id"], "name") == {"name": "other file"}
+
+
 def test_Files_Patch_Skipping_Content(service_auth, temp_file):
     drive = GoogleDrive(service_auth)
     file1 = drive.CreateFile()
