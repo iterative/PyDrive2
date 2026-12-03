@@ -337,15 +337,25 @@ account has access.</p>
 <section id="failed-requests">
 <h2>Failed requests<a class="headerlink" href="#failed-requests" title="Link to this heading">¶</a></h2>
 <p>The filesystem repeats a request that Drive answers with a server error or
-a rate limit. A lookup, a listing, a metadata read or a download is also
-repeated, up to three times, after a timeout or a lost connection. A
-download, or a read from a file opened with <code class="docutils literal notranslate"><span class="pre">open()</span></code>, resumes at the
-chunk that failed.</p>
-<p>PyDrive2 does not repeat an upload, copy, move or removal after a
-connection failure: Drive may have completed it, so the filesystem raises
-the error and leaves the decision to the caller. The HTTP library can
-still send such a request twice when the connection closes before any
-response arrives.</p>
+a rate limit. Every request is also repeated, up to three times, after a
+timeout or a lost connection. A download, or a read from a file opened with
+<code class="docutils literal notranslate"><span class="pre">open()</span></code>, resumes at the chunk that failed.</p>
+<p>A write may have reached Drive before the connection failed, so the
+filesystem makes it safe to send again:</p>
+<ul class="simple">
+<li><p>A new folder, an upload or a copy is sent with a file ID that Drive
+generated beforehand. Drive refuses a second file with that ID, and the
+filesystem then uses the one the first attempt made.</p></li>
+<li><p>A move, a rename or a move to the trash has the same result when Drive
+receives it twice.</p></li>
+<li><p>A removal that finds the file already gone on a repeat is done.</p></li>
+</ul>
+<p>Drive creates a Google Docs file only with an ID of its own. A copy of one
+is not repeated after a connection failure or a server error, because Drive
+may have made the copy.</p>
+<p>The HTTP library can itself send a request again when a connection closes
+before any answer arrives. A permanent removal that worked can then end in
+<code class="docutils literal notranslate"><span class="pre">FileNotFoundError</span></code>.</p>
 </section>
 <section id="authentication">
 <h2>Authentication<a class="headerlink" href="#authentication" title="Link to this heading">¶</a></h2>
@@ -549,7 +559,7 @@ about and manipulating files, refer to fsspec docs on
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=cb17b89b"></script>
+</div><script src="../_static/documentation_options.js?v=5deb5857"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>
