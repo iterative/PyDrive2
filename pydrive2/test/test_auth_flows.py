@@ -949,6 +949,188 @@ def test_empty_settings_dictionary_becomes_the_settings_of_the_instance(
     assert settings["oauth_scope"] is not default_settings["oauth_scope"]
 
 
+@pytest.mark.parametrize(
+    "use_cache",
+    [
+        pytest.param(GoogleAuth.LocalWebserverAuth, id="LocalWebserverAuth"),
+        pytest.param(lambda auth: auth.Auth("code"), id="Auth"),
+        pytest.param(GoogleAuth.Refresh, id="Refresh"),
+    ],
+)
+@pytest.mark.parametrize(
+    "cache_settings",
+    [
+        pytest.param({}, id="only-the-flag"),
+        pytest.param(
+            {
+                "save_credentials_backend": "file",
+                "save_credentials_file": "token.json",
+            },
+            id="flag-and-file",
+        ),
+    ],
+)
+def test_sign_in_after_saving_is_turned_on_later_raises_invalid_config(
+    use_cache, cache_settings
+):
+    auth = GoogleAuth(settings_file=None)
+    auth.credentials = Credentials("test")
+    auth.settings.update(cache_settings, save_credentials=True)
+    with pytest.raises(InvalidConfigError, match="changed after this"):
+        use_cache(auth)
+
+
+@pytest.fixture
+def cache_files(tmp_path):
+    return str(tmp_path / "first.json"), str(tmp_path / "second.json")
+
+
+@pytest.mark.parametrize(
+    "use_cache",
+    [GoogleAuth.LoadCredentials, GoogleAuth.SaveCredentials],
+    ids=["LoadCredentials", "SaveCredentials"],
+)
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param(
+            lambda files: {"save_credentials_file": files[1]},
+            id="another-file",
+        ),
+        pytest.param(
+            lambda files: {
+                "save_credentials_backend": "dictionary",
+                "save_credentials_dict": {},
+                "save_credentials_key": "user",
+            },
+            id="another-backend",
+        ),
+    ],
+)
+def test_cache_use_after_its_destination_changes_raises_and_writes_nothing(
+    use_cache, change, cache_files
+):
+    auth = GoogleAuth(
+        settings={
+            "client_config_backend": "file",
+            "save_credentials": True,
+            "save_credentials_backend": "file",
+            "save_credentials_file": cache_files[0],
+        }
+    )
+    auth.credentials = Credentials("test")
+    auth.settings.update(change(cache_files))
+    with pytest.raises(InvalidConfigError, match="changed after this"):
+        use_cache(auth)
+    assert not any(os.path.exists(path) for path in cache_files)
+    assert not auth.settings.get("save_credentials_dict")
+
+
+def test_auth_after_an_explicit_load_and_saving_turned_on_later_raises(
+    cache_files,
+):
+    auth = GoogleAuth(settings_file=None)
+    auth.LoadCredentialsFile(cache_files[0])
+    auth.settings["save_credentials"] = True
+    with pytest.raises(InvalidConfigError, match="changed after this"):
+        auth.Auth("code")
+
+
+@pytest.mark.parametrize(
+    ("created_with", "changed_to"),
+    [
+        ("{here}/token.json", "{here}/./token.json"),
+        ("token.json", "{here}/token.json"),
+        ("{here}/token.json", "token.json"),
+    ],
+    ids=["with-a-dot", "relative-to-absolute", "absolute-to-relative"],
+)
+def test_save_credentials_after_the_cache_file_is_written_another_way_saves(
+    tmp_path, monkeypatch, created_with, changed_to
+):
+    monkeypatch.chdir(tmp_path)
+    auth = GoogleAuth(
+        settings={
+            "client_config_backend": "file",
+            "save_credentials": True,
+            "save_credentials_backend": "file",
+            "save_credentials_file": created_with.format(here=tmp_path),
+        }
+    )
+    auth.credentials = Credentials("test")
+    auth.settings["save_credentials_file"] = changed_to.format(here=tmp_path)
+    auth.SaveCredentials()
+    assert json.loads((tmp_path / "token.json").read_text())["token"] == "test"
+
+
+def test_save_credentials_after_a_chdir_writes_the_cache_chosen_at_creation(
+    tmp_path, monkeypatch
+):
+    start, elsewhere = tmp_path / "start", tmp_path / "elsewhere"
+    start.mkdir()
+    elsewhere.mkdir()
+    monkeypatch.chdir(start)
+    auth = GoogleAuth(
+        settings={
+            "client_config_backend": "file",
+            "save_credentials": True,
+            "save_credentials_backend": "file",
+            "save_credentials_file": "token.json",
+        }
+    )
+    auth.credentials = Credentials("test")
+    monkeypatch.chdir(elsewhere)
+    auth.SaveCredentials()
+    assert json.loads((start / "token.json").read_text())["token"] == "test"
+    assert list(elsewhere.iterdir()) == []
+
+
+def dictionary_cache_auth(saved):
+    auth = GoogleAuth(
+        settings={
+            "client_config_backend": "file",
+            "save_credentials": True,
+            "save_credentials_backend": "dictionary",
+            "save_credentials_dict": saved,
+            "save_credentials_key": "user",
+        }
+    )
+    auth.credentials = Credentials("test")
+    return auth
+
+
+def test_save_credentials_after_the_cache_dictionary_is_replaced_writes_nothing():
+    first = {}
+    auth = dictionary_cache_auth(first)
+    auth.settings["save_credentials_dict"] = second = {}
+    with pytest.raises(InvalidConfigError, match="changed after this"):
+        auth.SaveCredentials()
+    assert first == second == {}
+
+
+def test_refresh_of_a_cached_login_after_its_cache_setting_changes_raises():
+    first = {}
+    auth = dictionary_cache_auth(first)
+    auth.SaveCredentials()
+    auth.LoadCredentials()
+    saved = dict(first)
+    auth.settings.update(save_credentials=False, save_credentials_dict={})
+    with pytest.raises(InvalidConfigError, match="changed after this"):
+        auth.Refresh()
+    assert first == saved
+
+
+def test_save_credentials_after_an_unused_cache_setting_changes_saves(
+    cache_files,
+):
+    saved = {}
+    auth = dictionary_cache_auth(saved)
+    auth.settings["save_credentials_file"] = cache_files[0]
+    auth.SaveCredentials()
+    assert json.loads(saved["user"])["token"] == "test"
+    assert not os.path.exists(cache_files[0])
+
+
 def test_credentials_file_rejects_symlinks(tmp_path):
     auth = GoogleAuth(settings_file=None)
     auth.credentials = Credentials("test")
