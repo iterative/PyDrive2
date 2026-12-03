@@ -110,6 +110,22 @@ def test_upload_rejects_listed_file_without_id(mock_drive):
     assert [request[1] for request in requests] == ["GET"]
 
 
+def test_upload_after_an_in_place_edit_of_content_hints_sends_them(
+    mock_drive,
+):
+    # Drive never returns contentHints, so only the request can show this.
+    drive, requests = mock_drive(response({"id": "A"}), response({"id": "A"}))
+    file = drive.CreateFile({"contentHints": {"indexableText": "draft"}})
+    file.Upload()
+    file["contentHints"]["indexableText"] = "final"
+    file.Upload()
+    update = requests[-1]
+    assert update[1] == "PATCH"
+    assert json.loads(update[2]) == {
+        "contentHints": {"indexableText": "final"}
+    }
+
+
 def test_upload_updates_listed_file_with_id(mock_drive):
     drive, requests = mock_drive(
         response({"files": [{"id": "existing", "name": "original"}]}),
