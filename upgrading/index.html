@@ -249,6 +249,13 @@ create new user credentials. If you configured a cache, choose a new
 <code class="docutils literal notranslate"><span class="pre">save_credentials_file</span></code> or <code class="docutils literal notranslate"><span class="pre">save_credentials_key</span></code> before signing in.
 For unattended jobs, enable <code class="docutils literal notranslate"><span class="pre">get_refresh_token</span></code> and <code class="docutils literal notranslate"><span class="pre">save_credentials</span></code>
 during sign-in and provision the resulting token JSON. See <a class="reference internal" href="../oauth/"><span class="doc">Authentication</span></a>.</p>
+<p><code class="docutils literal notranslate"><span class="pre">CommandLineAuth()</span></code> still prints a sign-in URL. The browser now sends
+the authorization code to a local port on the machine running PyDrive2.
+If you used to paste the code into a terminal on a remote machine,
+forward the callback port or sign in locally and transfer the saved credentials.</p>
+<p>After sign-in, <code class="docutils literal notranslate"><span class="pre">gauth.credentials</span></code> is a google-auth credentials object.
+If you read the access token directly, change
+<code class="docutils literal notranslate"><span class="pre">gauth.credentials.access_token</span></code> to <code class="docutils literal notranslate"><span class="pre">gauth.credentials.token</span></code>.</p>
 <p>A settings file that cannot be read or parsed now raises <code class="docutils literal notranslate"><span class="pre">SettingsError</span></code>.
 It used to be ignored, and the default settings were used. A path that you
 pass must exist. Without a path, <code class="docutils literal notranslate"><span class="pre">GoogleAuth()</span></code> still looks for
@@ -275,8 +282,11 @@ a connection that makes no progress for that long fails. They used to wait
 without a limit. Pass <code class="docutils literal notranslate"><span class="pre">GoogleAuth(http_timeout=None)</span></code> to keep the old
 behaviour. The browser sign-in is not covered.</p>
 </section>
-<section id="filesystem-directory-lookups">
-<h2>Filesystem directory lookups<a class="headerlink" href="#filesystem-directory-lookups" title="Link to this heading">¶</a></h2>
+<section id="filesystem-directories">
+<span id="filesystem-directory-lookups"></span><h2>Filesystem directories<a class="headerlink" href="#filesystem-directories" title="Link to this heading">¶</a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">fs.mkdir(path)</span></code> and <code class="docutils literal notranslate"><span class="pre">fs.makedirs(path)</span></code> now create folders on Drive.
+Both raise <code class="docutils literal notranslate"><span class="pre">FileExistsError</span></code> if the folder already exists. Use
+<code class="docutils literal notranslate"><span class="pre">fs.makedirs(path,</span> <span class="pre">exist_ok=True)</span></code> when repeating a setup step.</p>
 <p>The <a class="reference internal" href="../fsspec/"><span class="doc">fsspec filesystem</span></a> now caches folders returned by
 <code class="docutils literal notranslate"><span class="pre">ls()</span></code>. Later calls such as <code class="docutils literal notranslate"><span class="pre">exists(&quot;root/data&quot;)</span></code> can reuse those IDs.
 If another client moves or removes a folder, list its parent again or
@@ -343,6 +353,9 @@ parent objects, or a list of <code class="docutils literal notranslate"><span cl
 additional file fields, use <code class="docutils literal notranslate"><span class="pre">FetchMetadata(fields=&quot;owners,capabilities&quot;)</span></code>
 or <code class="docutils literal notranslate"><span class="pre">FetchMetadata(fetch_all=True)</span></code>. On listings, include <code class="docutils literal notranslate"><span class="pre">id</span></code> in a
 custom selector when you will operate on the returned files.</p>
+<p><code class="docutils literal notranslate"><span class="pre">GetAbout()</span></code> returns Drive v3 About fields. For example, change
+<code class="docutils literal notranslate"><span class="pre">about[&quot;quotaBytesTotal&quot;]</span></code> to <code class="docutils literal notranslate"><span class="pre">about[&quot;storageQuota&quot;][&quot;limit&quot;]</span></code> for
+accounts with a storage limit.</p>
 <p><code class="docutils literal notranslate"><span class="pre">GetAbout()</span></code> now raises <code class="docutils literal notranslate"><span class="pre">ApiRequestError</span></code> when Drive rejects the
 request, like every other call. It used to let
 <code class="docutils literal notranslate"><span class="pre">googleapiclient.errors.HttpError</span></code> through; that error is now the
@@ -420,7 +433,7 @@ still has it keeps working.</p>
             <ul>
 <li><a class="reference internal" href="#">Upgrade to PyDrive2 2.0</a><ul>
 <li><a class="reference internal" href="#credentials">Credentials</a></li>
-<li><a class="reference internal" href="#filesystem-directory-lookups">Filesystem directory lookups</a></li>
+<li><a class="reference internal" href="#filesystem-directories">Filesystem directories</a></li>
 <li><a class="reference internal" href="#drive-api-fields-and-requests">Drive API fields and requests</a></li>
 <li><a class="reference internal" href="#removed-names">Removed names</a></li>
 </ul>
@@ -434,7 +447,7 @@ still has it keeps working.</p>
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=186834af"></script>
+</div><script src="../_static/documentation_options.js?v=a86f61de"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>
