@@ -142,6 +142,21 @@ def test_path_under_a_trashed_folder_id_root_is_missing_while_drive_lists_it(
     assert "trashed" in query(stat)["fields"][0].split(",")
 
 
+@pytest.mark.parametrize(("detail", "nothing"), [(False, []), (True, {})])
+def test_find_under_a_trashed_folder_id_root_finds_nothing_while_drive_lists_it(
+    mock_drive, detail, nothing
+):
+    a_file = {"name": "a.txt", "id": "A", "mimeType": "text/plain"}
+    drive, requests = mock_drive(
+        response({"mimeType": FOLDER_MIME_TYPE, "trashed": True}),
+        listing(a_file),
+    )
+    fs = filesystem(drive, "FolderID")
+    assert fs.find("FolderID/a.txt", detail=detail) == nothing
+    (stat,) = requests
+    assert "trashed" in query(stat)["fields"][0].split(",")
+
+
 @pytest.mark.parametrize("survivors", [[], [folder("empty", "B")]])
 def test_find_after_external_removal_of_a_cached_named_folder(
     mock_drive, survivors

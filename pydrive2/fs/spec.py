@@ -1159,7 +1159,13 @@ class GDriveFileSystem(AbstractFileSystem):
         if maxdepth is not None and maxdepth < 1:
             raise ValueError("maxdepth must be at least 1")
         resolver = self._resolver()
-        match = resolver.resolve(base, folders_only=not (withdirs and detail))
+        try:
+            match = resolver.resolve(
+                base, folders_only=not (withdirs and detail)
+            )
+        except FileNotFoundError:
+            # The root is in the trash, so nothing under it exists.
+            return {} if detail else []
         start = posixpath.join(root, base).rstrip("/")
         check_empty_root = False
         if not base and root not in _ROOT_ALIASES:

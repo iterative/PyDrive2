@@ -767,6 +767,7 @@ def assert_missing(fs, root):
         fs.cat_file(child)
     # As for any missing path, find() and walk() return nothing.
     assert fs.find(root) == []
+    assert fs.find(child) == []
     assert list(fs.walk(root)) == []
 
 
