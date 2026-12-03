@@ -1070,10 +1070,18 @@ def test_head_of_a_folder_opened_by_its_id_raises_is_a_directory_error(
         GDriveFileSystem(base["id"], service_auth).head(base["id"])
 
 
-def test_head_of_a_missing_file_id_raises_file_not_found_error(service_auth):
-    missing = "1" + secrets.token_hex(16)
+def test_head_of_a_deleted_file_id_raises_file_not_found_error(
+    service_auth, fs_factory
+):
+    _, base = fs_factory()
+    file = GoogleDrive(service_auth).CreateFile(
+        {"name": uuid.uuid4().hex, "parents": [base["id"]]}
+    )
+    file.SetContentString("data")
+    pydrive_retry(file.Upload)
+    pydrive_retry(file.Delete)
     with pytest.raises(FileNotFoundError):
-        GDriveFileSystem(missing, service_auth).head(missing, 1)
+        GDriveFileSystem(file["id"], service_auth).head(file["id"], 1)
 
 
 @pytest.mark.parametrize(
