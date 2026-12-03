@@ -21,6 +21,7 @@ from .apiattr import (
 from .auth import LoadAuth
 
 FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
+SHORTCUT_MIME_TYPE = "application/vnd.google-apps.shortcut"
 DEFAULT_FILE_FIELDS = (
     "id,name,mimeType,description,parents,trashed,size,md5Checksum,"
     "resourceKey,webViewLink,createdTime,modifiedTime"
@@ -549,10 +550,26 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
                     or error.GetField("reason") != "fileNotDownloadable"
                 ):
                     raise
+            if source_type is None:
+                # Only the type tells a Workspace file from a shortcut.
+                self.FetchMetadata(fields="mimeType")
+                source_type = self._SourceMimeType()
+        if source_type in {FOLDER_MIME_TYPE, SHORTCUT_MIME_TYPE}:
+            raise FileNotDownloadableError(
+                "Folders and shortcuts have no content"
+            )
 
         export_type = mimetype or "text/plain"
         request = files.export_media(fileId=file_id, mimeType=export_type)
-        return open_stream(request, export_type)
+        try:
+            return open_stream(request, export_type)
+        except ApiRequestError as error:
+            if error.error.get("code") != 400:
+                raise
+            raise FileNotDownloadableError(
+                f"Drive cannot export this file as {export_type}. Pass "
+                "another mimetype, such as text/csv for a Google Sheet."
+            ) from error
 
     @LoadAuth
     def FetchMetadata(self, fields=None, fetch_all=False):
@@ -595,10 +612,7 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
         """Download file content or a Workspace export into memory."""
         if not self.uploaded and not self._SourceMimeType():
             self.FetchMetadata()
-        if self._SourceMimeType() in {
-            FOLDER_MIME_TYPE,
-            "application/vnd.google-apps.shortcut",
-        }:
+        if self._SourceMimeType() in {FOLDER_MIME_TYPE, SHORTCUT_MIME_TYPE}:
             raise FileNotDownloadableError(
                 "Folders and shortcuts have no content"
             )

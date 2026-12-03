@@ -521,12 +521,16 @@ def test_workspace_export_requests(mock_drive, read, known_type, tmp_path):
     if known_type:
         metadata["mimeType"] = "application/vnd.google-apps.document"
     else:
-        responses.insert(0, error_response(403, "fileNotDownloadable"))
+        # The download is refused, and the type says it is a Google Doc.
+        responses[:0] = [
+            error_response(403, "fileNotDownloadable"),
+            response({"mimeType": "application/vnd.google-apps.document"}),
+        ]
     drive, requests = mock_drive(*responses)
     assert (
         read(drive.CreateFile(metadata), tmp_path, remove_bom=True) == b"text"
     )
-    assert len(requests) == (1 if known_type else 2)
+    assert len(requests) == (1 if known_type else 3)
     assert urlsplit(requests[-1][0]).path.endswith("/doc/export")
     assert all(
         r[3]["X-Goog-Drive-Resource-Keys"] == "doc/key" for r in requests
