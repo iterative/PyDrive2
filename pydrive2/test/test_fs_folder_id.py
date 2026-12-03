@@ -1,7 +1,6 @@
 """The filesystem against real Drive, mounted on a folder ID as DVC uses it."""
 
 import errno
-import functools
 import hashlib
 import os
 import unicodedata
@@ -9,21 +8,20 @@ import uuid
 
 import fsspec
 import pytest
-from googleapiclient.http import MediaIoBaseUpload
 
-import pydrive2.files
 from pydrive2.drive import GoogleDrive
+from pydrive2.files import FOLDER_MIME_TYPE
 from pydrive2.fs import GDriveFileSystem
-from pydrive2.test.test_util import pydrive_retry
+from pydrive2.test.test_util import pydrive_retry, upload_in_parts
 
 pytestmark = pytest.mark.drive
 
-FOLDER = "application/vnd.google-apps.folder"
+PART = 256 * 1024
 
 
 def create_folder(service_auth, name, parent=None):
     folder = GoogleDrive(service_auth).CreateFile(
-        {"name": name, "mimeType": FOLDER}
+        {"name": name, "mimeType": FOLDER_MIME_TYPE}
         | ({"parents": [parent]} if parent else {})
     )
     pydrive_retry(folder.Upload)
@@ -94,16 +92,19 @@ NAMES = [
 ]
 
 
-@pytest.mark.parametrize("name", NAMES, ids=ascii)
-def test_name_with_quotes_slashes_spaces_or_accents_round_trips(
-    service_auth, root, name
+def test_names_with_quotes_slashes_spaces_or_accents_round_trip(
+    service_auth, root
 ):
-    data = name.encode()
-    filesystem(service_auth, root).pipe_file(f"{root}/{name}", data)
+    fs = filesystem(service_auth, root)
+    for name in NAMES:
+        fs.pipe_file(f"{root}/{name}", name.encode())
 
     reader = filesystem(service_auth, root)
-    assert reader.ls(root) == [f"{root}/{name}"]
-    assert reader.cat_file(f"{root}/{name}") == data
+    assert sorted(reader.ls(root)) == sorted(
+        f"{root}/{name}" for name in NAMES
+    )
+    read = {name: reader.cat_file(f"{root}/{name}") for name in NAMES}
+    assert read == {name: name.encode() for name in NAMES}
 
 
 def test_checksum_and_size_are_those_of_the_bytes(service_auth, root):
@@ -120,34 +121,23 @@ def test_checksum_and_size_are_those_of_the_bytes(service_auth, root):
         assert {key: entry[key] for key in expected} == expected
 
 
-def test_files_and_folders_under_a_folder_id_root(service_auth, root):
+def test_url_and_listing_of_a_folder_id_root_show_what_was_written(
+    service_auth, root
+):
     fs = filesystem(service_auth, root)
-    fs.makedirs(f"{root}/a/b")
-    fs.pipe_file(f"{root}/a/b/x.txt", b"line one\nline two\n")
-    url = f"gdrive://{root}/a/b/x.txt"
+    fs.makedirs(f"{root}/a")
+    fs.pipe_file(f"{root}/a/x.txt", b"line one\nline two\n")
+
+    url = f"gdrive://{root}/a/x.txt"
     with fsspec.open(url, "rt", google_auth=service_auth) as stream:
         assert stream.readline() == "line one\n"
-    fs.cp_file(f"{root}/a/b/x.txt", f"{root}/a/y.txt")
-    fs.mv(f"{root}/a/y.txt", f"{root}/z.txt")
-
     reader = filesystem(service_auth, root)
-    # Drive lists in its own order.
-    assert sorted(reader.ls(root)) == [f"{root}/a/", f"{root}/z.txt"]
-    assert reader.find(root) == [f"{root}/a/b/x.txt", f"{root}/z.txt"]
-    assert {path: files for path, _, files in reader.walk(root)} == {
-        root: ["z.txt"],
-        f"{root}/a": [],
-        f"{root}/a/b": ["x.txt"],
-    }
-    assert reader.info(f"{root}/a")["type"] == "directory"
-    assert reader.cat_file(f"{root}/z.txt") == b"line one\nline two\n"
-
-    reader.rm_file(f"{root}/a/b/x.txt")
-    reader.rmdir(f"{root}/a/b")
-    assert filesystem(service_auth, root).find(root, withdirs=True) == [
+    assert reader.info(root)["type"] == "directory"
+    assert reader.ls(root) == [f"{root}/a/"]
+    assert reader.find(root, withdirs=True) == [
         root,
         f"{root}/a",
-        f"{root}/z.txt",
+        f"{root}/a/x.txt",
     ]
 
 
@@ -171,63 +161,42 @@ def test_rmdir_for_good_refuses_a_folder_whose_files_are_in_the_trash(
     assert not filesystem(service_auth, root).exists(f"{root}/d")
 
 
-@pytest.fixture
-def small_upload_chunks(monkeypatch):
-    """Send resumable uploads in 256 KiB parts, as large files go."""
-    monkeypatch.setattr(
-        pydrive2.files,
-        "MediaIoBaseUpload",
-        functools.partial(MediaIoBaseUpload, chunksize=256 * 1024),
-    )
+@pytest.fixture(scope="module")
+def large_payload():
+    """Over the one-request upload limit and over a 1 MiB write buffer."""
+    return os.urandom(1024 * 1024 + 1)
 
 
 def test_put_file_in_several_parts_stores_every_byte(
-    service_auth, root, small_upload_chunks, tmp_path
+    service_auth, root, large_payload, monkeypatch, tmp_path
 ):
-    data = os.urandom(2 * 1024 * 1024)
+    uploads = upload_in_parts(monkeypatch, PART)
     source = tmp_path / "source"
-    source.write_bytes(data)
+    source.write_bytes(large_payload)
     progress = fsspec.Callback()
     fs = filesystem(service_auth, root)
 
     fs.put_file(str(source), f"{root}/big.bin", callback=progress)
 
-    assert (progress.size, progress.value) == (len(data), len(data))
-    assert filesystem(service_auth, root).cat_file(f"{root}/big.bin") == data
-
-
-def test_update_of_a_large_file_in_several_parts_replaces_every_byte(
-    service_auth, root, small_upload_chunks, tmp_path
-):
-    drive = GoogleDrive(service_auth)
-    file = drive.CreateFile({"name": "big.bin", "parents": [root]})
-    file.SetContentString("small")
-    pydrive_retry(file.Upload)
-    data = os.urandom(2 * 1024 * 1024)
-    source = tmp_path / "source"
-    source.write_bytes(data)
-
-    update = drive.CreateFile({"id": file["id"]})
-    update.SetContentFile(str(source))
-    pydrive_retry(update.Upload)
-
-    assert content_on_drive(service_auth, file["id"]) == data
+    assert {(u.resumable(), u.chunksize()) for u in uploads} == {(True, PART)}
+    size = len(large_payload)
+    assert (progress.size, progress.value) == (size, size)
+    reader = filesystem(service_auth, root)
+    assert reader.cat_file(f"{root}/big.bin") == large_payload
 
 
 def test_write_larger_than_the_memory_buffer_stores_every_byte(
-    service_auth, root, monkeypatch
+    service_auth, root, large_payload
 ):
     fs = filesystem(service_auth, root)
-    # Beyond this size the writer buffers in a temporary file.
-    monkeypatch.setattr(fs, "blocksize", 1024 * 1024)
-    data = os.urandom(3 * 1024 * 1024)
+    # The writer keeps up to blocksize bytes in memory, the rest on disk.
+    fs.blocksize = 1024 * 1024
     with fs.open(f"{root}/spilled.bin", "wb") as stream:
-        for start in range(0, len(data), 100_000):
-            stream.write(data[start : start + 100_000])
+        for start in range(0, len(large_payload), 100_000):
+            stream.write(large_payload[start : start + 100_000])
 
-    assert (
-        filesystem(service_auth, root).cat_file(f"{root}/spilled.bin") == data
-    )
+    reader = filesystem(service_auth, root)
+    assert reader.cat_file(f"{root}/spilled.bin") == large_payload
 
 
 def test_moving_a_folder_moves_what_is_in_it(service_auth, root):

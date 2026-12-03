@@ -48,13 +48,12 @@ def own_service_login(tmp_path):
 def test_request_after_the_token_expired_refreshes_it_and_succeeds(
     own_service_login,
 ):
-    old_token = own_service_login.credentials.token
     own_service_login.credentials.expiry = datetime(2000, 1, 1)
     about = pydrive_retry(
         GoogleDrive(own_service_login).GetAbout, fields="user"
     )
     assert about["user"]
-    assert own_service_login.credentials.token != old_token
+    assert not own_service_login.credentials.expired
 
 
 def test_request_with_a_token_drive_rejects_refreshes_it_and_succeeds(
