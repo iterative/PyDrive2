@@ -133,11 +133,17 @@ class ApiResourceList(ApiAttributeMixin, ApiResource):
         :returns: list -- list of API resources.
         """
         if self.get("pageSize") is None:
+            start = (
+                {"pageToken": self["pageToken"]} if "pageToken" in self else {}
+            )
             self["pageSize"] = 1000
             try:
                 return [item for page in self for item in page]
             finally:
                 del self["pageSize"]
+                # The next call lists from the same place again.
+                self.pop("pageToken", None)
+                self.update(start)
         else:
             return next(self)
 
