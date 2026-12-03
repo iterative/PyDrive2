@@ -8,7 +8,6 @@ from shutil import rmtree
 
 from googleapiclient.http import MediaIoBaseUpload
 
-import pydrive2.files
 from pydrive2.files import ApiRequestError
 
 newline_pattern = re.compile(r"[\r\n]")
@@ -85,7 +84,7 @@ def upload_in_parts(monkeypatch, part_size):
         return upload
 
     # PyDrive2 has no option for the part size, which is 100 MiB.
-    monkeypatch.setattr(pydrive2.files, "MediaIoBaseUpload", media)
+    monkeypatch.setattr("pydrive2.files.MediaIoBaseUpload", media)
     return uploads
 
 
