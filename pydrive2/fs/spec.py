@@ -1067,9 +1067,17 @@ class GDriveFileSystem(AbstractFileSystem):
         fields = _LIST_FIELDS if detail else _NAME_FIELDS
         if len(dir_ids) == 1:
             with self._dirs.listing(generation, dir_ids) as listing:
-                return self._ls_folder(
+                contents = self._ls_folder(
                     listing, dir_ids[0], root_path, fields, detail
                 )
+            # A trashed folder lists as empty, so check that it is still there.
+            if not contents and not base and bucket not in _ROOT_ALIASES:
+                root = self._get_root_metadata(fresh=True)
+                if root.get("trashed"):
+                    raise FileNotFoundError(
+                        errno.ENOENT, os.strerror(errno.ENOENT), path
+                    )
+            return contents
 
         with self._dirs.listing(generation, dir_ids) as listing:
             children = list(self._list_children(listing, fields=fields))

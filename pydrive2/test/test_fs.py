@@ -734,3 +734,52 @@ def test_cp_file_of_a_shortcut_after_the_answer_was_lost_leaves_one_copy(
     fs.cp_file(f"root/{workspace_files}-link", remote_dir + "/copy")
     assert len(lost) == 1
     assert items_below(fs_factory()[0], remote_dir) == ["copy"]
+
+
+@pytest.fixture
+def folder_with_a_file(service_auth, request):
+    drive = GoogleDrive(service_auth)
+    folder = drive.CreateFile(
+        {
+            "name": uuid.uuid4().hex,
+            "mimeType": "application/vnd.google-apps.folder",
+        }
+    )
+    pydrive_retry(folder.Upload)
+    request.addfinalizer(lambda: pydrive_retry(folder.Delete))
+    file = drive.CreateFile({"name": "a.txt", "parents": [folder["id"]]})
+    file.SetContentString("a")
+    pydrive_retry(file.Upload)
+    return folder["id"]
+
+
+def trash(service_auth, item_id):
+    pydrive_retry(GoogleDrive(service_auth).CreateFile({"id": item_id}).Trash)
+
+
+def assert_missing(fs, path):
+    with pytest.raises(FileNotFoundError):
+        fs.ls(path)
+    with pytest.raises(FileNotFoundError):
+        fs.info(path)
+    assert not fs.exists(path)
+    # As for any missing path, find() and walk() return nothing.
+    assert fs.find(path) == []
+    assert list(fs.walk(path)) == []
+
+
+def test_folder_id_root_trashed_after_a_listing_is_missing_in_every_call(
+    service_auth, folder_with_a_file
+):
+    fs = GDriveFileSystem(folder_with_a_file, service_auth)
+    assert fs.ls(folder_with_a_file) == [f"{folder_with_a_file}/a.txt"]
+    trash(service_auth, folder_with_a_file)
+    assert_missing(fs, folder_with_a_file)
+
+
+def test_filesystem_on_a_trashed_folder_id_is_missing_in_every_call(
+    service_auth, folder_with_a_file
+):
+    trash(service_auth, folder_with_a_file)
+    fs = GDriveFileSystem(folder_with_a_file, service_auth)
+    assert_missing(fs, folder_with_a_file)
