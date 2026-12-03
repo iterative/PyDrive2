@@ -444,6 +444,20 @@ def live_heap_bytes():
             tracemalloc.stop()
 
 
+# Drive assigns IDs, so only a mock can put the folder's ID first.
+@pytest.mark.parametrize("withdirs", [False, True])
+def test_du_total_counts_a_file_that_shares_its_name_with_a_folder(
+    mock_drive, withdirs
+):
+    file = {"id": "M", "name": "x", "mimeType": "text/plain", "size": "7"}
+    drive, _ = mock_drive(
+        listing(folder("dir", "D")),
+        listing(folder("x", "A"), file),
+        listing(),
+    )
+    assert filesystem(drive).du("root/dir", withdirs=withdirs) == 7
+
+
 @pytest.mark.parametrize("operation", ["ls", "find"])
 def test_listing_a_hash_prefix_releases_file_names_and_ids(
     mock_drive, operation, live_heap_bytes

@@ -1425,9 +1425,12 @@ class GDriveFileSystem(AbstractFileSystem):
         An item that Drive gives no size, such as a shortcut, counts as 0.
         """
         kwargs["detail"] = True
-        found = self.find(path, maxdepth=maxdepth, withdirs=withdirs, **kwargs)
         if total:
+            # Folders have no size, and with withdirs=True a folder can
+            # hide a file of the same name.
+            found = self.find(path, maxdepth=maxdepth, **kwargs)
             return sum(entry["size"] or 0 for entry in found.values())
+        found = self.find(path, maxdepth=maxdepth, withdirs=withdirs, **kwargs)
         sizes = {}
         for name, entry in found.items():
             if entry["type"] == "directory":
