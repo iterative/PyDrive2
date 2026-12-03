@@ -785,6 +785,84 @@ def test_filesystem_refresh_error_leaves_out_the_token_response(
     assert "secret-value" not in str(error.value)
 
 
+@pytest.fixture
+def service_account_auth():
+    return GoogleAuth(
+        settings={
+            "client_config_backend": "service",
+            "service_config": {
+                "client_json_file_path": "service-account.json"
+            },
+        }
+    )
+
+
+def test_get_auth_url_with_service_account_settings_says_to_call_service_auth(
+    service_account_auth,
+):
+    with pytest.raises(InvalidConfigError, match=r"Call ServiceAuth\(\)"):
+        service_account_auth.GetAuthUrl()
+
+
+@pytest.mark.parametrize(
+    "environment",
+    [{}, {"GDRIVE_NON_INTERACTIVE": "true"}],
+    ids=["interactive", "non-interactive"],
+)
+def test_first_drive_call_with_service_account_settings_says_to_call_service_auth(
+    service_account_auth, monkeypatch, environment
+):
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    with pytest.raises(InvalidConfigError, match=r"Call ServiceAuth\(\)"):
+        GoogleDrive(service_account_auth).ListFile().GetList()
+
+
+def test_get_auth_url_with_service_account_settings_uses_a_loaded_oauth_client(
+    service_account_auth, tmp_path
+):
+    client = {
+        "client_id": "loaded-client-id",
+        "client_secret": "secret",
+        "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+        "token_uri": TOKEN_URI,
+        "redirect_uris": ["http://localhost"],
+    }
+    path = tmp_path / "client_secrets.json"
+    path.write_text(json.dumps({"installed": client}))
+    service_account_auth.LoadClientConfigFile(path)
+    assert "client_id=loaded-client-id" in service_account_auth.GetAuthUrl()
+
+
+@pytest.mark.parametrize(
+    ("settings", "message"),
+    [
+        pytest.param({}, "'service_config' setting", id="default-settings"),
+        pytest.param(
+            {"client_config_backend": "service", "service_config": {}},
+            "'service_config' setting",
+            id="empty-service-config",
+        ),
+        pytest.param(
+            {"client_config_backend": "file", "service_config": "key.json"},
+            "'service_config' setting must be a mapping",
+            id="service-config-that-is-not-a-mapping",
+        ),
+        pytest.param(
+            {"client_config_backend": "file", "service_config": []},
+            "'service_config' setting must be a mapping",
+            id="service-config-that-is-an-empty-list",
+        ),
+    ],
+)
+def test_service_auth_without_a_usable_service_config_names_the_setting(
+    settings, message
+):
+    auth = GoogleAuth(settings=settings)
+    with pytest.raises(InvalidConfigError, match=message):
+        auth.ServiceAuth()
+
+
 DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
 
 
