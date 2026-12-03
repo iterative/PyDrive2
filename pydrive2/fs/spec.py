@@ -884,10 +884,14 @@ class GDriveFileSystem(AbstractFileSystem):
         match, _ = self._lookup_path(base)
         return _select_item_id(path, match.ids)
 
-    def _lookup_item(self, path):
+    def _lookup_item(self, path, *, refuse_shared_folder_name=False):
         """Return the ID at a path and whether it is a folder."""
         _, base = self._split_mounted_path(path)
         match, _ = self._lookup_path(base)
+        if refuse_shared_folder_name and match.folders and len(match.ids) > 1:
+            raise FileExistsError(
+                errno.EEXIST, "Ambiguous Drive path; use the folder ID", path
+            )
         item_id = _select_item_id(path, match.ids)
         if base or self.root in _ROOT_ALIASES:
             return item_id, item_id in match.folders
@@ -1502,20 +1506,37 @@ class GDriveFileSystem(AbstractFileSystem):
         A folder is removed with one request, after a listing checks that
         this account can remove everything in it.
         """
-        for operand in [path] if isinstance(path, str) else path:
-            self._refuse_drive_root(self._strip_protocol(operand))
+        operands = [path] if isinstance(path, (str, os.PathLike)) else path
+        # A root named outright is refused before any request.
+        for operand in operands:
+            self._refuse_drive_root(self._strip_protocol(os.fspath(operand)))
         if not recursive or maxdepth is not None:
-            super().rm(path, recursive=recursive, maxdepth=maxdepth)
+            items = self.expand_path(
+                path, recursive=recursive, maxdepth=maxdepth
+            )
+            # A glob can match a root too, so check them all before removing.
+            for item in items:
+                self._refuse_drive_root(item)
+            for item in reversed(items):
+                self.rm_file(item)
             return
-        removed: set[str] = set()
+        targets = []
+        folders: set[str] = set()
         # A folder sorts before what is in it, which goes with the folder.
         for item in sorted(self.expand_path(path)):
-            if not removed.isdisjoint(_ancestors(item)):
+            if not folders.isdisjoint(_ancestors(item)):
                 continue
-            item_id, is_folder = self._lookup_item(item)
+            self._refuse_drive_root(item)
+            # Like rmdir, refuse a path that two folders share.
+            item_id, is_folder = self._lookup_item(
+                item, refuse_shared_folder_name=True
+            )
+            targets.append((item, item_id, is_folder))
+            if is_folder:
+                folders.add(item.rstrip("/"))
+        for item, item_id, is_folder in targets:
             if is_folder:
                 self._remove_folder(item_id, item)
-                removed.add(item.rstrip("/"))
             else:
                 self._remove(item_id, item, is_folder=False)
 

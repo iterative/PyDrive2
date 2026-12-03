@@ -767,6 +767,18 @@ def make_tree(fs, path):
     fs.pipe_file(path + "/sub/c.txt", b"c")
 
 
+def create_item(drive, name, parent, folder=False):
+    """Create a folder, or a file whose content is its name."""
+    metadata = {"name": name, "parents": [parent]}
+    if folder:
+        metadata["mimeType"] = "application/vnd.google-apps.folder"
+    item = drive.CreateFile(metadata)
+    if not folder:
+        item.SetContentString(name)
+    pydrive_retry(item.Upload)
+    return item
+
+
 @pytest.fixture
 def tree(service_auth, fs_factory):
     """A folder with a.txt, sub/c.txt and a file in the trash.
@@ -779,13 +791,7 @@ def tree(service_auth, fs_factory):
     ids = {}
 
     def create(name, parent, folder=False):
-        metadata = {"name": name, "parents": [parent]}
-        if folder:
-            metadata["mimeType"] = "application/vnd.google-apps.folder"
-        item = drive.CreateFile(metadata)
-        if not folder:
-            item.SetContentString(name)
-        pydrive_retry(item.Upload)
+        item = create_item(drive, name, parent, folder)
         ids[name] = item["id"]
         return item
 
@@ -845,6 +851,26 @@ def state_on_drive(service_auth, file_id):
             return "is gone"
         raise
     return "is in the trash" if item["trashed"] else "is in place"
+
+
+def test_rm_recursive_of_a_path_two_folders_share_raises_and_keeps_both(
+    service_auth, fs_factory
+):
+    _, base_item = fs_factory()
+    drive = GoogleDrive(service_auth)
+    name = uuid.uuid4().hex
+    top = create_item(drive, name, base_item["id"], folder=True)["id"]
+    for file_name in ("a.txt", "b.txt"):
+        folder = create_item(drive, "dup", top, folder=True)
+        create_item(drive, file_name, folder["id"])
+    fs = GDriveFileSystem(base_item["id"], service_auth)
+    path = f"{base_item['id']}/{name}"
+
+    with pytest.raises(FileExistsError):
+        fs.rm([path + "/dup", path + "/dup/b.txt"], recursive=True)
+
+    kept = GDriveFileSystem(base_item["id"], service_auth).find(path)
+    assert kept == [path + "/dup/a.txt", path + "/dup/b.txt"]
 
 
 def test_rm_without_recursive_of_a_folder_with_files_raises_and_keeps_them(

@@ -11,6 +11,7 @@ import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
 from http.client import IncompleteRead
 from itertools import pairwise
+from pathlib import PurePosixPath
 from threading import Event
 from urllib.parse import urlsplit
 
@@ -3448,8 +3449,18 @@ def test_rm_of_a_drive_root_raises_before_any_request(mock_drive, root):
     with pytest.raises(PermissionError, match="Drive root"):
         fs.rm(root)
     with pytest.raises(PermissionError, match="Drive root"):
+        fs.rm(PurePosixPath(root), recursive=True)
+    with pytest.raises(PermissionError, match="Drive root"):
         fs.rm_file(root)
     assert requests == []
+
+
+def test_rm_of_a_glob_that_matches_the_root_removes_nothing(mock_drive):
+    file = {"id": "F", "name": "f", "mimeType": "text/plain"}
+    drive, requests = mock_drive(*[listing(file)] * 4)
+    with pytest.raises(PermissionError, match="Drive root"):
+        filesystem(drive).rm("root/**", recursive=True, maxdepth=1)
+    assert {r[1] for r in requests} == {"GET"}
 
 
 @pytest.mark.parametrize(
