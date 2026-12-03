@@ -1519,7 +1519,7 @@ class GDriveFileSystem(AbstractFileSystem):
         if not recursive or maxdepth is not None:
             super().rm(path, recursive=recursive, maxdepth=maxdepth)
             return
-        removed = set()
+        removed: set[str] = set()
         # A folder sorts before what is in it, which goes with the folder.
         for item in sorted(self.expand_path(path)):
             if not removed.isdisjoint(_ancestors(item)):
@@ -1548,7 +1548,7 @@ class GDriveFileSystem(AbstractFileSystem):
         self._require_scopes_that_list_everything(path)
         folder = self.client.CreateFile({"id": item_id})
         with self._forget_if_gone(item_id, path, is_folder=True):
-            _gdrive_retry_read(folder.FetchMetadata)(
+            _gdrive_retry_repeatable(folder.FetchMetadata)(
                 fields=f"capabilities/{capability}"
             )
         if not folder.get("capabilities", {}).get(capability):
