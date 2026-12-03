@@ -737,12 +737,14 @@ def test_cp_file_of_a_shortcut_after_the_answer_was_lost_leaves_one_copy(
 
 
 @pytest.fixture
-def folder_with_a_file(service_auth, request):
+def folder_with_a_file(service_auth, fs_factory, request):
     drive = GoogleDrive(service_auth)
+    base_id = fs_factory()[1]["id"]
     folder = drive.CreateFile(
         {
             "name": uuid.uuid4().hex,
             "mimeType": "application/vnd.google-apps.folder",
+            "parents": [base_id],
         }
     )
     pydrive_retry(folder.Upload)
@@ -753,35 +755,32 @@ def folder_with_a_file(service_auth, request):
     return folder["id"]
 
 
-def trash(service_auth, item_id):
-    pydrive_retry(GoogleDrive(service_auth).CreateFile({"id": item_id}).Trash)
-
-
-def assert_missing(fs, path):
+def assert_missing(fs, root):
+    child = f"{root}/a.txt"
+    for path in (root, child):
+        with pytest.raises(FileNotFoundError):
+            fs.ls(path)
+        with pytest.raises(FileNotFoundError):
+            fs.info(path)
+        assert not fs.exists(path)
     with pytest.raises(FileNotFoundError):
-        fs.ls(path)
-    with pytest.raises(FileNotFoundError):
-        fs.info(path)
-    assert not fs.exists(path)
+        fs.cat_file(child)
     # As for any missing path, find() and walk() return nothing.
-    assert fs.find(path) == []
-    assert list(fs.walk(path)) == []
+    assert fs.find(root) == []
+    assert list(fs.walk(root)) == []
 
 
-def test_folder_id_root_trashed_by_another_client_is_missing_after_invalidation(
+def test_folder_id_root_trashed_by_another_client_is_missing_with_or_without_cache(
     service_auth, folder_with_a_file
 ):
-    fs = GDriveFileSystem(folder_with_a_file, service_auth)
-    assert fs.ls(folder_with_a_file) == [f"{folder_with_a_file}/a.txt"]
-    trash(service_auth, folder_with_a_file)
+    root = folder_with_a_file
+    cached = GDriveFileSystem(root, service_auth, skip_instance_cache=True)
+    assert cached.ls(root) == [f"{root}/a.txt"]
+
+    pydrive_retry(GoogleDrive(service_auth).CreateFile({"id": root}).Trash)
+
     # The filesystem learns of changes by other clients when told to.
-    fs.invalidate_cache()
-    assert_missing(fs, folder_with_a_file)
-
-
-def test_filesystem_on_a_trashed_folder_id_is_missing_in_every_call(
-    service_auth, folder_with_a_file
-):
-    trash(service_auth, folder_with_a_file)
-    fs = GDriveFileSystem(folder_with_a_file, service_auth)
-    assert_missing(fs, folder_with_a_file)
+    cached.invalidate_cache()
+    assert_missing(cached, root)
+    new = GDriveFileSystem(root, service_auth, skip_instance_cache=True)
+    assert_missing(new, root)

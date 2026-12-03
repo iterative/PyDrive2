@@ -119,6 +119,29 @@ def test_find_trashed_root_id_skips_listing(mock_drive):
     assert "trashed" in query(stat)["fields"][0].split(",")
 
 
+@pytest.mark.parametrize(
+    "operation",
+    [
+        lambda fs: fs.info("FolderID/a.txt"),
+        lambda fs: fs.ls("FolderID/a.txt"),
+        lambda fs: fs.cat_file("FolderID/a.txt"),
+    ],
+    ids=["info", "ls", "cat_file"],
+)
+def test_path_under_a_trashed_folder_id_root_is_missing_while_drive_lists_it(
+    mock_drive, operation
+):
+    a_file = {"name": "a.txt", "id": "A", "mimeType": "text/plain"}
+    drive, requests = mock_drive(
+        response({"mimeType": FOLDER_MIME_TYPE, "trashed": True}),
+        listing(a_file),
+    )
+    with pytest.raises(FileNotFoundError):
+        operation(filesystem(drive, "FolderID"))
+    (stat,) = requests
+    assert "trashed" in query(stat)["fields"][0].split(",")
+
+
 @pytest.mark.parametrize("survivors", [[], [folder("empty", "B")]])
 def test_find_after_external_removal_of_a_cached_named_folder(
     mock_drive, survivors

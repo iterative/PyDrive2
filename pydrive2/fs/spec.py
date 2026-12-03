@@ -223,6 +223,12 @@ def _preferred_ids(children, withdirs):
     return preferred
 
 
+def _refuse_trashed(item, path):
+    # A trashed folder still lists its children for a while.
+    if item.get("trashed"):
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
+
+
 def _select_item_id(path, ids):
     if ids:
         return min(ids)
@@ -722,6 +728,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 metadata = self._get_root_metadata()
             except FileNotFoundError as exc:
                 raise PermissionError from exc
+            _refuse_trashed(metadata, self.root)
             if "appDataFolder" in metadata.get("spaces", ()):
                 params["spaces"] = "appDataFolder"
             elif metadata.get("driveId"):
@@ -879,10 +886,7 @@ class GDriveFileSystem(AbstractFileSystem):
         if base or self.root in _ROOT_ALIASES:
             return item_id, item_id in match.folders
         metadata = self._get_root_metadata()
-        if metadata.get("trashed"):
-            raise FileNotFoundError(
-                errno.ENOENT, os.strerror(errno.ENOENT), path
-            )
+        _refuse_trashed(metadata, path)
         return item_id, metadata.get("mimeType") == FOLDER_MIME_TYPE
 
     def _forget_new_ids(self):
@@ -974,10 +978,7 @@ class GDriveFileSystem(AbstractFileSystem):
         cached = base and self._dirs.has_directory(base, self.base)
         if not cached and root not in _ROOT_ALIASES:
             metadata = self._get_root_metadata(fresh=True)
-            if metadata.get("trashed"):
-                raise FileNotFoundError(
-                    errno.ENOENT, os.strerror(errno.ENOENT), root
-                )
+            _refuse_trashed(metadata, root)
             if metadata.get("mimeType") != FOLDER_MIME_TYPE:
                 if base:
                     raise NotADirectoryError(
@@ -1025,10 +1026,8 @@ class GDriveFileSystem(AbstractFileSystem):
                 gdrive_file = self.client.CreateFile({"id": item_id})
                 fields = _INFO_FIELDS if base else f"{_INFO_FIELDS},trashed"
                 _gdrive_retry_read(gdrive_file.FetchMetadata)(fields=fields)
-        if not base and gdrive_file.get("trashed"):
-            raise FileNotFoundError(
-                errno.ENOENT, os.strerror(errno.ENOENT), path
-            )
+        if not base:
+            _refuse_trashed(gdrive_file, path)
 
         return _file_entry(
             posixpath.join(bucket, base).rstrip("/"), gdrive_file
@@ -1047,11 +1046,7 @@ class GDriveFileSystem(AbstractFileSystem):
                     )
                 except FileNotFoundError as exc:
                     raise PermissionError from exc
-                # A trashed folder still lists its children for a while.
-                if root.get("trashed"):
-                    raise FileNotFoundError(
-                        errno.ENOENT, os.strerror(errno.ENOENT), path
-                    )
+                _refuse_trashed(root, path)
                 if root["mimeType"] != FOLDER_MIME_TYPE:
                     return [_file_entry(bucket, root, detail)]
 
@@ -1434,10 +1429,7 @@ class GDriveFileSystem(AbstractFileSystem):
                     errno.EPERM, "Cannot remove a Drive root", path
                 )
             item = self._get_root_metadata(fresh=True)
-            if item.get("trashed"):
-                raise FileNotFoundError(
-                    errno.ENOENT, os.strerror(errno.ENOENT), path
-                )
+            _refuse_trashed(item, path)
             if item.get("mimeType") != FOLDER_MIME_TYPE:
                 raise NotADirectoryError(
                     errno.ENOTDIR, os.strerror(errno.ENOTDIR), path
