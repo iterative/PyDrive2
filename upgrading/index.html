@@ -343,6 +343,10 @@ parent objects, or a list of <code class="docutils literal notranslate"><span cl
 additional file fields, use <code class="docutils literal notranslate"><span class="pre">FetchMetadata(fields=&quot;owners,capabilities&quot;)</span></code>
 or <code class="docutils literal notranslate"><span class="pre">FetchMetadata(fetch_all=True)</span></code>. On listings, include <code class="docutils literal notranslate"><span class="pre">id</span></code> in a
 custom selector when you will operate on the returned files.</p>
+<p><code class="docutils literal notranslate"><span class="pre">GetAbout()</span></code> now raises <code class="docutils literal notranslate"><span class="pre">ApiRequestError</span></code> when Drive rejects the
+request, like every other call. It used to let
+<code class="docutils literal notranslate"><span class="pre">googleapiclient.errors.HttpError</span></code> through; that error is now the
+<code class="docutils literal notranslate"><span class="pre">__cause__</span></code> of the new one.</p>
 <p>See <a class="reference internal" href="../filemanagement/"><span class="doc">File management made easy</span></a> for a Workspace import example and Google’s
 <a class="reference external" href="https://developers.google.com/workspace/drive/api/guides/v2-to-v3-reference">Drive v2 to v3 reference</a> for the full API mapping.</p>
 </section>
@@ -430,7 +434,7 @@ still has it keeps working.</p>
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=595e42f6"></script>
+</div><script src="../_static/documentation_options.js?v=cb17b89b"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>
