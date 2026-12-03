@@ -1407,6 +1407,17 @@ class GDriveFileSystem(AbstractFileSystem):
         )
         return IterStream(iter(_gdrive_retry_repeatable(fd.read), None))
 
+    def du(self, path, total=True, maxdepth=None, withdirs=False, **kwargs):
+        """Bytes used below a path, from one listing of the tree.
+
+        An item that Drive gives no size, such as a shortcut, counts as 0.
+        """
+        found = self.find(
+            path, maxdepth=maxdepth, withdirs=withdirs, detail=True, **kwargs
+        )
+        sizes = {name: entry["size"] or 0 for name, entry in found.items()}
+        return sum(sizes.values()) if total else sizes
+
     def rmdir(self, path):
         """Remove one empty Drive folder, honoring the trash_only setting."""
         root, base = self._split_mounted_path(path)
