@@ -145,7 +145,7 @@ def service_login(service_config):
     [
         pytest.param(
             lambda tmp_path: GoogleAuth(
-                settings_file_path("test_oauth_test_08.yaml")
+                settings_file_path("test_oauth_test_08.yaml", tmp_path)
             ),
             id="json-file-from-settings-file",
         ),

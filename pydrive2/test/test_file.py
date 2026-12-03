@@ -23,6 +23,7 @@ from pydrive2.test.test_util import (
     pydrive_retry,
     settings_file_path,
     setup_credentials,
+    upload_in_parts,
 )
 
 pytestmark = pytest.mark.drive
@@ -1216,3 +1217,22 @@ def test_CopyFileDifferentFolder(service_auth, temp_file):
     assert "copytestfile_copy" in [f["name"] for f in files]
 
     delete_uploaded_files(drive, [file1["id"], file2["id"], temp_dir["id"]])
+
+
+def test_update_of_a_large_file_in_several_parts_replaces_every_byte(
+    service_auth, uploaded_file, monkeypatch, tmp_path
+):
+    part = 256 * 1024
+    uploads = upload_in_parts(monkeypatch, part)
+    data = os.urandom(1024 * 1024 + 1)
+    source = tmp_path / "source"
+    source.write_bytes(data)
+
+    drive = GoogleDrive(service_auth)
+    update = drive.CreateFile({"id": uploaded_file["id"]})
+    update.SetContentFile(str(source))
+    pydrive_retry(update.Upload)
+
+    assert {(u.resumable(), u.chunksize()) for u in uploads} == {(True, part)}
+    reader = drive.CreateFile({"id": uploaded_file["id"]})
+    assert b"".join(pydrive_retry(reader.GetContentIOBuffer)) == data

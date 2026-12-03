@@ -3,10 +3,12 @@ import posixpath
 import random
 import re
 import time
-from itertools import chain
 from pathlib import Path
 from shutil import copyfile, rmtree
 
+from googleapiclient.http import MediaIoBaseUpload
+
+import pydrive2.files
 from pydrive2.files import ApiRequestError
 
 newline_pattern = re.compile(r"[\r\n]")
@@ -63,16 +65,18 @@ def pydrive_retry(call, *args, **kwargs):
     return _call_once(call, *args, **kwargs)
 
 
-def pydrive_list_item(drive, query, max_results=1000):
-    param = {"q": query, "pageSize": max_results}
+def upload_in_parts(monkeypatch, part_size):
+    """Send resumable uploads in parts of part_size and record each upload."""
+    uploads = []
 
-    file_list = drive.ListFile(param)
+    def media(*args, **kwargs):
+        upload = MediaIoBaseUpload(*args, **kwargs, chunksize=part_size)
+        uploads.append(upload)
+        return upload
 
-    # Isolate and decorate fetching of remote drive items in pages
-    get_list = lambda: pydrive_retry(next, file_list, None)
-
-    # Fetch pages until None is received, lazily flatten the thing
-    return chain.from_iterable(iter(get_list, None))
+    # PyDrive2 has no option for the part size, which is 100 MiB.
+    monkeypatch.setattr(pydrive2.files, "MediaIoBaseUpload", media)
+    return uploads
 
 
 def CreateRandomFileName():
