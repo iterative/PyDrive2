@@ -42,6 +42,14 @@ class GoogleDrive(ApiAttributeMixin):
         return GoogleDriveFileList(auth=self.auth, param=param)
 
     @LoadAuth
+    def _GenerateIds(self, count, space, kind):
+        """Ask Drive for IDs that new files or shortcuts can be created with."""
+        request = self.auth.service.files().generateIds(
+            count=count, space=space, type=kind
+        )
+        return self._Execute(request)["ids"]
+
+    @LoadAuth
     def GetAbout(self, fields="*"):
         """Return information about the Google Drive of the auth instance.
 

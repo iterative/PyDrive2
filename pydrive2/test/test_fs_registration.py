@@ -182,7 +182,11 @@ def test_copy_to_implicit_root(mock_drive):
     fs = fsspec.filesystem("gdrive", google_auth=drive.auth)
     fs.cp_file("root/source", "gdrive:///copy")
     _, copy = requests
-    assert json.loads(copy[2]) == {"name": "copy", "parents": ["root"]}
+    assert json.loads(copy[2]) == {
+        "id": "new-1",
+        "name": "copy",
+        "parents": ["root"],
+    }
 
 
 @pytest.mark.parametrize("method", ["info", "open", "get_file"])
