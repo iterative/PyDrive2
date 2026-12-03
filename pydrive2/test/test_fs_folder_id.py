@@ -50,11 +50,6 @@ def filesystem(service_auth, root, **options):
     )
 
 
-def content_on_drive(service_auth, file_id):
-    file = GoogleDrive(service_auth).CreateFile({"id": file_id})
-    return b"".join(pydrive_retry(file.GetContentIOBuffer))
-
-
 def ids_in(service_auth, folder_id):
     query = f"'{folder_id}' in parents"
     listing = GoogleDrive(service_auth).ListFile({"q": query})
@@ -154,9 +149,12 @@ def test_rmdir_for_good_refuses_a_folder_whose_files_are_in_the_trash(
     with pytest.raises(OSError) as error:
         for_good.rmdir(f"{root}/d")
     assert error.value.errno == errno.ENOTEMPTY
-    # The trashed file can still be restored.
-    assert content_on_drive(service_auth, file_id) == b"x"
+    restored = GoogleDrive(service_auth).CreateFile({"id": file_id})
+    pydrive_retry(restored.UnTrash)
+    pydrive_retry(restored.FetchMetadata, fields="trashed,parents")
+    assert (restored["trashed"], restored["parents"]) == (False, [folder_id])
 
+    filesystem(service_auth, root).rm_file(f"{root}/d/x.txt")
     filesystem(service_auth, root).rmdir(f"{root}/d")
     assert not filesystem(service_auth, root).exists(f"{root}/d")
 
