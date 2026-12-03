@@ -1,11 +1,11 @@
 import errno
+import json
 import os
 import posixpath
 import secrets
 import uuid
 from concurrent import futures
 from io import StringIO
-from itertools import count
 from urllib.parse import parse_qsl, urlsplit
 
 import fsspec
@@ -542,23 +542,32 @@ def test_get_file_callback(fs, tmpdir, remote_dir):
     assert callback.value == 40
 
 
+def carried_out(response, content):
+    if 200 <= response.status < 300:
+        return True
+    if response.status != 409:
+        return False
+    error = json.loads(content)["error"]["errors"][0]
+    return error["reason"] == "fileIdInUse"
+
+
 @pytest.fixture
 def lose_answers(service_auth, monkeypatch):
     """Send requests of this thread to Drive and lose their answers.
 
     Drive has done what a request asked by then, as when a connection
     drops while the answer is on its way. One answer is lost unless
-    `times` says more, after `skip` matching requests.
+    `times` says more.
 
     Only answers to requests Drive carried out are lost and counted: a
-    success, or a 409 that says an earlier try did the work. A refusal,
-    such as a rate limit under load, reaches the filesystem as it is.
+    success, or the 409 `fileIdInUse` that says an earlier try did the
+    work. Any other answer, such as a rate limit under load or a 308 that
+    asks for more of an upload, reaches the filesystem as it is.
     """
 
-    def install(lost_method, path_end, skip=0, times=1):
+    def install(lost_method, path_end, times=1):
         http = service_auth.Get_Http_Object()
         send = http.request
-        matches = count()
         lost = []
 
         def request(uri, method="GET", **kwargs):
@@ -566,8 +575,8 @@ def lose_answers(service_auth, monkeypatch):
             if (
                 method == lost_method
                 and urlsplit(uri).path.endswith(path_end)
-                and (answer[0].status < 400 or answer[0].status == 409)
-                and skip <= next(matches) < skip + times
+                and carried_out(*answer)
+                and len(lost) < times
             ):
                 lost.append(uri)
                 raise ConnectionResetError("the answer was lost")
