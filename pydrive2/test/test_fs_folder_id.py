@@ -131,13 +131,14 @@ def test_files_and_folders_under_a_folder_id_root(service_auth, root):
     fs.mv(f"{root}/a/y.txt", f"{root}/z.txt")
 
     reader = filesystem(service_auth, root)
-    assert reader.ls(root) == [f"{root}/a/", f"{root}/z.txt"]
+    # Drive lists in its own order.
+    assert sorted(reader.ls(root)) == [f"{root}/a/", f"{root}/z.txt"]
     assert reader.find(root) == [f"{root}/a/b/x.txt", f"{root}/z.txt"]
-    assert [(path, files) for path, _, files in reader.walk(root)] == [
-        (root, ["z.txt"]),
-        (f"{root}/a", []),
-        (f"{root}/a/b", ["x.txt"]),
-    ]
+    assert {path: files for path, _, files in reader.walk(root)} == {
+        root: ["z.txt"],
+        f"{root}/a": [],
+        f"{root}/a/b": ["x.txt"],
+    }
     assert reader.info(f"{root}/a")["type"] == "directory"
     assert reader.cat_file(f"{root}/z.txt") == b"line one\nline two\n"
 

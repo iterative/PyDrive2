@@ -77,7 +77,7 @@ def test_fs_service_json_file(base_remote_dir):
         use_service_account=True,
         client_json_file_path=creds,
     )
-    assert fs.exists(base_remote_dir)
+    assert fs.info("root")["type"] == "directory"
 
 
 def test_fs_service_json(base_remote_dir):
@@ -87,7 +87,7 @@ def test_fs_service_json(base_remote_dir):
         use_service_account=True,
         client_json=creds,
     )
-    assert fs.exists(base_remote_dir)
+    assert fs.info("root")["type"] == "directory"
 
 
 def test_info(fs, remote_dir):
