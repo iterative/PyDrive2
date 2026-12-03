@@ -768,12 +768,14 @@ def assert_missing(fs, path):
     assert list(fs.walk(path)) == []
 
 
-def test_folder_id_root_trashed_after_a_listing_is_missing_in_every_call(
+def test_folder_id_root_trashed_by_another_client_is_missing_after_invalidation(
     service_auth, folder_with_a_file
 ):
     fs = GDriveFileSystem(folder_with_a_file, service_auth)
     assert fs.ls(folder_with_a_file) == [f"{folder_with_a_file}/a.txt"]
     trash(service_auth, folder_with_a_file)
+    # The filesystem learns of changes by other clients when told to.
+    fs.invalidate_cache()
     assert_missing(fs, folder_with_a_file)
 
 

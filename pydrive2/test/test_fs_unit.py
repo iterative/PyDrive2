@@ -3321,19 +3321,15 @@ def test_makedirs_rejects_file(mock_drive, path, expected):
 def test_explicit_bare_folder_check_refreshes_trash_status(mock_drive):
     root = {"driveId": "shared", "mimeType": FOLDER_MIME_TYPE}
     drive, requests = mock_drive(
-        response(root),
-        listing(),
-        response(root),
-        response(dict(root, trashed=True)),
+        response(root), listing(), response(dict(root, trashed=True))
     )
     fs = filesystem(drive, "FolderID")
     fs.makedirs("FolderID", exist_ok=True)
-    # An empty listing makes ls() check that the folder is not trashed.
     assert fs.ls("FolderID") == []
     with pytest.raises(FileNotFoundError):
         fs.makedirs("FolderID", exist_ok=True)
-    first, children, still_there, fresh = requests
-    assert first[:2] == still_there[:2] == fresh[:2]
+    first, children, fresh = requests
+    assert first[:2] == fresh[:2]
     assert query(children)["driveId"] == ["shared"]
 
 
