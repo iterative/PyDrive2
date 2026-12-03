@@ -899,14 +899,20 @@ def test_cp_file_of_a_shortcut_after_the_answer_was_lost_leaves_one_copy(
 
 @pytest.fixture
 def sent_requests(service_auth, monkeypatch):
-    """The method and path of every request this thread sends to Drive."""
+    """The method and path of every request of this thread that Drive did.
+
+    A request that Drive refused, for example with a rate limit, and that
+    the filesystem then repeated, counts once.
+    """
     http = service_auth.Get_Http_Object()
     send = http.request
     sent = []
 
     def request(uri, method="GET", **kwargs):
-        sent.append((method, urlsplit(uri).path))
-        return send(uri, method, **kwargs)
+        response, content = send(uri, method, **kwargs)
+        if response.status < 400:
+            sent.append((method, urlsplit(uri).path))
+        return response, content
 
     monkeypatch.setattr(http, "request", request)
     monkeypatch.setattr(service_auth.thread_local, "http", http, raising=False)
