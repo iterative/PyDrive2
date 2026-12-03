@@ -3898,52 +3898,6 @@ def test_a_read_does_not_repeat_a_certificate_failure(mock_drive, mocker):
     sleep.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    ("lookups", "write", "sent"),
-    [
-        ([listing()], lambda fs: fs.makedirs("root/new"), '"id": "new-1"'),
-        (
-            [listing(NOTE)],
-            lambda fs: fs.cp_file("root/note", "root/copy"),
-            '"id": "new-1"',
-        ),
-        (
-            [listing(NOTE)],
-            lambda fs: fs.rm_file("root/note"),
-            '"trashed": true',
-        ),
-        (
-            [listing(), listing(NOTE)],
-            lambda fs: fs.mv("root/note", "root/renamed"),
-            '"name": "renamed"',
-        ),
-        ([], lambda fs: fs.pipe_file("root/new", b"data"), '"id": "new-1"'),
-    ],
-    ids=["create folder", "copy", "remove", "move", "upload"],
-)
-def test_a_write_that_keeps_timing_out_is_sent_four_times_with_the_same_content(
-    mock_drive, mocker, lookups, write, sent
-):
-    mocker.patch("time.sleep")
-    writes = []
-
-    def time_out_on_write(request):
-        uri, method, body, _ = request
-        if method != "GET":
-            writes.append((method, uri, sent in as_text(body)))
-            raise TimeoutError("The read operation timed out")
-
-    drive, _ = mock_drive(*lookups, on_request=time_out_on_write)
-    with pytest.raises(TimeoutError):
-        write(filesystem(drive))
-    assert writes == [writes[0]] * 4
-    assert writes[0][2]
-
-
-def as_text(body):
-    return body.decode() if isinstance(body, bytes) else body
-
-
 def test_mv_that_keeps_getting_a_server_error_sends_its_change_sixteen_times(
     mock_drive, mocker
 ):

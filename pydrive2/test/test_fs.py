@@ -543,14 +543,15 @@ def test_get_file_callback(fs, tmpdir, remote_dir):
 
 
 @pytest.fixture
-def lose_one_answer(service_auth, monkeypatch):
-    """Send a request of this thread to Drive and lose its answer.
+def lose_answers(service_auth, monkeypatch):
+    """Send requests of this thread to Drive and lose their answers.
 
-    Drive has done what the request asked by then, as when a connection
-    drops while the answer is on its way.
+    Drive has done what a request asked by then, as when a connection
+    drops while the answer is on its way. One answer is lost unless
+    `times` says more, after `skip` matching requests.
     """
 
-    def install(lost_method, path_end, skip=0):
+    def install(lost_method, path_end, skip=0, times=1):
         http = service_auth.Get_Http_Object()
         send = http.request
         matches = count()
@@ -561,7 +562,7 @@ def lose_one_answer(service_auth, monkeypatch):
             if (
                 method == lost_method
                 and urlsplit(uri).path.endswith(path_end)
-                and next(matches) == skip
+                and skip <= next(matches) < skip + times
             ):
                 lost.append(uri)
                 raise ConnectionResetError("the answer was lost")
@@ -587,69 +588,91 @@ def move_to_another_folder(fs, path):
     fs.mv(path + "/source", path + "/sub/new")
 
 
-@pytest.mark.parametrize(
-    ("method", "path_end", "write", "left"),
-    [
-        pytest.param(
-            "POST",
-            "/drive/v3/files",
-            lambda fs, path: fs.makedirs(path + "/new"),
-            ["new", "source"],
-            id="create folder",
-        ),
-        pytest.param(
-            "POST",
-            "/upload/drive/v3/files",
-            lambda fs, path: fs.pipe_file(path + "/new", b"data"),
-            ["new", "source"],
-            id="upload",
-        ),
-        pytest.param(
-            "POST",
-            "/copy",
-            lambda fs, path: fs.cp_file(path + "/source", path + "/new"),
-            ["new", "source"],
-            id="copy",
-        ),
-        pytest.param(
-            "PATCH",
-            "",
-            lambda fs, path: fs.mv(path + "/source", path + "/new"),
-            ["new"],
-            id="rename",
-        ),
-        pytest.param(
-            "PATCH",
-            "",
-            move_to_another_folder,
-            ["sub", "sub/new"],
-            id="move",
-        ),
-        pytest.param(
-            "PATCH",
-            "",
-            lambda fs, path: fs.rm_file(path + "/source"),
-            [],
-            id="trash",
-        ),
-    ],
-)
+WRITES = [
+    pytest.param(
+        "POST",
+        "/drive/v3/files",
+        lambda fs, path: fs.makedirs(path + "/new"),
+        ["new", "source"],
+        id="create folder",
+    ),
+    pytest.param(
+        "POST",
+        "/upload/drive/v3/files",
+        lambda fs, path: fs.pipe_file(path + "/new", b"data"),
+        ["new", "source"],
+        id="upload",
+    ),
+    pytest.param(
+        "POST",
+        "/copy",
+        lambda fs, path: fs.cp_file(path + "/source", path + "/new"),
+        ["new", "source"],
+        id="copy",
+    ),
+    pytest.param(
+        "PATCH",
+        "",
+        lambda fs, path: fs.mv(path + "/source", path + "/new"),
+        ["new"],
+        id="rename",
+    ),
+    pytest.param(
+        "PATCH",
+        "",
+        move_to_another_folder,
+        ["sub", "sub/new"],
+        id="move",
+    ),
+    pytest.param(
+        "PATCH",
+        "",
+        lambda fs, path: fs.rm_file(path + "/source"),
+        [],
+        id="trash",
+    ),
+]
+
+
+@pytest.mark.parametrize(("method", "path_end", "write", "left"), WRITES)
 def test_write_after_drive_did_it_and_the_answer_was_lost_leaves_one_result(
-    fs, fs_factory, remote_dir, lose_one_answer, method, path_end, write, left
+    fs, fs_factory, remote_dir, lose_answers, method, path_end, write, left
 ):
     fs.pipe_file(remote_dir + "/source", b"data")
-    lost = lose_one_answer(method, path_end)
+    lost = lose_answers(method, path_end)
     write(fs, remote_dir)
     assert len(lost) == 1
     assert items_below(fs_factory()[0], remote_dir) == left
 
 
+@pytest.mark.parametrize(("method", "path_end", "write", "left"), WRITES)
+def test_write_whose_answers_keep_getting_lost_stops_with_one_result(
+    fs,
+    fs_factory,
+    remote_dir,
+    lose_answers,
+    mocker,
+    method,
+    path_end,
+    write,
+    left,
+):
+    mocker.patch("time.sleep")
+    fs.pipe_file(remote_dir + "/source", b"data")
+    lost = lose_answers(method, path_end, times=10)
+    with pytest.raises(ConnectionResetError):
+        write(fs, remote_dir)
+    # One try and three repeats, and Drive did the write once.
+    assert len(lost) == 4
+    assert items_below(fs_factory()[0], remote_dir) == left
+
+
 def test_large_upload_after_the_answer_to_its_last_part_was_lost_leaves_one_file(
-    fs, fs_factory, remote_dir, lose_one_answer
+    fs, fs_factory, remote_dir, lose_answers
 ):
     data = os.urandom(2 * 1024 * 1024)
     fs.makedirs(remote_dir)
-    lost = lose_one_answer("PUT", "")
+    lost = lose_answers("PUT", "")
     fs.pipe_file(remote_dir + "/large", data)
     assert len(lost) == 1
     check = fs_factory()[0]
@@ -658,13 +681,13 @@ def test_large_upload_after_the_answer_to_its_last_part_was_lost_leaves_one_file
 
 
 def test_delete_after_drive_did_it_and_the_answer_was_lost_removes_the_file(
-    base_remote_dir, service_auth, fs, fs_factory, remote_dir, lose_one_answer
+    base_remote_dir, service_auth, fs, fs_factory, remote_dir, lose_answers
 ):
     fs.pipe_file(remote_dir + "/source", b"data")
     deleting = GDriveFileSystem(
         base_remote_dir, service_auth, trash_only=False
     )
-    lost = lose_one_answer("DELETE", "")
+    lost = lose_answers("DELETE", "")
     deleting.rm_file(remote_dir + "/source")
     assert len(lost) == 1
     assert items_below(fs_factory()[0], remote_dir) == []
@@ -702,11 +725,11 @@ def test_cp_file_copies_a_google_doc_which_drive_gives_its_own_id(
 
 
 def test_cp_file_of_a_shortcut_after_the_answer_was_lost_leaves_one_copy(
-    fs, fs_factory, remote_dir, workspace_files, lose_one_answer
+    fs, fs_factory, remote_dir, workspace_files, lose_answers
 ):
     fs.makedirs(remote_dir)
     # Drive refuses the first copy, which carries an ID meant for files.
-    lost = lose_one_answer("POST", "/copy", skip=1)
+    lost = lose_answers("POST", "/copy", skip=1)
     fs.cp_file(f"root/{workspace_files}-link", remote_dir + "/copy")
     assert len(lost) == 1
     assert items_below(fs_factory()[0], remote_dir) == ["copy"]
