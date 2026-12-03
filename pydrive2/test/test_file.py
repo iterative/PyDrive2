@@ -483,54 +483,22 @@ def test_Files_Get_Content_Buffer(service_auth, delete_after_test, temp_file):
     assert "".join(iter(buffer2)) == content
 
 
-# A file shared by link before 2021: Drive serves it only with its key.
+# A file shared by link before 2021. Drive serves it only with its key to
+# an account that has not opened it recently.
 LINK_SHARED_FILE = {"id": "0BxphPoRgwhnodHNjS3JESnFNS1E"}
 RESOURCE_KEY = "0-vjzOveuin3fnf4LUlfsD3A"
 
 
-def test_metadata_of_a_link_shared_file_without_its_resource_key_is_404(
-    service_auth,
-):
-    file = GoogleDrive(service_auth).CreateFile(LINK_SHARED_FILE)
-    with pytest.raises(ApiRequestError) as error:
-        pydrive_retry(file.FetchMetadata, fields="name")
-    assert error.value.error["code"] == 404
-
-
-def test_metadata_of_a_link_shared_file_with_its_resource_key_is_served(
-    service_auth,
-):
+def test_link_shared_file_with_its_resource_key_is_served(service_auth):
     file = GoogleDrive(service_auth).CreateFile(
         dict(LINK_SHARED_FILE, resourceKey=RESOURCE_KEY)
     )
-    pydrive_retry(file.FetchMetadata, fields="name")
-    assert file["name"] == "N48E012.zip"
-
-
-def test_download_of_a_link_shared_file_without_its_resource_key_is_404(
-    service_auth,
-):
-    file = GoogleDrive(service_auth).CreateFile(
-        dict(LINK_SHARED_FILE, mimeType="application/zip")
-    )
-    with pytest.raises(ApiRequestError) as error:
-        pydrive_retry(file.GetContentIOBuffer, chunksize=1024)
-    assert error.value.error["code"] == 404
-
-
-def test_download_of_a_link_shared_file_with_its_resource_key_is_served(
-    service_auth,
-):
-    file = GoogleDrive(service_auth).CreateFile(
-        dict(
-            LINK_SHARED_FILE,
-            resourceKey=RESOURCE_KEY,
-            mimeType="application/zip",
-        )
-    )
+    pydrive_retry(file.FetchMetadata, fields="id")
     # The first kilobyte is enough to show that Drive serves the content.
     stream = pydrive_retry(file.GetContentIOBuffer, chunksize=1024)
-    assert len(stream.read()) == 1024
+    chunk = stream.read()
+    assert len(chunk) == 1024
+    assert chunk.startswith(b"PK\x03\x04")
 
 
 def test_Upload_Download_Empty_File(

@@ -22,6 +22,36 @@ from pydrive2.files import (
 from pydrive2.test.http_mock import error_response, query, response
 
 
+# The CI account opens the real link-shared file in test_file.py, and Drive
+# then serves it without the key, so only a mock shows the header is needed.
+@pytest.mark.parametrize(
+    "read",
+    [
+        lambda file: file.FetchMetadata(fields="id"),
+        lambda file: file.GetContentIOBuffer().read(),
+    ],
+    ids=["metadata", "download"],
+)
+@pytest.mark.parametrize(
+    ("metadata", "header"),
+    [
+        ({"id": "file", "resourceKey": "key"}, "file/key"),
+        ({"id": "file"}, None),
+    ],
+    ids=["with-key", "without-key"],
+)
+def test_request_for_a_file_carries_its_resource_key(
+    mock_drive, read, metadata, header
+):
+    body = b'{"id": "file"}'
+    drive, requests = mock_drive(
+        ({"status": "200", "content-length": str(len(body))}, body)
+    )
+    read(drive.CreateFile(metadata))
+    (request,) = requests
+    assert request[3].get("X-Goog-Drive-Resource-Keys") == header
+
+
 @pytest.mark.parametrize("kind", ["folder", "shortcut"])
 def test_get_content_of_non_downloadable_file(mock_drive, kind):
     drive, requests = mock_drive(
