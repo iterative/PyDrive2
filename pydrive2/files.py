@@ -3,8 +3,8 @@ import io
 import json
 import mimetypes
 import os
+from contextlib import contextmanager
 
-from google.auth.exceptions import RefreshError as GoogleRefreshError
 from googleapiclient import errors
 from googleapiclient.http import (
     DEFAULT_CHUNK_SIZE,
@@ -18,7 +18,7 @@ from .apiattr import (
     ApiResource,
     ApiResourceList,
 )
-from .auth import LoadAuth, RefreshError, _refresh_failure
+from .auth import LoadAuth, _refresh_errors
 
 FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
 DEFAULT_FILE_FIELDS = (
@@ -159,6 +159,17 @@ class ApiRequestError(IOError):
         return details[0].get(field, "")
 
 
+@contextmanager
+def _request_errors():
+    """Raise PyDrive2's errors for a failed Drive request."""
+    # google-auth can refresh the token during the request and fail.
+    with _refresh_errors():
+        try:
+            yield
+        except errors.HttpError as error:
+            raise ApiRequestError(error) from error
+
+
 class FileNotDownloadableError(RuntimeError):
     """Error trying to download file that is not downloadable."""
 
@@ -174,17 +185,12 @@ class _FileMetadataPages(ApiResourceList):
         fields = params.get("fields") or f"files({DEFAULT_FILE_FIELDS})"
         # Keep the cursor even when the caller selects only file fields.
         params["fields"] = _ensure_field(fields, "nextPageToken")
-        try:
+        with _request_errors():
             self.metadata = (
                 self.auth.service.files()
                 .list(**params)
                 .execute(http=self.http)
             )
-        except errors.HttpError as error:
-            raise ApiRequestError(error)
-        except GoogleRefreshError as error:
-            # google-auth refreshed the token during the request and failed.
-            raise RefreshError(_refresh_failure(error)) from error
 
         return self.metadata.get("files", [])
 
@@ -246,12 +252,8 @@ class MediaIoReadable:
         self._buffer = self._read_chunk() if pre_buffer else None
 
     def _next_chunk(self):
-        try:
+        with _request_errors():
             status, self.done = self.downloader.next_chunk()
-        except errors.HttpError as error:
-            raise ApiRequestError(error) from error
-        except GoogleRefreshError as error:
-            raise RefreshError(_refresh_failure(error)) from error
         self.size = status.total_size
         self.progress = status.resumable_progress
         return self._fd.read()
@@ -835,12 +837,8 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
         return file_id
 
     def _Execute(self, request):
-        try:
+        with _request_errors():
             return self._AddResourceKeyHeaders(request).execute(http=self.http)
-        except errors.HttpError as error:
-            raise ApiRequestError(error) from error
-        except GoogleRefreshError as error:
-            raise RefreshError(_refresh_failure(error)) from error
 
     def _WrapRequest(self, request):
         """Replaces request.http with self.http.

@@ -4,7 +4,7 @@ import json
 import os
 import threading
 import webbrowser
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from functools import wraps
 from inspect import signature
 from pathlib import Path
@@ -73,6 +73,15 @@ def _refresh_failure(exc):
     if not isinstance(description, str):
         return f"Access token refresh failed: ({code})"
     return f"Access token refresh failed: ({code}) {description}"
+
+
+@contextmanager
+def _refresh_errors():
+    """Raise PyDrive2's RefreshError when google-auth cannot refresh."""
+    try:
+        yield
+    except GoogleRefreshError as exc:
+        raise RefreshError(_refresh_failure(exc)) from exc
 
 
 _auth_creation_lock = threading.Lock()
@@ -745,10 +754,8 @@ class GoogleAuth(ApiAttributeMixin):
                 if isinstance(self.http, AuthorizedHttp)
                 else self.http
             )
-            try:
+            with _refresh_errors():
                 self.credentials.refresh(Request(http))
-            except GoogleRefreshError as exc:
-                raise RefreshError(_refresh_failure(exc)) from exc
             if (
                 user
                 and self.settings.get("save_credentials")

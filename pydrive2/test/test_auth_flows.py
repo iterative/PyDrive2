@@ -27,6 +27,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.serialization import pkcs12
 from filelock import Timeout
 from google.auth import jwt
+from google.auth.exceptions import RefreshError as GoogleRefreshError
 from google.oauth2.credentials import Credentials
 from google_auth_httplib2 import AuthorizedHttp, Request
 
@@ -283,23 +284,6 @@ def test_refresh_after_a_failed_token_response_reports_only_its_oauth_error(
     assert str(error.value) == message
 
 
-@pytest.mark.drive
-def test_refresh_after_google_refuses_the_client_reports_its_oauth_error():
-    auth = GoogleAuth(settings_file=None)
-    auth.credentials = Credentials(
-        "made-up-token",
-        refresh_token="made-up-refresh-token",
-        client_id="000000000000-made-up.apps.googleusercontent.com",
-        client_secret="made-up-secret",
-        token_uri=TOKEN_URI,
-    )
-    with pytest.raises(RefreshError) as error:
-        auth.Refresh()
-    message = str(error.value)
-    assert message.startswith("Access token refresh failed: (invalid_client) ")
-    assert "{" not in message
-
-
 @pytest.fixture
 def login_drive_rejects():
     """A login whose token Drive rejects and whose refresh Google refuses.
@@ -323,6 +307,7 @@ def login_drive_rejects():
 @pytest.mark.parametrize(
     "request_drive",
     [
+        pytest.param(lambda auth: auth.Refresh(), id="refresh"),
         pytest.param(
             lambda auth: (
                 GoogleDrive(auth).CreateFile({"id": "root"}).FetchMetadata()
@@ -356,6 +341,7 @@ def test_request_whose_token_refresh_fails_raises_refresh_error(
     message = str(error.value)
     assert message.startswith("Access token refresh failed: (invalid_client) ")
     assert "{" not in message
+    assert isinstance(error.value.__cause__, GoogleRefreshError)
 
 
 @pytest.mark.drive
