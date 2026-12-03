@@ -561,7 +561,7 @@ def test_expanding_a_bounded_glob_does_not_list_children(mock_drive, pattern):
     ("maxdepth", "error", "message"),
     [
         (True, TypeError, "detail=True"),
-        (False, TypeError, "detail=True"),
+        (False, TypeError, "detail=False"),
         (0, ValueError, "maxdepth"),
         (-1, ValueError, "maxdepth"),
     ],

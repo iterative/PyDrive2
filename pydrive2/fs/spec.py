@@ -1155,7 +1155,7 @@ class GDriveFileSystem(AbstractFileSystem):
         if isinstance(maxdepth, bool):
             raise TypeError(
                 "find() takes maxdepth as its second argument. "
-                "Pass detail by keyword: find(path, detail=True)."
+                f"Pass detail by keyword: find(path, detail={maxdepth})."
             )
         root, base = self._split_mounted_path(path)
         if maxdepth is not None and maxdepth < 1:
