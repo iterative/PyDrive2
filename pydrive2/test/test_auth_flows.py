@@ -11,7 +11,7 @@ import webbrowser
 from base64 import urlsafe_b64encode
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from http.client import HTTPConnection
 from pathlib import Path
@@ -295,6 +295,64 @@ def test_refresh_after_google_refuses_the_client_reports_its_oauth_error():
     )
     with pytest.raises(RefreshError) as error:
         auth.Refresh()
+    message = str(error.value)
+    assert message.startswith("Access token refresh failed: (invalid_client) ")
+    assert "{" not in message
+
+
+@pytest.fixture
+def login_drive_rejects():
+    """A login whose token Drive rejects and whose refresh Google refuses.
+
+    The token has not expired by the clock, so no refresh happens before
+    a request: google-auth refreshes after Drive answers 401.
+    """
+    auth = GoogleAuth(settings_file=None)
+    auth.credentials = Credentials(
+        "made-up-token",
+        refresh_token="made-up-refresh-token",
+        client_id="000000000000-made-up.apps.googleusercontent.com",
+        client_secret="made-up-secret",
+        token_uri=TOKEN_URI,
+        expiry=datetime.now(UTC).replace(tzinfo=None) + timedelta(hours=1),
+    )
+    return auth
+
+
+@pytest.mark.drive
+@pytest.mark.parametrize(
+    "request_drive",
+    [
+        pytest.param(
+            lambda auth: (
+                GoogleDrive(auth).CreateFile({"id": "root"}).FetchMetadata()
+            ),
+            id="file-metadata",
+        ),
+        pytest.param(
+            lambda auth: GoogleDrive(auth).ListFile().GetList(),
+            id="file-list",
+        ),
+        pytest.param(
+            lambda auth: (
+                GoogleDrive(auth)
+                .CreateFile({"id": "root"})
+                .GetContentIOBuffer()
+            ),
+            id="download",
+        ),
+        pytest.param(lambda auth: GoogleDrive(auth).GetAbout(), id="about"),
+        pytest.param(
+            lambda auth: GDriveFileSystem("root", auth).ls("root"),
+            id="filesystem",
+        ),
+    ],
+)
+def test_request_whose_token_refresh_fails_raises_refresh_error(
+    login_drive_rejects, request_drive
+):
+    with pytest.raises(RefreshError) as error:
+        request_drive(login_drive_rejects)
     message = str(error.value)
     assert message.startswith("Access token refresh failed: (invalid_client) ")
     assert "{" not in message

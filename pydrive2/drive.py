@@ -1,7 +1,8 @@
+from google.auth.exceptions import RefreshError as GoogleRefreshError
 from googleapiclient import errors
 
 from .apiattr import ApiAttributeMixin
-from .auth import LoadAuth
+from .auth import LoadAuth, RefreshError, _refresh_failure
 from .files import ApiRequestError, GoogleDriveFile, GoogleDriveFileList
 
 
@@ -66,3 +67,5 @@ class GoogleDrive(ApiAttributeMixin):
             return request.execute(http=self.auth.thread_local.http)
         except errors.HttpError as error:
             raise ApiRequestError(error) from error
+        except GoogleRefreshError as error:
+            raise RefreshError(_refresh_failure(error)) from error

@@ -4,6 +4,7 @@ import json
 import mimetypes
 import os
 
+from google.auth.exceptions import RefreshError as GoogleRefreshError
 from googleapiclient import errors
 from googleapiclient.http import (
     DEFAULT_CHUNK_SIZE,
@@ -17,7 +18,7 @@ from .apiattr import (
     ApiResource,
     ApiResourceList,
 )
-from .auth import LoadAuth
+from .auth import LoadAuth, RefreshError, _refresh_failure
 
 FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
 DEFAULT_FILE_FIELDS = (
@@ -181,6 +182,9 @@ class _FileMetadataPages(ApiResourceList):
             )
         except errors.HttpError as error:
             raise ApiRequestError(error)
+        except GoogleRefreshError as error:
+            # google-auth refreshed the token during the request and failed.
+            raise RefreshError(_refresh_failure(error)) from error
 
         return self.metadata.get("files", [])
 
@@ -246,6 +250,8 @@ class MediaIoReadable:
             status, self.done = self.downloader.next_chunk()
         except errors.HttpError as error:
             raise ApiRequestError(error) from error
+        except GoogleRefreshError as error:
+            raise RefreshError(_refresh_failure(error)) from error
         self.size = status.total_size
         self.progress = status.resumable_progress
         return self._fd.read()
@@ -833,6 +839,8 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
             return self._AddResourceKeyHeaders(request).execute(http=self.http)
         except errors.HttpError as error:
             raise ApiRequestError(error) from error
+        except GoogleRefreshError as error:
+            raise RefreshError(_refresh_failure(error)) from error
 
     def _WrapRequest(self, request):
         """Replaces request.http with self.http.
