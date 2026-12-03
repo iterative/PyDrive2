@@ -1425,36 +1425,71 @@ class GDriveFileSystem(AbstractFileSystem):
 
         A range is read with one request that asks Drive for those bytes.
         """
-        if start is None and end is None:
-            return super().cat_file(path, **kwargs)
-        start = start or 0
-        if end is not None and (start < 0 or end < 0):
-            size = self.info(path)["size"]
-            if size is None:  # A Google Workspace file has no size.
-                return super().cat_file(path)[start:end]
-            start, end, _ = slice(start, end).indices(size)
-        if end is not None and end <= start:
-            return b""
+        # Options such as compression change the bytes, so fsspec reads them.
+        if (start is None and end is None) or kwargs.get("compression"):
+            return super().cat_file(path, start=start, end=end, **kwargs)
+        first, last = start or 0, end
+        need_size = (first < 0 and last is not None) or (last or 0) < 0
         with _translate_not_found(path):
-            item_id = self._get_item_id(path)
-        file = self.client.CreateFile({"id": item_id})
-        read = _gdrive_retry_repeatable(file._GetContentRange)
-        try:
-            return read(
-                start,
-                None if end is None else end - 1,
-                acknowledge_abuse=self._acknowledge_abuse,
+            item_id, size = self._file_for_range(path, need_size)
+            if need_size and size is None:
+                # Drive exports a Google Workspace file only as a whole.
+                return super().cat_file(path, **kwargs)[start:end]
+            if need_size:
+                first, last, _ = slice(first, last).indices(size)
+            if last is not None and last <= first:
+                return b""
+            file = self.client.CreateFile({"id": item_id})
+            try:
+                return _gdrive_retry_repeatable(file._GetContentRange)(
+                    first,
+                    None if last is None else last - 1,
+                    acknowledge_abuse=self._acknowledge_abuse,
+                )
+            except ApiRequestError as error:
+                if error.GetField("reason") != "fileNotDownloadable":
+                    raise
+        if item_id == self.root:
+            # A folder opened by its ID cannot be downloaded either.
+            self._file_for_range(path, need_size=True)
+        return super().cat_file(path, **kwargs)[start:end]
+
+    def _file_for_range(self, path, need_size):
+        """The ID of the file at the path and, when needed, its size."""
+        _, base = self._split_mounted_path(path)
+        if base or self.root in _ROOT_ALIASES:
+            match, _ = self._lookup_path(base)
+            item_id = _select_item_id(path, match.ids)
+            if item_id in match.folders:
+                raise IsADirectoryError(
+                    errno.EISDIR, os.strerror(errno.EISDIR), path
+                )
+            return item_id, next(
+                file.size for file in match.files if file.id == item_id
             )
-        except ApiRequestError as error:
-            if error.GetField("reason") != "fileNotDownloadable":
-                raise
-        # Drive exports a Google Workspace file only as a whole.
-        return super().cat_file(path)[start:end]
+        if not need_size:
+            return self.root, None
+        item = self._get_root_metadata(
+            fresh=True, fields=f"driveId,trashed,{_INFO_FIELDS}"
+        )
+        if item.get("trashed"):
+            raise FileNotFoundError(
+                errno.ENOENT, os.strerror(errno.ENOENT), path
+            )
+        if item["mimeType"] == FOLDER_MIME_TYPE:
+            raise IsADirectoryError(
+                errno.EISDIR, os.strerror(errno.EISDIR), path
+            )
+        size = item.get("size")
+        return self.root, None if size is None else int(size)
 
     def head(self, path, size=1024):
         return self.cat_file(path, 0, size)
 
     def tail(self, path, size=1024):
+        # As in fsspec, no size or a negative one returns nothing.
+        if size <= 0:
+            return b""
         return self.cat_file(path, -size)
 
     def rmdir(self, path):
