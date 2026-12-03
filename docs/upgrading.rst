@@ -105,6 +105,11 @@ additional file fields, use ``FetchMetadata(fields="owners,capabilities")``
 or ``FetchMetadata(fetch_all=True)``. On listings, include ``id`` in a
 custom selector when you will operate on the returned files.
 
+``GetAbout()`` now raises ``ApiRequestError`` when Drive rejects the
+request, like every other call. It used to let
+``googleapiclient.errors.HttpError`` through; that error is now the
+``__cause__`` of the new one.
+
 See :doc:`filemanagement` for a Workspace import example and Google's
 `Drive v2 to v3 reference`_ for the full API mapping.
 

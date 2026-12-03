@@ -1,6 +1,8 @@
+from googleapiclient import errors
+
 from .apiattr import ApiAttributeMixin
 from .auth import LoadAuth
-from .files import GoogleDriveFile, GoogleDriveFileList
+from .files import ApiRequestError, GoogleDriveFile, GoogleDriveFileList
 
 
 class GoogleDrive(ApiAttributeMixin):
@@ -45,9 +47,14 @@ class GoogleDrive(ApiAttributeMixin):
 
         :param fields: Drive About fields to return. Defaults to all fields.
         :returns: A dictionary of Google Drive information like user, usage, quota etc.
+        :raises: ApiRequestError
         """
-        return (
-            self.auth.service.about()
-            .get(fields=fields or "*")
-            .execute(http=self.http)
-        )
+        request = self.auth.service.about().get(fields=fields or "*")
+        return self._Execute(request)
+
+    def _Execute(self, request):
+        try:
+            # Threads share this object, so self.http may be another thread's.
+            return request.execute(http=self.auth.thread_local.http)
+        except errors.HttpError as error:
+            raise ApiRequestError(error) from error
