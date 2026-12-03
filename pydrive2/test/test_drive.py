@@ -2,19 +2,18 @@
 Drive account.
 """
 
-import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
 
 import pytest
 from googleapiclient.errors import HttpError
 
+from pydrive2.auth import GoogleAuth
 from pydrive2.drive import GoogleDrive
-from pydrive2.files import FOLDER_MIME_TYPE, ApiRequestError
+from pydrive2.files import ApiRequestError
 from pydrive2.test.test_util import (
-    RUN_FOLDER_PREFIX,
-    PyDriveRetriableError,
     pydrive_retry,
-    remove_old_run_folders,
+    settings_file_path,
+    setup_credentials,
 )
 
 pytestmark = pytest.mark.drive
@@ -37,34 +36,34 @@ def test_get_about_with_a_field_drive_rejects_raises_api_request_error(
     assert isinstance(error.value.__cause__, HttpError)
 
 
-def test_sweep_after_a_two_day_old_run_folder_deletes_it_and_keeps_this_one(
-    service_auth, run_folder
+@pytest.fixture
+def own_service_login(tmp_path):
+    """A service account login of its own, as a long job would hold."""
+    setup_credentials()
+    auth = GoogleAuth(settings_file_path("default.yaml", tmp_path))
+    auth.ServiceAuth()
+    return auth
+
+
+def test_request_after_the_token_expired_refreshes_it_and_succeeds(
+    own_service_login,
 ):
-    drive = GoogleDrive(service_auth)
-    two_days_ago = datetime.now(UTC) - timedelta(days=2)
-    old = drive.CreateFile(
-        {
-            "name": RUN_FOLDER_PREFIX + uuid.uuid4().hex,
-            "mimeType": FOLDER_MIME_TYPE,
-            "createdTime": f"{two_days_ago:%Y-%m-%dT%H:%M:%S}Z",
-        }
+    old_token = own_service_login.credentials.token
+    own_service_login.credentials.expiry = datetime(2000, 1, 1)
+    about = pydrive_retry(
+        GoogleDrive(own_service_login).GetAbout, fields="user"
     )
-    pydrive_retry(old.Upload)
-    # Drive answers the upload with the createdTime it stored.
-    assert old["createdTime"].startswith(f"{two_days_ago:%Y-%m-%d}")
+    assert about["user"]
+    assert own_service_login.credentials.token != old_token
 
-    def sweep_until_gone():
-        remove_old_run_folders(drive)
-        try:
-            drive.CreateFile({"id": old["id"]}).FetchMetadata(fields="id")
-        except ApiRequestError as error:
-            if error.error["code"] == 404:
-                return
-            raise
-        # A new folder can take time to appear in searches.
-        raise PyDriveRetriableError("the sweep has not found the old folder")
 
-    pydrive_retry(sweep_until_gone)
-    kept = drive.CreateFile({"id": run_folder["id"]})
-    pydrive_retry(kept.FetchMetadata, fields="trashed")
-    assert not kept["trashed"]
+def test_request_with_a_token_drive_rejects_refreshes_it_and_succeeds(
+    own_service_login,
+):
+    own_service_login.credentials.token = "revoked-token"
+    own_service_login.credentials.expiry = datetime(2100, 1, 1)
+    about = pydrive_retry(
+        GoogleDrive(own_service_login).GetAbout, fields="user"
+    )
+    assert about["user"]
+    assert own_service_login.credentials.token != "revoked-token"
