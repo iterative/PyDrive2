@@ -1424,11 +1424,17 @@ class GDriveFileSystem(AbstractFileSystem):
 
         An item that Drive gives no size, such as a shortcut, counts as 0.
         """
-        found = self.find(
-            path, maxdepth=maxdepth, withdirs=withdirs, detail=True, **kwargs
-        )
-        sizes = {name: entry["size"] or 0 for name, entry in found.items()}
-        return sum(sizes.values()) if total else sizes
+        kwargs["detail"] = True
+        found = self.find(path, maxdepth=maxdepth, withdirs=withdirs, **kwargs)
+        if total:
+            return sum(entry["size"] or 0 for entry in found.values())
+        sizes = {}
+        for name, entry in found.items():
+            if entry["type"] == "directory":
+                # info() spells a directory name with a slash at the end.
+                name = name.rstrip("/") + "/"
+            sizes[name] = entry["size"] or 0
+        return sizes
 
     def rmdir(self, path):
         """Remove one empty Drive folder, honoring the trash_only setting."""
