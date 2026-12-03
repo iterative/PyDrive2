@@ -734,3 +734,74 @@ def test_cp_file_of_a_shortcut_after_the_answer_was_lost_leaves_one_copy(
     fs.cp_file(f"root/{workspace_files}-link", remote_dir + "/copy")
     assert len(lost) == 1
     assert items_below(fs_factory()[0], remote_dir) == ["copy"]
+
+
+@pytest.fixture
+def downloads(service_auth, monkeypatch):
+    """The range asked for and the bytes received in each download."""
+    http = service_auth.Get_Http_Object()
+    send = http.request
+    seen = []
+
+    def request(uri, method="GET", body=None, headers=None, **kwargs):
+        response, content = send(
+            uri, method, body=body, headers=headers, **kwargs
+        )
+        if "alt=media" in uri:
+            asked = {k.lower(): v for k, v in (headers or {}).items()}
+            seen.append((asked.get("range"), len(content)))
+        return response, content
+
+    monkeypatch.setattr(http, "request", request)
+    monkeypatch.setattr(service_auth.thread_local, "http", http, raising=False)
+    return seen
+
+
+@pytest.fixture
+def two_mib_file(fs, remote_dir):
+    data = os.urandom(2 * 1024 * 1024)
+    path = remote_dir + "/data.bin"
+    fs.pipe_file(path, data)
+    return path, data
+
+
+def test_head_downloads_only_the_bytes_asked_for(fs, two_mib_file, downloads):
+    path, data = two_mib_file
+    assert fs.head(path, 10) == data[:10]
+    assert downloads == [("bytes=0-9", 10)]
+
+
+def test_tail_downloads_only_the_bytes_asked_for(fs, two_mib_file, downloads):
+    path, data = two_mib_file
+    assert fs.tail(path, 10) == data[-10:]
+    assert downloads == [("bytes=-10", 10)]
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [(5, 15), (-10, -5), (2 * 1024 * 1024 - 3, None), (3 * 1024 * 1024, None)],
+    ids=["middle", "from-the-end", "to-the-end", "past-the-end"],
+)
+def test_cat_file_of_a_range_returns_those_bytes(fs, two_mib_file, start, end):
+    path, data = two_mib_file
+    assert fs.cat_file(path, start, end) == data[start:end]
+
+
+def test_head_of_an_empty_file_is_empty(fs, remote_dir):
+    fs.pipe_file(remote_dir + "/empty", b"")
+    assert fs.head(remote_dir + "/empty") == b""
+
+
+def test_head_of_a_google_doc_is_the_start_of_its_export(fs, workspace_files):
+    path = "root/" + workspace_files
+    assert fs.head(path, 5) == fs.cat_file(path)[:5]
+
+
+def test_open_reads_one_block_per_request(
+    fs, two_mib_file, downloads, monkeypatch
+):
+    path, data = two_mib_file
+    monkeypatch.setattr(fs, "blocksize", 512 * 1024)
+    with fs.open(path, "rb") as stream:
+        assert stream.read(10) == data[:10]
+    assert downloads == [("bytes=0-524287", 512 * 1024)]
