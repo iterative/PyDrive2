@@ -11,7 +11,6 @@ import sys
 import tempfile
 import threading
 import time
-import warnings
 from collections import deque
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
@@ -1152,15 +1151,12 @@ class GDriveFileSystem(AbstractFileSystem):
     def find(
         self, path, maxdepth=None, withdirs=False, detail=False, **kwargs
     ):
-        # PyDrive2 historically accepted a boolean detail as its second argument.
+        # PyDrive2 1.x took detail as the second argument, and True is 1.
         if isinstance(maxdepth, bool):
-            warnings.warn(
-                "Positional detail is deprecated. Pass detail=True or detail=False.",
-                DeprecationWarning,
-                stacklevel=2,
+            raise TypeError(
+                "find() takes maxdepth as its second argument. "
+                "Pass detail by keyword: find(path, detail=True)."
             )
-            detail = detail or maxdepth
-            maxdepth = None
         root, base = self._split_mounted_path(path)
         if maxdepth is not None and maxdepth < 1:
             raise ValueError("maxdepth must be at least 1")
