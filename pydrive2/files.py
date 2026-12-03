@@ -545,7 +545,7 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
         metadata = self._Execute(request)
         # Edits made before this read are still waiting for an upload.
         pending = self.GetChanges()
-        # Drive found the file under this ID, so the ID is not one of them.
+        # The ID is not one of them: Drive found the file under it.
         pending.pop("id", None)
         self.uploaded = True
         # What Drive is known to hold: earlier answers, then this one.
@@ -810,6 +810,12 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
         if not file_id:
             raise FileNotUploadedError(
                 "This operation requires a Drive file ID."
+            )
+        if self.get("id", file_id) != file_id:
+            raise ValueError(
+                f"This object is Drive file {file_id!r}, and its 'id' was "
+                f"changed to {self['id']!r}. Make another object for another "
+                "file, for example with CreateFile({'id': ...})."
             )
         return file_id
 

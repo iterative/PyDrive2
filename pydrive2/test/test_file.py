@@ -346,23 +346,22 @@ def test_move_after_a_partial_read_puts_the_file_in_the_new_folder(
     }
 
 
-def test_upload_after_a_metadata_read_edits_the_file_that_was_read(
+def test_changing_the_id_of_an_uploaded_file_raises_and_changes_neither_file(
     service_auth, uploaded_file, request
 ):
     other = GoogleDrive(service_auth).CreateFile({"name": "other file"})
     pydrive_retry(other.Upload)
     request.addfinalizer(lambda: pydrive_retry(other.Delete))
+    file_id, name = uploaded_file["id"], uploaded_file["name"]
 
     uploaded_file["id"] = other["id"]
     uploaded_file["name"] = "renamed before the read"
-    pydrive_retry(uploaded_file.FetchMetadata, fields="mimeType")
-    read_id = uploaded_file["id"]
-    pydrive_retry(uploaded_file.Upload)
+    with pytest.raises(ValueError, match="'id' was changed"):
+        uploaded_file.FetchMetadata(fields="mimeType")
+    with pytest.raises(ValueError, match="'id' was changed"):
+        uploaded_file.Upload()
 
-    assert read_id != other["id"]
-    assert stored(service_auth, read_id, "name") == {
-        "name": "renamed before the read"
-    }
+    assert stored(service_auth, file_id, "name") == {"name": name}
     assert stored(service_auth, other["id"], "name") == {"name": "other file"}
 
 
