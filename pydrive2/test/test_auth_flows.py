@@ -958,21 +958,53 @@ def test_auth_after_an_explicit_load_and_saving_turned_on_later_raises(
         auth.Auth("code")
 
 
+@pytest.mark.parametrize(
+    ("created_with", "changed_to"),
+    [
+        ("{here}/token.json", "{here}/./token.json"),
+        ("token.json", "{here}/token.json"),
+        ("{here}/token.json", "token.json"),
+    ],
+    ids=["with-a-dot", "relative-to-absolute", "absolute-to-relative"],
+)
 def test_save_credentials_after_the_cache_file_is_written_another_way_saves(
-    tmp_path,
+    tmp_path, monkeypatch, created_with, changed_to
 ):
+    monkeypatch.chdir(tmp_path)
     auth = GoogleAuth(
         settings={
             "client_config_backend": "file",
             "save_credentials": True,
             "save_credentials_backend": "file",
-            "save_credentials_file": str(tmp_path / "token.json"),
+            "save_credentials_file": created_with.format(here=tmp_path),
         }
     )
     auth.credentials = Credentials("test")
-    auth.settings["save_credentials_file"] = f"{tmp_path}/./token.json"
+    auth.settings["save_credentials_file"] = changed_to.format(here=tmp_path)
     auth.SaveCredentials()
     assert json.loads((tmp_path / "token.json").read_text())["token"] == "test"
+
+
+def test_save_credentials_after_a_chdir_writes_the_cache_chosen_at_creation(
+    tmp_path, monkeypatch
+):
+    start, elsewhere = tmp_path / "start", tmp_path / "elsewhere"
+    start.mkdir()
+    elsewhere.mkdir()
+    monkeypatch.chdir(start)
+    auth = GoogleAuth(
+        settings={
+            "client_config_backend": "file",
+            "save_credentials": True,
+            "save_credentials_backend": "file",
+            "save_credentials_file": "token.json",
+        }
+    )
+    auth.credentials = Credentials("test")
+    monkeypatch.chdir(elsewhere)
+    auth.SaveCredentials()
+    assert json.loads((start / "token.json").read_text())["token"] == "test"
+    assert list(elsewhere.iterdir()) == []
 
 
 def dictionary_cache_auth(saved):

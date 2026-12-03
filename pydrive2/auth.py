@@ -386,21 +386,23 @@ class GoogleAuth(ApiAttributeMixin):
             self.Authorize()
 
     def _cache_destination(self):
-        """Where the settings say the token cache is."""
+        """The cache setting as it is written, and the place it names."""
         backend = self.settings.get("save_credentials_backend")
         if backend == "file":
             filename = self.settings.get("save_credentials_file")
-            # The same file written another way is the same cache.
-            return backend, filename and Path(filename)
+            return (backend, filename), filename and os.path.abspath(filename)
         if backend == "dictionary":
             dictionary = self.settings.get("save_credentials_dict")
             key = self.settings.get("save_credentials_key")
-            return backend, (id(dictionary), key)
-        return None
+            return (backend, id(dictionary), key), (id(dictionary), key)
+        return None, None
 
     def _require_cache_from_creation(self, saving=False):
         # The token cache was built from the settings at creation.
-        changed = self._cache_destination() != self._cache_at_creation
+        written, place = self._cache_destination()
+        written_then, place_then = self._cache_at_creation
+        # The same place written another way is the same cache.
+        changed = written != written_then and place != place_then
         if changed or (saving and self._configured_store is None):
             raise InvalidConfigError(
                 "The save_credentials settings changed after this GoogleAuth "
@@ -417,7 +419,8 @@ class GoogleAuth(ApiAttributeMixin):
                 raise InvalidConfigError(
                     "Please specify credentials file to read"
                 )
-            return CredentialStore(Path(filename))
+            # The file is fixed now: a later chdir() does not move the cache.
+            return CredentialStore(Path(os.path.abspath(filename)))
         if backend == "dictionary":
             dictionary = self.settings.get("save_credentials_dict")
             key = self.settings.get("save_credentials_key")
