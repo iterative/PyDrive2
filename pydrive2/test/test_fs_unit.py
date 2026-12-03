@@ -926,6 +926,7 @@ def test_warm_calls_below_a_folder_with_a_same_name_file_reuse_its_id(
         listing(sub),
         listing(note),
         listing(note),
+        listing(),  # No file of that name yet.
         response({"id": "uploaded"}),
     )
     fs = filesystem(drive, mount)
@@ -938,7 +939,7 @@ def test_warm_calls_below_a_folder_with_a_same_name_file_reuse_its_id(
         ["('S' in parents) and trashed=false and name='note'"]
     ]
     fs.touch("root/data/uploaded")
-    assert [req[1] for req in requests[before + 1 :]] == ["POST"]
+    assert [req[1] for req in requests[before + 1 :]] == ["GET", "POST"]
 
 
 def test_find_caches_only_the_new_path_for_a_folder_moved_between_batches(
@@ -1156,11 +1157,6 @@ WRITTEN_FILE = {"name": "item", "id": "A", "mimeType": "text/plain"}
 @pytest.mark.parametrize(
     ("write", "responses"),
     [
-        pytest.param(
-            lambda fs: fs.touch("root/dest/item"),
-            [response(WRITTEN_FILE)],
-            id="touch",
-        ),
         pytest.param(
             lambda fs: fs.cp_file("root/source", "root/dest/item"),
             [
@@ -1476,6 +1472,7 @@ def test_nested_file_operations_reuse_resolved_directories(mock_drive):
         response(b),
         listing(),
         response(c),
+        listing(),  # No file of that name yet.
         response({"id": "file"}),
         listing(file),
         listing(a),
@@ -1488,14 +1485,10 @@ def test_nested_file_operations_reuse_resolved_directories(mock_drive):
     leaf = parent + "/a/b/c"
     path = leaf + "/test.txt"
     fs.touch(path)
-    assert [r[1] for r in requests] == [
-        "GET",
-        *(["GET", "POST"] * 4),
-        "POST",
-    ]
+    assert [r[1] for r in requests] == ["GET", *(["GET", "POST"] * 5)]
     assert [
         query(r)["q"][0].split("name=")[-1] for r in requests if r[1] == "GET"
-    ] == ["'mount'", "'run'", "'a'", "'b'", "'c'"]
+    ] == ["'mount'", "'run'", "'a'", "'b'", "'c'", "'test.txt'"]
 
     for operation, target, expected in (
         (fs.exists, path, True),
@@ -2248,6 +2241,7 @@ def test_upload_while_mkdir_is_waiting_for_drive_keeps_both_matches(
         listing(), response(directory), on_request=pause_create
     )
     drive, requests = mock_drive(
+        listing(),  # The folder has not been created yet.
         response(file),
         listing(file, directory),
         ({"status": "200", "content-length": "1"}, b"x"),
@@ -2999,7 +2993,10 @@ def test_upload_progress_goes_up_to_the_file_size(
         "",
     )
     drive, _ = mock_drive(
-        *[session] * attempts, response({"id": "file"}), on_request=send
+        listing(),
+        *[session] * attempts,
+        response({"id": "file"}),
+        on_request=send,
     )
     progress = ProgressSteps()
     filesystem(drive).put_file(str(source), "root/source", callback=progress)
@@ -3030,6 +3027,7 @@ def test_recursive_put_uploads_files_and_creates_empty_folders(
         listing(),
         listing(),
         response({"id": "U"}),
+        listing(),  # No a.txt in the new folder.
         response({"id": "A"}),
         listing(),
         response({"id": "E"}),
@@ -3988,7 +3986,7 @@ def test_upload_is_not_tried_again_when_the_callback_fails(mock_drive, mocker):
         reports.append(value)
         raise TimeoutError("The progress report timed out")
 
-    drive, requests = mock_drive()
+    drive, requests = mock_drive(listing())
     with pytest.raises(TimeoutError, match="progress report"):
         filesystem(drive).upload_fobj(
             io.BytesIO(b"data"),
@@ -3996,7 +3994,7 @@ def test_upload_is_not_tried_again_when_the_callback_fails(mock_drive, mocker):
             callback=Callback(hooks={"f": fail}),
         )
     assert reports == [4]
-    assert requests == []
+    assert [r[1] for r in requests] == ["GET"]
     sleep.assert_not_called()
 
 

@@ -65,8 +65,10 @@ A filesystem instance is scoped to one root. Use URLs under the same folder
 ID or root alias in a single ``fsspec.open_files`` call. Sibling URLs reuse
 the filesystem and its directory ID cache. Reads by file ID skip name
 lookups. Reads are sequential. To create a file, use a folder ID or root
-alias followed by a filename. As with the direct PyDrive2 filesystem,
-a write creates a Drive item even when a sibling has the same name. All
+alias followed by a filename. Writing to the path of an existing file
+replaces its content and keeps the file, with its ID and sharing. When
+several files share the name, the write replaces the one that reads
+return. Writing to the path of a folder raises ``IsADirectoryError``. All
 reads require credentials, including files shared by link.
 
 Listings

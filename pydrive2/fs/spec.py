@@ -1228,14 +1228,42 @@ class GDriveFileSystem(AbstractFileSystem):
         return contents
 
     def upload_fobj(self, stream, rpath, callback=None, **kwargs):
+        """Write a file. A file already at the path gets the new content."""
         parent, name = self._split_file_path(rpath)
         parent_id = self._get_item_id(parent, create=True)
+        existing = self._file_to_replace(rpath, parent_id, name)
         if callback:
             stream = _ReadProgress(stream, callback.relative_update)
         with _unwrap_not_retried():
-            item = self._gdrive_upload_fobj(name, parent_id, stream)
+            if existing is None:
+                item = self._gdrive_upload_fobj(name, parent_id, stream)
+            else:
+                item = self._gdrive_replace_content(existing, stream)
         self._dirs.file_added(parent_id, name)
         return item
+
+    def _file_to_replace(self, path, parent_id, name):
+        """The ID of the file a write to the path replaces, if there is one."""
+        _, base = self._split_mounted_path(path)
+        match, _ = self._resolver().child(
+            [parent_id], base, name, folders_only=False
+        )
+        if match.folders:
+            raise IsADirectoryError(
+                errno.EISDIR, os.strerror(errno.EISDIR), path
+            )
+        # Reads of a name that several files share use the lowest ID.
+        return min((file.id for file in match.files), default=None)
+
+    def _gdrive_replace_content(self, file_id, stream):
+        def send():
+            item = self.client.CreateFile({"id": file_id})
+            item.content = stream
+            item.Upload()
+            return item
+
+        # Sending the same content to the same file again changes nothing.
+        return _gdrive_retry_repeatable(send)()
 
     def put_file(self, lpath, rpath, callback=None, **kwargs):
         if os.path.isdir(lpath):
