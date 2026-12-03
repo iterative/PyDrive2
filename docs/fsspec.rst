@@ -257,11 +257,12 @@ A file renamed during pagination can appear under both names.
 
 A file opened for reading downloads ``fs.blocksize`` bytes (4 MiB by
 default) per request. Pass a positive ``block_size`` to ``fs.open()`` to
-set another request size in bytes. ``fs.head()``, ``fs.tail()`` and
-``fs.cat_file(path, start, end)`` download only the bytes they return,
-except from Google Workspace files, which Drive exports whole. A writer
-buffers data locally,
-using a temporary file for larger uploads. Calling ``flush()`` flushes the
+set another request size in bytes. A program that reads large files from
+start to end makes fewer requests with a larger size, such as 64 MiB.
+``fs.head()``, ``fs.tail()`` and ``fs.cat_file(path, start, end)``
+download only the bytes they return, except from Google Workspace files,
+which Drive exports whole. A writer buffers data locally, using a
+temporary file for larger uploads. Calling ``flush()`` flushes the
 local buffer. Closing the writer uploads the file to Drive and reports any
 upload error.
 

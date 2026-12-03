@@ -1,4 +1,5 @@
 import errno
+import gzip
 import os
 import posixpath
 import secrets
@@ -757,11 +758,12 @@ def downloads(service_auth, monkeypatch):
     return seen
 
 
-@pytest.fixture
-def two_mib_file(fs, remote_dir):
+@pytest.fixture(scope="module")
+def two_mib_file(fs_factory, base_remote_dir):
+    """A file that the read tests share and do not change."""
     data = os.urandom(2 * 1024 * 1024)
-    path = remote_dir + "/data.bin"
-    fs.pipe_file(path, data)
+    path = f"{base_remote_dir}/{uuid.uuid4().hex}.bin"
+    fs_factory()[0].pipe_file(path, data)
     return path, data
 
 
@@ -775,6 +777,13 @@ def test_tail_downloads_only_the_bytes_asked_for(fs, two_mib_file, downloads):
     path, data = two_mib_file
     assert fs.tail(path, 10) == data[-10:]
     assert downloads == [("bytes=-10", 10)]
+
+
+@pytest.mark.parametrize("size", [0, -5])
+def test_tail_of_no_bytes_downloads_nothing(fs, two_mib_file, downloads, size):
+    path, _ = two_mib_file
+    assert fs.tail(path, size) == b""
+    assert downloads == []
 
 
 @pytest.mark.parametrize(
@@ -792,16 +801,65 @@ def test_head_of_an_empty_file_is_empty(fs, remote_dir):
     assert fs.head(remote_dir + "/empty") == b""
 
 
-def test_head_of_a_google_doc_is_the_start_of_its_export(fs, workspace_files):
+def test_cat_file_of_a_range_of_a_compressed_file_returns_uncompressed_bytes(
+    fs, remote_dir
+):
+    path = remote_dir + "/data.gz"
+    fs.pipe_file(path, gzip.compress(b"abcdefghij"))
+    assert fs.cat_file(path, end=5, compression="gzip") == b"abcde"
+
+
+# Drive gives a Google Doc a size that is not the length of its export.
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [(0, 5), (-3, -1), (-3, None)],
+    ids=["head", "before-the-end", "tail"],
+)
+def test_cat_file_of_a_range_of_a_google_doc_slices_its_export(
+    fs, workspace_files, start, end
+):
     path = "root/" + workspace_files
-    assert fs.head(path, 5) == fs.cat_file(path)[:5]
+    assert fs.cat_file(path, start, end) == fs.cat_file(path)[start:end]
 
 
+@pytest.mark.parametrize(
+    ("start", "end"), [(0, 5), (-10, -5)], ids=["from-start", "from-end"]
+)
+def test_cat_file_of_a_range_of_a_folder_raises_is_a_directory_error(
+    fs, remote_dir, start, end
+):
+    fs.makedirs(remote_dir + "/dir")
+    with pytest.raises(IsADirectoryError):
+        fs.cat_file(remote_dir + "/dir", start, end)
+
+
+def test_head_of_a_folder_opened_by_its_id_raises_is_a_directory_error(
+    service_auth, fs_factory
+):
+    _, base = fs_factory()
+    with pytest.raises(IsADirectoryError):
+        GDriveFileSystem(base["id"], service_auth).head(base["id"])
+
+
+def test_head_of_a_missing_file_id_raises_file_not_found_error(service_auth):
+    missing = "1" + secrets.token_hex(16)
+    with pytest.raises(FileNotFoundError):
+        GDriveFileSystem(missing, service_auth).head(missing, 1)
+
+
+@pytest.mark.parametrize(
+    ("block_size", "asked"),
+    [
+        (None, 4 * 1024 * 1024),
+        ("default", 4 * 1024 * 1024),
+        (512 * 1024, 512 * 1024),
+    ],
+    ids=["none", "default", "512KiB"],
+)
 def test_open_reads_one_block_per_request(
-    fs, two_mib_file, downloads, monkeypatch
+    fs, two_mib_file, downloads, block_size, asked
 ):
     path, data = two_mib_file
-    monkeypatch.setattr(fs, "blocksize", 512 * 1024)
-    with fs.open(path, "rb") as stream:
+    with fs.open(path, "rb", block_size=block_size) as stream:
         assert stream.read(10) == data[:10]
-    assert downloads == [("bytes=0-524287", 512 * 1024)]
+    assert downloads == [(f"bytes=0-{asked - 1}", min(asked, len(data)))]
