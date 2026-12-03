@@ -255,8 +255,12 @@ repeated lookups. After an external move or deletion, use
 When listing a single Drive folder, ``ls()`` returns entries in page order.
 A file renamed during pagination can appear under both names.
 
-For sequential reads, pass a positive ``block_size`` to ``fs.open()`` to set
-the Drive download request size in bytes. A writer buffers data locally,
+A file opened for reading downloads ``fs.blocksize`` bytes (4 MiB by
+default) per request. Pass a positive ``block_size`` to ``fs.open()`` to
+set another request size in bytes. ``fs.head()``, ``fs.tail()`` and
+``fs.cat_file(path, start, end)`` download only the bytes they return,
+except from Google Workspace files, which Drive exports whole. A writer
+buffers data locally,
 using a temporary file for larger uploads. Calling ``flush()`` flushes the
 local buffer. Closing the writer uploads the file to Drive and reports any
 upload error.
