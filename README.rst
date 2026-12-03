@@ -12,7 +12,8 @@ and list files, or open them by URL with ``fsspec.open()``. PyDrive2 wraps
 Installation
 ------------
 
-PyDrive2 2.0 requires Python 3.11 or newer.
+PyDrive2 2.0 requires Python 3.11 or newer. If you are upgrading from
+1.x, see the `2.0 upgrade guide`_.
 
 .. code:: sh
 
@@ -156,5 +157,6 @@ Thanks to all our contributors!
 .. _google-api-python-client: https://github.com/google/google-api-python-client
 .. _PyDrive: https://pypi.org/project/PyDrive/
 .. _DataChain: https://datachain.ai/
+.. _2.0 upgrade guide: https://docs.iterative.ai/PyDrive2/upgrading/
 .. _authentication guide: https://docs.iterative.ai/PyDrive2/oauth/
 .. _GDriveFileSystem: https://docs.iterative.ai/PyDrive2/fsspec/
