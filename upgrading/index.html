@@ -268,7 +268,8 @@ create the instance, or set a value such as
 <p>The token cache is chosen when the instance is created. To give each
 account its own cache, pass <code class="docutils literal notranslate"><span class="pre">save_credentials_file</span></code> or
 <code class="docutils literal notranslate"><span class="pre">save_credentials_key</span></code> in <code class="docutils literal notranslate"><span class="pre">GoogleAuth(settings=...)</span></code> or in the settings
-file. Changing these on an existing instance has no effect.</p>
+file. Changing these on an existing instance raises <code class="docutils literal notranslate"><span class="pre">InvalidConfigError</span></code>
+at the next sign-in, <code class="docutils literal notranslate"><span class="pre">Refresh()</span></code>, load or save.</p>
 <p>Drive requests and token refreshes now use a socket timeout of 60 seconds:
 a connection that makes no progress for that long fails. They used to wait
 without a limit. Pass <code class="docutils literal notranslate"><span class="pre">GoogleAuth(http_timeout=None)</span></code> to keep the old
@@ -429,7 +430,7 @@ still has it keeps working.</p>
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=be79759b"></script>
+</div><script src="../_static/documentation_options.js?v=9e3067a1"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>
