@@ -3414,12 +3414,15 @@ def test_rm_of_a_folder_with_an_item_this_account_cannot_remove_removes_nothing(
         listing(folder("dir", "D")),
         response({"capabilities": {capability: True}}),
         listing(sub),
-        listing(theirs),
+        response({"files": [theirs], "nextPageToken": "more"}),
     )
     fs = filesystem(drive, trash_only=trash_only)
     with pytest.raises(PermissionError, match="root/dir/sub/theirs.txt"):
         fs.rm("root/dir", recursive=True)
     assert [r[1] for r in requests] == ["GET"] * 4
+    # Deleting for good also deletes what is already in the trash.
+    child_queries = [query(r)["q"][0] for r in requests[2:]]
+    assert ["trashed=false" in q for q in child_queries] == [trash_only] * 2
 
 
 def test_rm_of_a_folder_this_account_cannot_trash_lists_nothing(mock_drive):
@@ -3439,8 +3442,87 @@ def test_rm_of_a_drive_root_raises_before_any_request(mock_drive, root):
     with pytest.raises(PermissionError, match="Drive root"):
         fs.rm(root, recursive=True)
     with pytest.raises(PermissionError, match="Drive root"):
+        fs.rm(root, recursive=True, maxdepth=1)
+    with pytest.raises(PermissionError, match="Drive root"):
+        fs.rm([f"{root}/x", root], recursive=True)
+    with pytest.raises(PermissionError, match="Drive root"):
+        fs.rm(root)
+    with pytest.raises(PermissionError, match="Drive root"):
         fs.rm_file(root)
     assert requests == []
+
+
+@pytest.mark.parametrize(
+    "remove",
+    [
+        lambda fs: fs.rm_file("SharedID"),
+        lambda fs: fs.rm("SharedID", recursive=True),
+        lambda fs: fs.rm("SharedID", recursive=True, maxdepth=1),
+    ],
+    ids=["rm_file", "recursive", "maxdepth"],
+)
+def test_rm_of_a_shared_drive_root_raises_after_reading_only_its_metadata(
+    mock_drive, remove
+):
+    drive, requests = mock_drive(
+        response({"mimeType": FOLDER_MIME_TYPE, "driveId": "SharedID"})
+    )
+    with pytest.raises(PermissionError, match="Drive root"):
+        remove(filesystem(drive, "SharedID"))
+    assert [r[1] for r in requests] == ["GET"]
+
+
+@pytest.mark.parametrize(
+    "granted",
+    [None, ["https://www.googleapis.com/auth/drive.file"]],
+    ids=["unknown", "per-file"],
+)
+def test_rm_recursive_without_access_to_list_everything_removes_nothing(
+    mock_drive, granted
+):
+    credentials = Credentials(
+        "token",
+        scopes=["https://www.googleapis.com/auth/drive"],
+        granted_scopes=granted,
+    )
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")), credentials=credentials
+    )
+    with pytest.raises(PermissionError) as error:
+        filesystem(drive).rm("root/dir", recursive=True)
+    assert error.value.errno == errno.EACCES
+    assert [r[1] for r in requests] == ["GET"]
+
+
+@pytest.mark.parametrize(
+    ("replies", "remove"),
+    [
+        (
+            [listing({"id": "F", "name": "f", "mimeType": "text/plain"})],
+            lambda fs: fs.rm_file("root/f"),
+        ),
+        (
+            [
+                listing(folder("f", "D")),
+                response({"capabilities": {"canTrash": True}}),
+                listing(),
+            ],
+            lambda fs: fs.rm("root/f", recursive=True),
+        ),
+    ],
+    ids=["file", "folder"],
+)
+def test_rm_of_an_item_another_client_removed_raises_file_not_found(
+    mock_drive, replies, remove
+):
+    drive, requests = mock_drive(
+        *replies, error_response(404, "notFound"), listing()
+    )
+    fs = filesystem(drive)
+    with pytest.raises(FileNotFoundError):
+        remove(fs)
+    assert not fs.exists("root/f")
+    assert "name='f'" in query(requests[-1])["q"][0]
 
 
 def test_exists_rechecks_a_trashed_mount_before_using_a_cached_folder(
