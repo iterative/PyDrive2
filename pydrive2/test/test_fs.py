@@ -788,8 +788,22 @@ def test_tail_of_no_bytes_downloads_nothing(fs, two_mib_file, downloads, size):
 
 @pytest.mark.parametrize(
     ("start", "end"),
-    [(5, 15), (-10, -5), (2 * 1024 * 1024 - 3, None), (3 * 1024 * 1024, None)],
-    ids=["middle", "from-the-end", "to-the-end", "past-the-end"],
+    [
+        (5, 15),
+        (-10, -5),
+        (5, -5),
+        (-10, 2 * 1024 * 1024 - 5),
+        (2 * 1024 * 1024 - 3, None),
+        (3 * 1024 * 1024, None),
+    ],
+    ids=[
+        "middle",
+        "from-the-end",
+        "start-to-before-the-end",
+        "end-to-a-position",
+        "to-the-end",
+        "past-the-end",
+    ],
 )
 def test_cat_file_of_a_range_returns_those_bytes(fs, two_mib_file, start, end):
     path, data = two_mib_file
@@ -812,8 +826,8 @@ def test_cat_file_of_a_range_of_a_compressed_file_returns_uncompressed_bytes(
 # Drive gives a Google Doc a size that is not the length of its export.
 @pytest.mark.parametrize(
     ("start", "end"),
-    [(0, 5), (-3, -1), (-3, None)],
-    ids=["head", "before-the-end", "tail"],
+    [(0, 5), (-3, -1), (-3, None), (-3, 10)],
+    ids=["head", "before-the-end", "tail", "end-to-a-position"],
 )
 def test_cat_file_of_a_range_of_a_google_doc_slices_its_export(
     fs, workspace_files, start, end

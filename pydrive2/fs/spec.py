@@ -266,6 +266,17 @@ def _file_entry(name, item, detail=True):
     return name
 
 
+def _content_size(size, checksum):
+    """The size of a file's stored bytes, or None if Drive stores none.
+
+    Drive gives no checksum to Google Workspace files and shortcuts, and
+    their size is not the length of an export.
+    """
+    if checksum is None or size is None:
+        return None
+    return int(size)
+
+
 def _quote_query_value(value):
     escaped = value.replace("\\", "\\\\").replace("'", "\\'")
     return f"'{escaped}'"
@@ -1411,32 +1422,39 @@ class GDriveFileSystem(AbstractFileSystem):
     def cat_file(self, path, start=None, end=None, **kwargs):
         """Return the file's bytes, or bytes start to end, as a slice would.
 
-        A range is read with one request that asks Drive for those bytes.
+        A range is read with one request, not by downloading the whole file.
         """
         # Options such as compression change the bytes, so fsspec reads them.
         if (start is None and end is None) or kwargs.get("compression"):
             return super().cat_file(path, start=start, end=end, **kwargs)
         first, last = start or 0, end
-        need_size = (first < 0 and last is not None) or (last or 0) < 0
+        # Only a range from the end to a position from the start needs the
+        # size, and a Google Workspace file has none that fits its export.
+        need_size = first < 0 and last is not None and last >= 0
         with _translate_not_found(path):
             item_id, size = self._file_for_range(path, need_size)
             if need_size and size is None:
-                # Drive exports a Google Workspace file only as a whole.
                 return super().cat_file(path, **kwargs)[start:end]
             if need_size:
                 first, last, _ = slice(first, last).indices(size)
-            if last is not None and last <= first:
+            # Bounds on the same side of the file are empty if out of order.
+            same_side = last is not None and (first < 0) == (last < 0)
+            if same_side and last <= first:
                 return b""
+            # A negative end is cut from the bytes read to the end.
+            cut = last if last is not None and last < 0 else None
             file = self.client.CreateFile({"id": item_id})
             try:
-                return _gdrive_retry_repeatable(file._GetContentRange)(
+                data = _gdrive_retry_repeatable(file._GetContentRange)(
                     first,
-                    None if last is None else last - 1,
+                    None if last is None or cut else last - 1,
                     acknowledge_abuse=self._acknowledge_abuse,
                 )
             except ApiRequestError as error:
                 if error.GetField("reason") != "fileNotDownloadable":
                     raise
+            else:
+                return data[:cut]
         if item_id == self.root:
             # A folder opened by its ID cannot be downloaded either.
             self._file_for_range(path, need_size=True)
@@ -1452,9 +1470,8 @@ class GDriveFileSystem(AbstractFileSystem):
                 raise IsADirectoryError(
                     errno.EISDIR, os.strerror(errno.EISDIR), path
                 )
-            return item_id, next(
-                file.size for file in match.files if file.id == item_id
-            )
+            file = next(file for file in match.files if file.id == item_id)
+            return item_id, _content_size(file.size, file.checksum)
         if not need_size:
             return self.root, None
         item = self._get_root_metadata(
@@ -1468,8 +1485,8 @@ class GDriveFileSystem(AbstractFileSystem):
             raise IsADirectoryError(
                 errno.EISDIR, os.strerror(errno.EISDIR), path
             )
-        size = item.get("size")
-        return self.root, None if size is None else int(size)
+        size = _content_size(item.get("size"), item.get("md5Checksum"))
+        return self.root, size
 
     def head(self, path, size=1024):
         return self.cat_file(path, 0, size)
