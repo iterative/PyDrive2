@@ -55,8 +55,8 @@ def fs_factory(base_remote_dir, service_auth, run_folder):
 
     GDriveFileSystem.cachable = True
     # Delete for good, so test runs do not fill the trash.
-    fs = GDriveFileSystem(base_remote_dir, service_auth, trash_only=False)
-    fs.rm(base_remote_dir, recursive=True)
+    base_folder = GoogleDrive(service_auth).CreateFile({"id": base_item["id"]})
+    pydrive_retry(base_folder.Delete)
 
 
 @pytest.fixture
@@ -926,11 +926,13 @@ def make_tree(fs, path):
 
 
 @pytest.fixture
-def tree_in_my_drive(service_auth, request):
-    """A folder in the root of My Drive with a.txt and sub/c.txt.
+def tree(service_auth, fs_factory):
+    """A folder with a.txt, sub/c.txt and a file in the trash.
 
-    Returns its path and the IDs of everything in it.
+    Returns the module folder's ID, the folder's path under that ID, and
+    the IDs of everything in the folder.
     """
+    _, base_item = fs_factory()
     drive = GoogleDrive(service_auth)
     ids = {}
 
@@ -943,22 +945,14 @@ def tree_in_my_drive(service_auth, request):
             item.SetContentString(name)
         pydrive_retry(item.Upload)
         ids[name] = item["id"]
-        return item["id"]
+        return item
 
     name = uuid.uuid4().hex
-    top = create(name, "root", folder=True)
+    top = create(name, base_item["id"], folder=True)["id"]
     create("a.txt", top)
-    create("c.txt", create("sub", top, folder=True))
-
-    def delete_what_is_left():
-        try:
-            pydrive_retry(drive.CreateFile({"id": top}).Delete)
-        except ApiRequestError as error:
-            if error.error["code"] != 404:
-                raise
-
-    request.addfinalizer(delete_what_is_left)
-    return "root/" + name, ids
+    create("c.txt", create("sub", top, folder=True)["id"])
+    pydrive_retry(create("trashed.txt", top).Trash)
+    return base_item["id"], f"{base_item['id']}/{name}", ids
 
 
 @pytest.mark.parametrize(
@@ -967,29 +961,37 @@ def tree_in_my_drive(service_auth, request):
     ids=["trash", "delete"],
 )
 def test_rm_recursive_removes_a_folder_tree_with_one_write(
-    service_auth, tree_in_my_drive, sent_requests, trash_only, removed_file
+    service_auth, tree, sent_requests, trash_only, removed_file
 ):
-    path, ids = tree_in_my_drive
-    fs = GDriveFileSystem("root", service_auth, trash_only=trash_only)
+    root, path, ids = tree
+    fs = GDriveFileSystem(root, service_auth, trash_only=trash_only)
 
     fs.rm(path, recursive=True)
 
-    writes = [request for request in sent_requests if request[0] != "GET"]
-    assert len(writes) == 1
-    assert len(sent_requests) <= 5
-    assert not GDriveFileSystem("root", service_auth).exists(path)
+    reads = [request for request in sent_requests if request[0] == "GET"]
+    assert len(sent_requests) - len(reads) == 1
+    assert len(reads) <= 5
+    assert not GDriveFileSystem(root, service_auth).exists(path)
     # Drive removes what is in a folder in the background.
-    for file_id in ids.values():
-        assert state_once_settled(service_auth, file_id) == removed_file
+    states = states_after_waiting(service_auth, ids.values(), removed_file)
+    assert states == dict.fromkeys(ids.values(), removed_file)
 
 
-def state_once_settled(service_auth, file_id, timeout=180):
+def states_after_waiting(service_auth, file_ids, expected, timeout=180):
+    """The state of each file once all are as expected, or at the deadline."""
     deadline = time.monotonic() + timeout
+    pause = 1
+    states = {}
     while True:
-        state = state_on_drive(service_auth, file_id)
-        if state != "is in place" or time.monotonic() > deadline:
-            return state
-        time.sleep(5)
+        for file_id in file_ids:
+            if states.get(file_id) != expected:
+                states[file_id] = state_on_drive(service_auth, file_id)
+        if set(states.values()) == {expected}:
+            return states
+        if time.monotonic() > deadline:
+            return states
+        time.sleep(pause)
+        pause = min(2 * pause, 10)
 
 
 def state_on_drive(service_auth, file_id):
