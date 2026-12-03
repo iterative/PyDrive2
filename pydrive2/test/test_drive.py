@@ -3,6 +3,7 @@ Drive account.
 """
 
 import pytest
+from googleapiclient.errors import HttpError
 
 from pydrive2.drive import GoogleDrive
 from pydrive2.files import ApiRequestError
@@ -25,3 +26,4 @@ def test_get_about_with_a_field_drive_rejects_raises_api_request_error(
     with pytest.raises(ApiRequestError) as error:
         drive.GetAbout(fields="noSuchField")
     assert error.value.error["code"] == 400
+    assert isinstance(error.value.__cause__, HttpError)
