@@ -549,6 +549,10 @@ def lose_answers(service_auth, monkeypatch):
     Drive has done what a request asked by then, as when a connection
     drops while the answer is on its way. One answer is lost unless
     `times` says more, after `skip` matching requests.
+
+    Only answers to requests Drive carried out are lost and counted: a
+    success, or a 409 that says an earlier try did the work. A refusal,
+    such as a rate limit under load, reaches the filesystem as it is.
     """
 
     def install(lost_method, path_end, skip=0, times=1):
@@ -562,6 +566,7 @@ def lose_answers(service_auth, monkeypatch):
             if (
                 method == lost_method
                 and urlsplit(uri).path.endswith(path_end)
+                and (answer[0].status < 400 or answer[0].status == 409)
                 and skip <= next(matches) < skip + times
             ):
                 lost.append(uri)
@@ -729,8 +734,7 @@ def test_cp_file_of_a_shortcut_after_the_answer_was_lost_leaves_one_copy(
     fs, fs_factory, remote_dir, workspace_files, lose_answers
 ):
     fs.makedirs(remote_dir)
-    # Drive refuses the first copy, which carries an ID meant for files.
-    lost = lose_answers("POST", "/copy", skip=1)
+    lost = lose_answers("POST", "/copy")
     fs.cp_file(f"root/{workspace_files}-link", remote_dir + "/copy")
     assert len(lost) == 1
     assert items_below(fs_factory()[0], remote_dir) == ["copy"]
