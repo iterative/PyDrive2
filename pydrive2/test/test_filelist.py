@@ -129,3 +129,24 @@ def test_get_list_returns_a_folder_with_the_files(
         assert sorted(listed) == sorted(expected)
     finally:
         pydrive_retry(folder1.Delete)
+
+
+def test_iteration_with_a_field_mask_returns_files_across_pages(
+    service_auth, title, file_list
+):
+    drive = GoogleDrive(service_auth)
+    listing = drive.ListFile(
+        {
+            "q": f"name = '{title}' and trashed = false",
+            "fields": "files(id,name)",
+            "pageSize": 3,
+        }
+    )
+    pages = [pydrive_retry(next, listing, None)]
+    while pages[-1] is not None:
+        pages.append(pydrive_retry(next, listing, None))
+    found = [file["id"] for page in pages[:-1] for file in page]
+    assert sorted(found) == sorted(file["id"] for file in file_list)
+    assert all(
+        set(file) == {"id", "name"} for page in pages[:-1] for file in page
+    )
