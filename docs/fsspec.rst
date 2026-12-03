@@ -260,8 +260,10 @@ default) per request. Pass a positive ``block_size`` to ``fs.open()`` to
 set another request size in bytes. A program that reads large files from
 start to end makes fewer requests with a larger size, such as 64 MiB.
 ``fs.head()``, ``fs.tail()`` and ``fs.cat_file(path, start, end)``
-download only the bytes they return, except from Google Workspace files,
-which Drive exports whole. A writer buffers data locally, using a
+download only the bytes they return, with three exceptions. A negative
+``end`` downloads from ``start`` to the end of the file. A read with
+``compression`` downloads blocks from the beginning of the file. Drive
+exports a Google Workspace file whole. A writer buffers data locally, using a
 temporary file for larger uploads. Calling ``flush()`` flushes the
 local buffer. Closing the writer uploads the file to Drive and reports any
 upload error.
