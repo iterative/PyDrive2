@@ -5,6 +5,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from itertools import count
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import time
 from unittest.mock import MagicMock
 
@@ -72,11 +73,8 @@ def auth_with_resource_key_mock() -> GoogleAuth:
 
     http_mock.request.side_effect = resource_key_request
     setup_credentials()
-    ga = GoogleAuth(
-        settings_file_path(
-            "default.yaml", os.path.join(os.path.dirname(__file__), "")
-        )
-    )
+    with TemporaryDirectory() as tmpdir:
+        ga = GoogleAuth(settings_file_path("default.yaml", tmpdir))
     ga.thread_local.http = http_mock
     ga.ServiceAuth()
     return ga
