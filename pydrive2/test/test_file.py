@@ -387,6 +387,49 @@ def test_upload_after_an_in_place_edit_of_parents_moves_the_file(
     }
 
 
+# new_folder comes first, so that the file in it is deleted before it.
+def test_upload_after_an_in_place_edit_of_parents_of_a_listed_file_moves_it(
+    service_auth, new_folder, uploaded_file
+):
+    query = f"name = '{uploaded_file['name']}'"
+    listing = GoogleDrive(service_auth).ListFile({"q": query})
+    (listed,) = pydrive_retry(listing.GetList)
+    listed["parents"][0] = new_folder["id"]
+    pydrive_retry(listed.Upload)
+
+    assert stored(service_auth, uploaded_file["id"], "parents") == {
+        "parents": [new_folder["id"]]
+    }
+
+
+def test_upload_after_appending_a_second_parent_in_place_raises(
+    service_auth, uploaded_file
+):
+    read = GoogleDrive(service_auth).CreateFile({"id": uploaded_file["id"]})
+    pydrive_retry(read.FetchMetadata, fields="parents")
+    read["parents"].append("another-folder")
+    with pytest.raises(ValueError, match="only one parent"):
+        read.Upload()
+
+
+def test_upload_after_an_in_place_edit_of_content_restrictions_unlocks_it(
+    service_auth, uploaded_file
+):
+    uploaded_file["contentRestrictions"] = [{"readOnly": True}]
+    pydrive_retry(uploaded_file.Upload)
+
+    read = GoogleDrive(service_auth).CreateFile({"id": uploaded_file["id"]})
+    pydrive_retry(read.FetchMetadata, fields="contentRestrictions(readOnly)")
+    read["contentRestrictions"][0]["readOnly"] = False
+    pydrive_retry(read.Upload)
+
+    restrictions = stored(service_auth, read["id"], "contentRestrictions")
+    assert not any(
+        restriction.get("readOnly")
+        for restriction in restrictions["contentRestrictions"] or []
+    )
+
+
 def test_changing_the_id_of_an_uploaded_file_raises_and_changes_neither_file(
     service_auth, uploaded_file, request
 ):

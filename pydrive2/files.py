@@ -56,23 +56,28 @@ _V2_PERMISSION_FIELDS = {
     "expirationDate": "'expirationTime'",
 }
 
-# Fields that hold a dict or a list and that an upload can change.
+# Fields that an upload can change and that hold a list of strings or a
+# dict of strings.
+_EDITABLE_FLAT_FIELDS = ("appProperties", "parents", "properties")
+# Fields that an upload can change and that hold dicts inside.
 _EDITABLE_NESTED_FIELDS = (
-    "appProperties",
-    "properties",
     "contentHints",
-    "parents",
+    "contentRestrictions",
+    "downloadRestrictions",
 )
 
 
 def _saved_copy(values):
     """Copy of the values to find edits by when uploading.
 
-    Nested values that an upload can change get their own copy, so that an
-    edit made in place, such as file["appProperties"]["stage"] = "done",
-    shows up as a change.
+    Values that an upload can change get their own copy, so that an edit
+    made in place, such as file["appProperties"]["stage"] = "done", shows
+    up as a change.
     """
     saved = dict(values)
+    for key in _EDITABLE_FLAT_FIELDS:
+        if key in saved:
+            saved[key] = copy.copy(saved[key])
     for key in _EDITABLE_NESTED_FIELDS:
         if key in saved:
             saved[key] = copy.deepcopy(saved[key])
