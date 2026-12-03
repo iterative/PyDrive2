@@ -3451,6 +3451,16 @@ def test_rm_of_a_folder_with_an_item_this_account_cannot_remove_removes_nothing(
     assert [r[1] for r in requests] == ["GET"] * 4
 
 
+def test_rm_of_a_folder_this_account_cannot_trash_lists_nothing(mock_drive):
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        response({"capabilities": {"canTrash": False}}),
+    )
+    with pytest.raises(PermissionError, match="moved to the trash"):
+        filesystem(drive).rm("root/dir", recursive=True)
+    assert [r[1] for r in requests] == ["GET", "GET"]
+
+
 @pytest.mark.parametrize("root", ["root", "appDataFolder"])
 def test_rm_of_a_drive_root_raises_before_any_request(mock_drive, root):
     drive, requests = mock_drive()
