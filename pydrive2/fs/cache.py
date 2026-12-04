@@ -444,10 +444,13 @@ class KnownFiles:
             OrderedDict()
         )
 
-    def add(self, parent, name, file_id, mime_type):
+    def add(self, parent, name, file_id, mime_type, *, looked_up=False):
+        """Remember a file; a created one does not displace a lower ID."""
         key = (parent, name)
         with self._lock:
-            self._files[key] = (file_id, mime_type)
+            known = self._files.get(key)
+            if looked_up or known is None or file_id < known[0]:
+                self._files[key] = (file_id, mime_type)
             self._files.move_to_end(key)
             if len(self._files) > self.limit:
                 self._files.popitem(last=False)
