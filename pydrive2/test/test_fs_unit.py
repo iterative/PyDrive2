@@ -2259,7 +2259,12 @@ def test_write_waits_for_mkdir_of_the_same_name_and_raises_is_a_directory_error(
 
 
 def test_two_threads_writing_one_new_path_create_one_file(mock_drive):
-    file = {"id": "A", "name": "new", "mimeType": "text/plain"}
+    file = {
+        "id": "A",
+        "name": "new",
+        "mimeType": "text/plain",
+        "parents": ["RealRoot"],
+    }
     first, _ = mock_drive(response(file))
     second, second_requests = mock_drive(response(file))
     fs = filesystem(first)
@@ -2279,6 +2284,56 @@ def test_two_threads_writing_one_new_path_create_one_file(mock_drive):
     later.result(timeout=5)
     assert early == []
     assert [r[1] for r in second_requests] == ["PATCH"]
+
+
+def test_write_after_invalidate_cache_during_a_lookup_creates_a_file(
+    mock_drive,
+):
+    found = {"id": "A", "name": "item", "mimeType": "text/plain"}
+    finder, _ = mock_drive(listing(found))
+    writer, writer_requests = mock_drive(response(dict(found, id="B")))
+    fs = filesystem(finder)
+    threads = finder.auth.thread_local
+    finder_http = finder.auth.thread_local.http
+    writer_http = writer.auth.thread_local.http
+
+    def look_up(on_request):
+        threads.http = reporting(finder_http, on_request)
+        assert fs.exists("root/item")
+
+    def invalidate(on_request):
+        fs.invalidate_cache()
+
+    _, later = run_while_paused(look_up, invalidate, "GET")
+    later.result(timeout=5)
+    threads.http = writer_http
+
+    fs.pipe_file("root/item", b"new")
+
+    assert [r[1] for r in writer_requests] == ["POST"]
+
+
+def test_write_after_cp_file_onto_a_found_file_replaces_the_one_reads_return(
+    mock_drive,
+):
+    found = {"id": "A", "name": "item", "mimeType": "text/plain"}
+    drive, requests = mock_drive(
+        listing(found),
+        listing(dict(found, id="S", name="source")),
+        response(dict(found, id="B")),
+        response(dict(found, parents=["RealRoot"])),
+        response({"id": "RealRoot"}),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/item")
+    fs.cp_file("root/source", "root/item")
+
+    fs.pipe_file("root/item", b"new")
+
+    assert [
+        (method, urlsplit(uri).path.rsplit("/", 1)[-1])
+        for uri, method, *_ in requests[3:]
+    ] == [("PATCH", "A"), ("GET", "root")]
 
 
 def test_write_after_10000_writes_to_other_paths_creates_a_second_file(

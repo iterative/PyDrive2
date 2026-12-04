@@ -980,6 +980,27 @@ def test_write_after_another_client_changed_the_known_file_creates_a_new_one(
     assert content_on_drive(service_auth, new_id) == b"new"
 
 
+def test_write_after_another_client_moved_a_known_root_file_creates_a_new_one(
+    service_auth, fs, remote_dir_id, request
+):
+    name = uuid.uuid4().hex
+    request.addfinalizer(
+        lambda: [
+            delete(service_auth, file_id, "root")
+            for file_id in ids_in(service_auth, "root", name)
+        ]
+    )
+    fs.pipe_file(f"root/{name}", b"old")
+    [old_id] = ids_in(service_auth, "root", name)
+    move_to_a_subfolder(service_auth, old_id, remote_dir_id)
+
+    fs.pipe_file(f"root/{name}", b"new")
+
+    [new_id] = ids_in(service_auth, "root", name)
+    assert new_id != old_id
+    assert content_on_drive(service_auth, new_id) == b"new"
+
+
 def test_write_after_rm_file_of_the_path_creates_a_file_in_one_request(
     fs, fs_factory, remote_dir, drive_methods
 ):

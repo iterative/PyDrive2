@@ -618,6 +618,7 @@ class GDriveFileSystem(AbstractFileSystem):
         self._root_metadata: dict = {}
         self._creation_locks: WeakValueDictionary = WeakValueDictionary()
         self._known_files = KnownFiles(_KNOWN_FILES_LIMIT)
+        self._alias_ids: dict[str, str] = {}
         self._forget_new_ids()
 
         if not google_auth:
@@ -869,12 +870,31 @@ class GDriveFileSystem(AbstractFileSystem):
         resolver = self._resolver()
         match = resolver.resolve(path, folders_only=folders_only)
         # Add the lowest ID under each parent last, so it is the one kept.
-        for item in sorted(match.files, key=attrgetter("id"), reverse=True):
-            if item.parent is not None and not item.ambiguous:
-                self._known_files.add(
-                    item.parent, item.name, item.id, item.mime_type
-                )
+        items = sorted(match.files, key=attrgetter("id"), reverse=True)
+        with self._dirs.lock:
+            # A lookup that a change overtook must not bring back old files.
+            if resolver.generation != self._dirs.generation:
+                items = []
+            for item in items:
+                if item.parent is not None and not item.ambiguous:
+                    self._known_files.add(
+                        item.parent,
+                        item.name,
+                        item.id,
+                        item.mime_type,
+                        looked_up=True,
+                    )
         return match, resolver.generation
+
+    def _canonical_id(self, folder_id):
+        """Return the ID that Drive reports as the parent for a root alias."""
+        if folder_id not in _ROOT_ALIASES:
+            return folder_id
+        if folder_id not in self._alias_ids:
+            item = self.client.CreateFile({"id": folder_id})
+            _gdrive_retry_repeatable(item.FetchMetadata)(fields="id")
+            self._alias_ids[folder_id] = item["id"]
+        return self._alias_ids[folder_id]
 
     def _get_item_id(self, path, create=False):
         _, base = self._split_mounted_path(path)
@@ -1261,6 +1281,8 @@ class GDriveFileSystem(AbstractFileSystem):
                         return item
                 item = self._gdrive_upload_fobj(name, parent_id, stream)
             self._dirs.file_added(parent_id, name)
+            if parent_id in _ROOT_ALIASES and item.get("parents"):
+                self._alias_ids.setdefault(parent_id, item["parents"][0])
             self._known_files.add(
                 parent_id, name, item["id"], item.get("mimeType")
             )
@@ -1299,8 +1321,7 @@ class GDriveFileSystem(AbstractFileSystem):
             item is not None
             and not item.get("trashed")
             and item.get("name") == name
-            # Drive reports the real ID of a root alias, which is unknown here.
-            and (parent in _ROOT_ALIASES or parent in item.get("parents", ()))
+            and self._canonical_id(parent) in item.get("parents", ())
         ):
             return item
         # Another client deleted, trashed, moved or renamed the file.
