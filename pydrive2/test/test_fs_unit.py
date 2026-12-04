@@ -2313,6 +2313,28 @@ def test_write_after_invalidate_cache_during_a_lookup_creates_a_file(
     assert [r[1] for r in writer_requests] == ["POST"]
 
 
+def test_write_after_exists_no_longer_finds_a_known_file_replaces_the_other(
+    mock_drive,
+):
+    first = {"id": "A", "name": "file", "mimeType": "text/plain"}
+    second = dict(first, id="B")
+    drive, requests = mock_drive(
+        listing(folder("dup", "P"), folder("dup", "Q")),
+        listing(dict(first, parents=["P"]), dict(second, parents=["Q"])),
+        listing(dict(second, parents=["Q"])),
+        response(dict(second, parents=["Q"])),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/dup/file")
+    # Another client has removed A since.
+    assert fs.exists("root/dup/file")
+
+    fs.pipe_file("root/dup/file", b"new")
+
+    assert requests[-1][1] == "PATCH"
+    assert urlsplit(requests[-1][0]).path.endswith("/files/B")
+
+
 def test_write_after_cp_file_onto_a_found_file_replaces_the_one_reads_return(
     mock_drive,
 ):
