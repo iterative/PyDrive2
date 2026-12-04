@@ -403,13 +403,9 @@ def _gdrive_retry(func, *, connection_failures=False, server_errors=True):
     return retrying
 
 
-def _gdrive_retry_read(func):
-    """Also retry a timeout or a lost connection: a read is safe to repeat."""
+def _gdrive_retry_repeatable(func):
+    """Retry timeouts and lost connections for operations safe to repeat."""
     return _gdrive_retry(func, connection_failures=True)
-
-
-# A write that Drive accepts twice with the same result is repeated like a read.
-_gdrive_retry_repeatable = _gdrive_retry_read
 
 
 def _made_by_an_earlier_attempt(exc):
@@ -735,7 +731,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 params.update(driveId=metadata["driveId"], corpora="drive")
         return params
 
-    @_gdrive_retry_read
+    @_gdrive_retry_repeatable
     def _get_root_metadata(
         self, *, fresh=False, fields="driveId,mimeType,trashed"
     ):
@@ -779,7 +775,7 @@ class GDriveFileSystem(AbstractFileSystem):
             self.client.auth,
             dict(self._list_params, q=query, pageSize=1000, fields=fields),
         )
-        get_page = _gdrive_retry_read(lambda: next(pages, None))
+        get_page = _gdrive_retry_repeatable(lambda: next(pages, None))
         for page in iter(get_page, None):
             if pages.metadata.get("incompleteSearch"):
                 raise OSError(errno.EIO, "Incomplete Drive listing")
@@ -910,7 +906,7 @@ class GDriveFileSystem(AbstractFileSystem):
             if not ids:
                 space = self._list_params.get("spaces", "drive")
                 ids.extend(
-                    _gdrive_retry_read(self.client._GenerateIds)(
+                    _gdrive_retry_repeatable(self.client._GenerateIds)(
                         _NEW_ID_BATCH, space, kind
                     )
                 )
@@ -1031,7 +1027,9 @@ class GDriveFileSystem(AbstractFileSystem):
                 item_id = self._get_item_id(path)
                 gdrive_file = self.client.CreateFile({"id": item_id})
                 fields = _INFO_FIELDS if base else f"{_INFO_FIELDS},trashed"
-                _gdrive_retry_read(gdrive_file.FetchMetadata)(fields=fields)
+                _gdrive_retry_repeatable(gdrive_file.FetchMetadata)(
+                    fields=fields
+                )
         if not base and gdrive_file.get("trashed"):
             raise FileNotFoundError(
                 errno.ENOENT, os.strerror(errno.ENOENT), path
@@ -1324,7 +1322,7 @@ class GDriveFileSystem(AbstractFileSystem):
             )
         )
 
-    @_gdrive_retry_read
+    @_gdrive_retry_repeatable
     def _gdrive_root_id(self):
         root = self.client.CreateFile({"id": "root"})
         root.FetchMetadata(fields="id")
@@ -1363,7 +1361,7 @@ class GDriveFileSystem(AbstractFileSystem):
             )
             # The move needs the current parents and the root's real ID.
             # Read both here, where a failed read is repeated.
-            _gdrive_retry_read(file1.FetchMetadata)(fields="parents")
+            _gdrive_retry_repeatable(file1.FetchMetadata)(fields="parents")
             new_parent = destination_parent
             if new_parent == "root":
                 new_parent = self._gdrive_root_id()
@@ -1427,10 +1425,12 @@ class GDriveFileSystem(AbstractFileSystem):
             options["chunksize"] = block_size
 
         # Each chunk is retried by itself, so a failure resumes the download.
-        stream = _gdrive_retry_read(gdrive_file.GetContentIOBuffer)(**options)
+        stream = _gdrive_retry_repeatable(gdrive_file.GetContentIOBuffer)(
+            **options
+        )
         reported_size = None
         with open(lpath, "wb") as fd:
-            for chunk in iter(_gdrive_retry_read(stream.read), None):
+            for chunk in iter(_gdrive_retry_repeatable(stream.read), None):
                 fd.write(chunk)
                 # Release the response body before the next HTTP request.
                 del chunk
@@ -1459,10 +1459,10 @@ class GDriveFileSystem(AbstractFileSystem):
         options = {}
         if block_size not in (None, "default") and block_size > 0:
             options["chunksize"] = block_size
-        fd = _gdrive_retry_read(gdrive_file.GetContentIOBuffer)(
+        fd = _gdrive_retry_repeatable(gdrive_file.GetContentIOBuffer)(
             acknowledge_abuse=self._acknowledge_abuse, **options
         )
-        return IterStream(iter(_gdrive_retry_read(fd.read), None))
+        return IterStream(iter(_gdrive_retry_repeatable(fd.read), None))
 
     def rmdir(self, path):
         """Remove one empty Drive folder, honoring the trash_only setting."""
@@ -1525,7 +1525,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 fields="nextPageToken,incompleteSearch,files(id)",
             )
         )
-        get_page = _gdrive_retry_read(lambda: next(pages, None))
+        get_page = _gdrive_retry_repeatable(lambda: next(pages, None))
         for page in iter(get_page, None):
             if page:
                 raise OSError(
