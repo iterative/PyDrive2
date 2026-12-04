@@ -65,11 +65,14 @@ Filesystem directories
 Both raise ``FileExistsError`` if the folder already exists. Use
 ``fs.makedirs(path, exist_ok=True)`` when repeating a setup step.
 
-Writing to the path of an existing file, with ``pipe_file()``,
-``put_file()`` or ``open(path, "wb")``, now replaces that file's content.
-It used to add a second file with the same name. Writing to the path of a
-folder raises ``IsADirectoryError``, and to the path of a Google Docs file
-or a shortcut ``PermissionError``.
+Writing with ``pipe_file()``, ``put_file()`` or ``open(path, "wb")`` to
+the path of a file that the filesystem wrote, copied or found by that path
+now replaces that file's content. It used to add a second file with the
+same name. Other writes still create a file without asking Drive first, so
+call ``fs.exists(path)`` before writing to replace a file that another
+client or an earlier process wrote. Writing to the path of a known folder
+raises ``IsADirectoryError``, and to the path of a known Google Docs file
+or shortcut ``PermissionError``. See :ref:`fsspec-writing-files`.
 
 The :doc:`fsspec filesystem <fsspec>` now caches folders returned by
 ``ls()``. Later calls such as ``exists("root/data")`` can reuse those IDs.

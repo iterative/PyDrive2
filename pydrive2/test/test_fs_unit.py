@@ -890,7 +890,6 @@ def test_warm_calls_below_a_folder_with_a_same_name_file_reuse_its_id(
         listing(sub),
         listing(note),
         listing(note),
-        listing(),  # No file of that name yet.
         response({"id": "uploaded"}),
     )
     fs = filesystem(drive, mount)
@@ -903,7 +902,7 @@ def test_warm_calls_below_a_folder_with_a_same_name_file_reuse_its_id(
         ["('S' in parents) and trashed=false and name='note'"]
     ]
     fs.touch("root/data/uploaded")
-    assert [req[1] for req in requests[before + 1 :]] == ["GET", "POST"]
+    assert [req[1] for req in requests[before + 1 :]] == ["POST"]
 
 
 def test_find_caches_only_the_new_path_for_a_folder_moved_between_batches(
@@ -1443,7 +1442,6 @@ def test_nested_file_operations_reuse_resolved_directories(mock_drive):
         response(b),
         listing(),
         response(c),
-        listing(),  # No file of that name yet.
         response({"id": "file"}),
         listing(file),
         listing(a),
@@ -1456,10 +1454,14 @@ def test_nested_file_operations_reuse_resolved_directories(mock_drive):
     leaf = parent + "/a/b/c"
     path = leaf + "/test.txt"
     fs.touch(path)
-    assert [r[1] for r in requests] == ["GET", *(["GET", "POST"] * 5)]
+    assert [r[1] for r in requests] == [
+        "GET",
+        *(["GET", "POST"] * 4),
+        "POST",
+    ]
     assert [
         query(r)["q"][0].split("name=")[-1] for r in requests if r[1] == "GET"
-    ] == ["'mount'", "'run'", "'a'", "'b'", "'c'", "'test.txt'"]
+    ] == ["'mount'", "'run'", "'a'", "'b'", "'c'"]
 
     for operation, target, expected in (
         (fs.exists, path, True),
@@ -2258,8 +2260,8 @@ def test_write_waits_for_mkdir_of_the_same_name_and_raises_is_a_directory_error(
 
 def test_two_threads_writing_one_new_path_create_one_file(mock_drive):
     file = {"id": "A", "name": "new", "mimeType": "text/plain"}
-    first, _ = mock_drive(listing(), response(file))
-    second, second_requests = mock_drive(listing(file), response(file))
+    first, _ = mock_drive(response(file))
+    second, second_requests = mock_drive(response(file))
     fs = filesystem(first)
     threads = first.auth.thread_local
     first_http = first.auth.thread_local.http
@@ -2276,7 +2278,26 @@ def test_two_threads_writing_one_new_path_create_one_file(mock_drive):
     early, later = run_while_paused(write_first, write_second, "POST")
     later.result(timeout=5)
     assert early == []
-    assert [r[1] for r in second_requests] == ["GET", "PATCH"]
+    assert [r[1] for r in second_requests] == ["PATCH"]
+
+
+def test_write_after_10000_writes_to_other_paths_creates_a_second_file(
+    mock_drive,
+):
+    others = 10_000
+    drive, requests = mock_drive(
+        *(
+            response({"id": f"F{i}", "name": f"f{i}"})
+            for i in range(others + 2)
+        )
+    )
+    fs = filesystem(drive)
+    for i in range(others + 1):
+        fs.pipe_file(f"root/f{i}", b"")
+
+    fs.pipe_file("root/f0", b"")
+
+    assert requests[-1][1] == "POST"
 
 
 def overlap_requests(
@@ -3006,10 +3027,7 @@ def test_upload_progress_goes_up_to_the_file_size(
         "",
     )
     drive, _ = mock_drive(
-        listing(),
-        *[session] * attempts,
-        response({"id": "file"}),
-        on_request=send,
+        *[session] * attempts, response({"id": "file"}), on_request=send
     )
     progress = ProgressSteps()
     filesystem(drive).put_file(str(source), "root/source", callback=progress)
@@ -3040,7 +3058,6 @@ def test_recursive_put_uploads_files_and_creates_empty_folders(
         listing(),
         listing(),
         response({"id": "U"}),
-        listing(),  # No a.txt in the new folder.
         response({"id": "A"}),
         listing(),
         response({"id": "E"}),
@@ -3997,7 +4014,7 @@ def test_upload_is_not_tried_again_when_the_callback_fails(mock_drive, mocker):
         reports.append(value)
         raise TimeoutError("The progress report timed out")
 
-    drive, requests = mock_drive(listing())
+    drive, requests = mock_drive()
     with pytest.raises(TimeoutError, match="progress report"):
         filesystem(drive).upload_fobj(
             io.BytesIO(b"data"),
@@ -4005,7 +4022,7 @@ def test_upload_is_not_tried_again_when_the_callback_fails(mock_drive, mocker):
             callback=Callback(hooks={"f": fail}),
         )
     assert reports == [4]
-    assert [r[1] for r in requests] == ["GET"]
+    assert requests == []
     sleep.assert_not_called()
 
 

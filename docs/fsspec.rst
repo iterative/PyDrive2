@@ -65,15 +65,29 @@ A filesystem instance is scoped to one root. Use URLs under the same folder
 ID or root alias in a single ``fsspec.open_files`` call. Sibling URLs reuse
 the filesystem and its directory ID cache. Reads by file ID skip name
 lookups. Reads are sequential. To create a file, use a folder ID or root
-alias followed by a filename. Writing to the path of an existing file
-replaces its content and keeps the file, with its ID, type and sharing.
-When several files share the path, the write replaces the one that reads
-return. Writing to the path of a folder raises ``IsADirectoryError``, and
-to the path of a Google Docs file or a shortcut ``PermissionError``.
-Threads that write one path through the same filesystem instance take
+alias followed by a filename. All reads require credentials, including
+files shared by link.
+
+.. _fsspec-writing-files:
+
+Writing files
+-------------
+
+A write replaces the content of a file at that path that the filesystem
+knows, and keeps the file, with its ID, type and sharing. The filesystem
+knows the latest 10,000 files it wrote or copied, or found by their path,
+for example with ``exists()``, ``info()`` or a read. Listings do not count.
+Any other write creates a new file without asking Drive first, even if a
+file with that name exists. To replace a file that another client or an
+earlier process wrote, call ``fs.exists(path)`` before writing.
+
+Writing to the path of a known folder raises ``IsADirectoryError``, and to
+the path of a known Google Docs file or shortcut ``PermissionError``. If
+another client has removed, trashed, moved or renamed the known file, the
+write sends the new content to that file and then creates a new file at the
+path. Threads that write one path through the same filesystem instance take
 turns. Other instances and other clients do not wait, so two of them can
-still create two files with the same name. All reads require credentials,
-including files shared by link.
+still create two files with the same name.
 
 Listings
 --------
@@ -101,7 +115,9 @@ client moves, trashes, or deletes a folder, call
 The next lookup checks Drive for all folders with that name, including any
 same-name folder that still exists.
 
-Only folder IDs are cached between calls. Both ``ls()`` and ``find()``
+Between calls the filesystem keeps folder IDs and the files that writes
+can replace (see `Writing files`_), about 350 bytes for each file.
+``invalidate_cache()`` forgets those files. Both ``ls()`` and ``find()``
 build their results in memory, so larger listings use more memory during
 the call.
 
