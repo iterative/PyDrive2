@@ -39,7 +39,7 @@ from pydrive2.files import (
     ApiRequestError,
     _FileMetadataPages,
 )
-from pydrive2.fs.cache import DirectoryCache
+from pydrive2.fs.cache import DirectoryCache, KnownFiles
 from pydrive2.fs.utils import IterStream
 from pydrive2.settings import InvalidConfigError
 
@@ -56,6 +56,8 @@ _MAX_QUERY_TERMS = 50
 _CONNECTION_RETRIES = 3
 # One request for IDs covers this many new files and folders.
 _NEW_ID_BATCH = 100
+# Writes replace only these latest files, about 350 bytes each.
+_KNOWN_FILES_LIMIT = 10_000
 _CONNECTION_ERRORS = (
     TimeoutError,
     ConnectionError,
@@ -614,6 +616,7 @@ class GDriveFileSystem(AbstractFileSystem):
         self._root_lock = threading.RLock()
         self._root_metadata: dict = {}
         self._creation_locks: WeakValueDictionary = WeakValueDictionary()
+        self._known_files = KnownFiles(_KNOWN_FILES_LIMIT)
         self._forget_new_ids()
 
         if not google_auth:
@@ -700,6 +703,7 @@ class GDriveFileSystem(AbstractFileSystem):
     def invalidate_cache(self, path=None):
         base = self._split_mounted_path(path)[1] if path else ""
         super().invalidate_cache(path)
+        self._known_files.clear()
         with self._dirs.lock:
             if not base:
                 self._root_metadata = {}
@@ -877,6 +881,12 @@ class GDriveFileSystem(AbstractFileSystem):
             return _PathMatch([self.root]), self._dirs.generation
         resolver = self._resolver()
         match = resolver.resolve(path, folders_only=folders_only)
+        # Add the lowest ID under each parent last, so it is the one kept.
+        for item in sorted(match.files, key=attrgetter("id"), reverse=True):
+            if item.parent is not None and not item.ambiguous:
+                self._known_files.add(
+                    item.parent, item.name, item.id, item.mime_type
+                )
         return match, resolver.generation
 
     def _get_item_id(self, path, create=False):
@@ -1235,13 +1245,12 @@ class GDriveFileSystem(AbstractFileSystem):
         return contents
 
     def upload_fobj(self, stream, rpath, callback=None, **kwargs):
-        """Write a file. A file already at the path gets the new content."""
+        """Write a file, replacing one this filesystem knows at the path."""
         _, base = self._split_mounted_path(rpath)
         parent, name = self._split_file_path(rpath)
         _, parent_base = self._split_mounted_path(parent)
-        resolver = self._resolver()
         parents = (
-            resolver.directory(parent_base, create=True).folders
+            self._resolver().directory(parent_base, create=True).folders
             if parent_base
             else [self.root]
         )
@@ -1250,49 +1259,65 @@ class GDriveFileSystem(AbstractFileSystem):
             stream = _ReadProgress(stream, callback.relative_update)
         # Threads of this filesystem that write the same path take turns.
         with self._creation_lock(parent_id, name):
-            existing = self._file_to_replace(
-                resolver, rpath, base, parents, name
-            )
+            if self._dirs.has_directory(base, self.base):
+                raise IsADirectoryError(
+                    errno.EISDIR, os.strerror(errno.EISDIR), rpath
+                )
+            known = self._known_files.get(parents, name)
             with _unwrap_not_retried():
-                if existing is None:
-                    item = self._gdrive_upload_fobj(name, parent_id, stream)
-                    self._dirs.file_added(parent_id, name)
-                    return item
-                with _translate_not_found(rpath):
-                    return self._gdrive_replace_content(existing, stream)
-
-    def _file_to_replace(self, resolver, path, base, parents, name):
-        """The file a write to the path replaces, as reads find it."""
-        match, _ = resolver.child(parents, base, name, folders_only=False)
-        if match.folders:
-            raise IsADirectoryError(
-                errno.EISDIR, os.strerror(errno.EISDIR), path
+                if known is not None:
+                    item = self._gdrive_replace_known(
+                        rpath, name, known, stream
+                    )
+                    if item is not None:
+                        return item
+                item = self._gdrive_upload_fobj(name, parent_id, stream)
+            self._dirs.file_added(parent_id, name)
+            self._known_files.add(
+                parent_id, name, item["id"], item.get("mimeType")
             )
-        if not match.files:
-            return None
-        # Reads of a name that several files share use the lowest ID.
-        existing = min(match.files, key=attrgetter("id"))
-        if existing.mime_type.startswith(_WORKSPACE_TYPE_PREFIX):
+            return item
+
+    def _gdrive_replace_known(self, path, name, known, stream):
+        """Replace a known file's content, or return None if it has left."""
+        file_id, mime_type, parent = known
+        if (mime_type or "").startswith(_WORKSPACE_TYPE_PREFIX):
             raise PermissionError(
                 errno.EPERM,
                 "Drive cannot replace a Google Workspace file or a "
                 "shortcut with bytes",
                 path,
             )
-        return existing
 
-    def _gdrive_replace_content(self, existing, stream):
+        metadata = {"id": file_id}
+        if mime_type:
+            # Drive would otherwise set the type from the uploaded content.
+            metadata["mimeType"] = mime_type
+
         def send():
-            # Without the type, Drive sets it from the uploaded content.
-            item = self.client.CreateFile(
-                {"id": existing.id, "mimeType": existing.mime_type}
-            )
+            item = self.client.CreateFile(metadata)
             item.content = stream
             item.Upload()
             return item
 
-        # Sending the same content to the same file again changes nothing.
-        return _gdrive_retry_repeatable(send)()
+        try:
+            # Sending the same content to the same file again changes nothing.
+            item = _gdrive_retry_repeatable(send)()
+        except ApiRequestError as exc:
+            if not _is_not_found(exc):
+                raise
+            item = None
+        if (
+            item is not None
+            and not item.get("trashed")
+            and item.get("name") == name
+            # Drive reports the real ID of a root alias, which is unknown here.
+            and (parent in _ROOT_ALIASES or parent in item.get("parents", ()))
+        ):
+            return item
+        # Another client deleted, trashed, moved or renamed the file.
+        self._known_files.discard(parent, name)
+        return None
 
     def put_file(self, lpath, rpath, callback=None, **kwargs):
         if os.path.isdir(lpath):
@@ -1323,14 +1348,17 @@ class GDriveFileSystem(AbstractFileSystem):
             return
         parent, name = self._split_file_path(rpath)
         parent_id = self._get_item_id(parent, create=True)
-        self._gdrive_copy_file(source_id, parent_id, name)
+        item = self._gdrive_copy_file(source_id, parent_id, name)
         self._dirs.file_added(parent_id, name)
+        self._known_files.add(
+            parent_id, name, item["id"], item.get("mimeType")
+        )
 
     def _gdrive_copy_file(self, source_id, parent_id, name):
         source = self.client.CreateFile({"id": source_id})
-        self._gdrive_create(
+        return self._gdrive_create(
             lambda new_id: source._Copy(
-                {"id": parent_id}, name, {"fields": "id"}, new_id
+                {"id": parent_id}, name, {"fields": "id,mimeType"}, new_id
             )
         )
 
@@ -1413,6 +1441,12 @@ class GDriveFileSystem(AbstractFileSystem):
             self._dirs.file_added(
                 destination_parent, dst_name, parent_path=parent_path
             )
+            moved = next(item for item in match.files if item.id == file1_id)
+            self._known_files.discard(moved.parent, moved.name)
+            if destination_parent is not None:
+                self._known_files.add(
+                    destination_parent, dst_name, file1_id, moved.mime_type
+                )
 
     def get_file(self, rpath, lpath, callback=None, block_size=None, **kwargs):
         with _translate_not_found(rpath):
@@ -1563,6 +1597,9 @@ class GDriveFileSystem(AbstractFileSystem):
     def rm_file(self, path):
         item_id, known_folder = self._lookup_item(path)
         self._gdrive_delete_file(item_id)
+        for item in match.files:
+            if item.id == item_id:
+                self._known_files.discard(item.parent, item.name)
         self._invalidate_folder(item_id, path, known_folder=known_folder)
 
     def _gdrive_delete_file(self, item_id, *, empty_directory=None):

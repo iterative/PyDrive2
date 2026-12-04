@@ -1,9 +1,9 @@
 """Directory edges learned from Drive queries, scoped to one filesystem."""
 
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from contextlib import contextmanager
 from itertools import count
-from threading import RLock
+from threading import Lock, RLock
 from typing import NamedTuple
 
 
@@ -432,3 +432,42 @@ class DirectoryCache:
         for (parent, name), leaving in moved.items():
             self._unlink(parent, name, leaving)
         return True
+
+
+class KnownFiles:
+    """The latest files written or found by path, by parent ID and name."""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self._lock = Lock()
+        self._files: OrderedDict[tuple[str, str], tuple[str, str | None]] = (
+            OrderedDict()
+        )
+
+    def add(self, parent, name, file_id, mime_type):
+        key = (parent, name)
+        with self._lock:
+            self._files[key] = (file_id, mime_type)
+            self._files.move_to_end(key)
+            if len(self._files) > self.limit:
+                self._files.popitem(last=False)
+
+    def get(self, parents, name):
+        """Return (ID, type, parent) of the lowest known ID, as reads pick."""
+        found: list[tuple[str, str | None, str]] = []
+        with self._lock:
+            for parent in parents:
+                key = (parent, name)
+                if key in self._files:
+                    self._files.move_to_end(key)
+                    file_id, mime_type = self._files[key]
+                    found.append((file_id, mime_type, parent))
+        return min(found, default=None)
+
+    def discard(self, parent, name):
+        with self._lock:
+            self._files.pop((parent, name), None)
+
+    def clear(self):
+        with self._lock:
+            self._files.clear()
