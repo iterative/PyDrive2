@@ -124,6 +124,8 @@ class _ListedChild:
 class _PathMatch:
     folders: list[str]
     files: list[_ListedChild] = field(default_factory=list)
+    # The parents whose items of this name a listing has just read.
+    searched: list[str] = field(default_factory=list)
 
     def __bool__(self):
         return bool(self.folders or self.files)
@@ -159,7 +161,7 @@ class _PathResolver:
             if folders:
                 return _PathMatch(folders), False
 
-            match = _PathMatch([])
+            match = _PathMatch([], searched=list(parents))
             with cache.listing(self.generation, parents, name=name) as listing:
                 for item in self.fs._list_children(listing):
                     if item.is_folder:
@@ -704,8 +706,8 @@ class GDriveFileSystem(AbstractFileSystem):
     def invalidate_cache(self, path=None):
         base = self._split_mounted_path(path)[1] if path else ""
         super().invalidate_cache(path)
-        self._known_files.clear()
         with self._dirs.lock:
+            self._known_files.clear()
             if not base:
                 self._root_metadata = {}
             self._dirs.invalidate(base)
@@ -882,12 +884,16 @@ class GDriveFileSystem(AbstractFileSystem):
             return _PathMatch([self.root]), self._dirs.generation
         resolver = self._resolver()
         match = resolver.resolve(path, folders_only=folders_only)
+        name = posixpath.basename(path)
         # Add the lowest ID under each parent last, so it is the one kept.
         items = sorted(match.files, key=attrgetter("id"), reverse=True)
         with self._dirs.lock:
             # A lookup that a change overtook must not bring back old files.
             if resolver.generation != self._dirs.generation:
-                items = []
+                return match, resolver.generation
+            # What the listing found replaces what was known under each parent.
+            for parent in match.searched:
+                self._known_files.discard(parent, name)
             for item in items:
                 if item.parent is not None and not item.ambiguous:
                     self._known_files.add(
