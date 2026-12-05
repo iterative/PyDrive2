@@ -224,11 +224,12 @@ def test_trashed_file_id_is_absent_from_metadata(mock_drive):
     with pytest.raises(FileNotFoundError) as error:
         fs.info(path)
     assert error.value.filename == path
-    _, trash, *metadata = requests
+    first, trash, *metadata = requests
     assert trash[1] == "PATCH"
     assert json.loads(trash[2]) == {"trashed": True}
     assert all(
-        "trashed" in query(req)["fields"][0].split(",") for req in metadata
+        "trashed" in query(req)["fields"][0].split(",")
+        for req in [first, *metadata]
     )
 
 

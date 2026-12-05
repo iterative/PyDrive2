@@ -16,6 +16,15 @@ create new user credentials. If you configured a cache, choose a new
 For unattended jobs, enable ``get_refresh_token`` and ``save_credentials``
 during sign-in and provision the resulting token JSON. See :doc:`oauth`.
 
+``CommandLineAuth()`` still prints a sign-in URL. The browser now sends
+the authorization code to a local port on the machine running PyDrive2.
+If you used to paste the code into a terminal on a remote machine,
+forward the callback port or sign in locally and transfer the saved credentials.
+
+After sign-in, ``gauth.credentials`` is a google-auth credentials object.
+If you read the access token directly, change
+``gauth.credentials.access_token`` to ``gauth.credentials.token``.
+
 A settings file that cannot be read or parsed now raises ``SettingsError``.
 It used to be ignored, and the default settings were used. A path that you
 pass must exist. Without a path, ``GoogleAuth()`` still looks for
@@ -47,8 +56,14 @@ a connection that makes no progress for that long fails. They used to wait
 without a limit. Pass ``GoogleAuth(http_timeout=None)`` to keep the old
 behaviour. The browser sign-in is not covered.
 
-Filesystem directory lookups
-----------------------------
+.. _filesystem-directory-lookups:
+
+Filesystem directories
+----------------------
+
+``fs.mkdir(path)`` and ``fs.makedirs(path)`` now create folders on Drive.
+Both raise ``FileExistsError`` if the folder already exists. Use
+``fs.makedirs(path, exist_ok=True)`` when repeating a setup step.
 
 The :doc:`fsspec filesystem <fsspec>` now caches folders returned by
 ``ls()``. Later calls such as ``exists("root/data")`` can reuse those IDs.
@@ -105,6 +120,10 @@ additional file fields, use ``FetchMetadata(fields="owners,capabilities")``
 or ``FetchMetadata(fetch_all=True)``. On listings, include ``id`` in a
 custom selector when you will operate on the returned files.
 
+``GetAbout()`` returns Drive v3 About fields. For example, change
+``about["quotaBytesTotal"]`` to ``about["storageQuota"]["limit"]`` for
+accounts with a storage limit.
+
 ``GetAbout()`` now raises ``ApiRequestError`` when Drive rejects the
 request, like every other call. It used to let
 ``googleapiclient.errors.HttpError`` through; that error is now the
@@ -126,5 +145,9 @@ used it can fetch the metadata at the start of the method:
 
 The ``revoke_uri`` client setting is no longer read. A settings file that
 still has it keeps working.
+
+The filesystem's ``find()`` takes ``maxdepth`` as its second argument, as
+other fsspec filesystems do. Pass ``detail`` by keyword:
+``fs.find(path, detail=True)``. ``fs.find(path, True)`` raises ``TypeError``.
 
 .. _Drive v2 to v3 reference: https://developers.google.com/workspace/drive/api/guides/v2-to-v3-reference

@@ -7,11 +7,12 @@ import socket
 import subprocess
 import sys
 import traceback
+import uuid
 import webbrowser
 from base64 import urlsafe_b64encode
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from http.client import HTTPConnection
 from pathlib import Path
@@ -27,6 +28,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.serialization import pkcs12
 from filelock import Timeout
 from google.auth import jwt
+from google.auth.exceptions import RefreshError as GoogleRefreshError
 from google.oauth2.credentials import Credentials
 from google_auth_httplib2 import AuthorizedHttp, Request
 
@@ -41,6 +43,7 @@ from pydrive2.drive import GoogleDrive
 from pydrive2.fs import GDriveFileSystem
 from pydrive2.fs.spec import GDriveAuthError, _client_auth
 from pydrive2.settings import InvalidConfigError, SettingsError
+from pydrive2.test.test_util import pydrive_retry
 
 TOKEN_URI = "https://oauth2.googleapis.com/token"
 EMAIL = "service@example.test"
@@ -283,8 +286,13 @@ def test_refresh_after_a_failed_token_response_reports_only_its_oauth_error(
     assert str(error.value) == message
 
 
-@pytest.mark.drive
-def test_refresh_after_google_refuses_the_client_reports_its_oauth_error():
+@pytest.fixture
+def login_drive_rejects():
+    """A login whose token Drive rejects and whose refresh Google refuses.
+
+    The token has not expired by the clock, so no refresh happens before
+    a request: google-auth refreshes after Drive answers 401.
+    """
     auth = GoogleAuth(settings_file=None)
     auth.credentials = Credentials(
         "made-up-token",
@@ -292,12 +300,81 @@ def test_refresh_after_google_refuses_the_client_reports_its_oauth_error():
         client_id="000000000000-made-up.apps.googleusercontent.com",
         client_secret="made-up-secret",
         token_uri=TOKEN_URI,
+        expiry=datetime.now(UTC).replace(tzinfo=None) + timedelta(hours=1),
     )
+    return auth
+
+
+@pytest.mark.drive
+@pytest.mark.parametrize(
+    "request_drive",
+    [
+        pytest.param(lambda auth: auth.Refresh(), id="refresh"),
+        pytest.param(
+            lambda auth: (
+                GoogleDrive(auth).CreateFile({"id": "root"}).FetchMetadata()
+            ),
+            id="file-metadata",
+        ),
+        pytest.param(
+            lambda auth: GoogleDrive(auth).ListFile().GetList(),
+            id="file-list",
+        ),
+        pytest.param(
+            lambda auth: (
+                GoogleDrive(auth)
+                .CreateFile({"id": "root"})
+                .GetContentIOBuffer()
+            ),
+            id="download",
+        ),
+        pytest.param(lambda auth: GoogleDrive(auth).GetAbout(), id="about"),
+        pytest.param(
+            lambda auth: GDriveFileSystem("root", auth).ls("root"),
+            id="filesystem",
+        ),
+    ],
+)
+def test_request_whose_token_refresh_fails_raises_refresh_error(
+    login_drive_rejects, request_drive
+):
     with pytest.raises(RefreshError) as error:
-        auth.Refresh()
+        request_drive(login_drive_rejects)
     message = str(error.value)
     assert message.startswith("Access token refresh failed: (invalid_client) ")
     assert "{" not in message
+    assert isinstance(error.value.__cause__, GoogleRefreshError)
+
+
+@pytest.mark.drive
+def test_download_whose_refresh_fails_after_the_first_chunk_raises_refresh_error(
+    service_auth, request, monkeypatch
+):
+    drive = GoogleDrive(service_auth)
+    file = drive.CreateFile({"name": uuid.uuid4().hex})
+    file.SetContentString("x" * 2048)
+    pydrive_retry(file.Upload)
+    request.addfinalizer(lambda: pydrive_retry(file.Delete))
+    reader = drive.CreateFile({"id": file["id"]})
+    stream = reader.GetContentIOBuffer(chunksize=1024)
+    assert stream.read() == b"x" * 1024
+
+    # The login expires between chunks, and Google refuses to refresh it.
+    expired = Credentials(
+        "made-up-token",
+        refresh_token="made-up-refresh-token",
+        client_id="000000000000-made-up.apps.googleusercontent.com",
+        client_secret="made-up-secret",
+        token_uri=TOKEN_URI,
+        expiry=datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=1),
+    )
+    monkeypatch.setattr(reader.http, "credentials", expired)
+    with pytest.raises(RefreshError) as error:
+        stream.read()
+    message = str(error.value)
+    assert message.startswith("Access token refresh failed: (invalid_client) ")
+    assert "{" not in message
+    assert isinstance(error.value.__cause__, GoogleRefreshError)
 
 
 @pytest.mark.drive
