@@ -21,13 +21,14 @@ jobs:
 
     strategy:
       fail-fast: false
-      max-parallel: 3
       matrix:
-        # Put pyv before os so GitHub creates the Python 3.11 jobs for Ubuntu,
-        # macOS, and Windows first. With three parallel slots, this lets us
-        # catch platform-specific failures early.
         pyv: ["3.11", "3.12", "3.13", "3.14", "3.15"]
         os: [ubuntu-latest, macos-latest, windows-latest]
+        # Live tests share one Drive account's quota, so they run once per OS.
+        include:
+          - {os: ubuntu-latest, pyv: "3.11", live: true}
+          - {os: macos-latest, pyv: "3.13", live: true}
+          - {os: windows-latest, pyv: "3.15", live: true}
 
     steps:
     - uses: actions/checkout@v7
@@ -60,7 +61,7 @@ jobs:
       run: python -m pytest -m "not manual and not drive"
 
     - name: Run live Drive tests
-      if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+      if: ${{ matrix.live && !cancelled() && steps.install.outcome == 'success' }}
       shell: bash
       env:
         GDRIVE_USER_CREDENTIALS_DATA: ${{ secrets.GDRIVE_USER_CREDENTIALS_DATA }}
