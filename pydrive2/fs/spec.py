@@ -1371,27 +1371,49 @@ class GDriveFileSystem(AbstractFileSystem):
         parent_id = min(parents)
         with self._creation_lock(parent_id, name):
             replaced = None
+            target_files = []
             if self._known_files.get(parents, name) is not None:
                 # Look again, so only a file still at the path is removed.
                 match, _ = self._lookup_path(base)
                 if not match.folders:
+                    target_files = match.files
                     replaced = min(
-                        match.files, key=attrgetter("id"), default=None
+                        target_files, key=attrgetter("id"), default=None
                     )
             if replaced is not None and replaced.id == source_id:
                 return
             item = self._gdrive_copy_file(source_id, parent_id, name)
             self._dirs.file_added(parent_id, name)
-            if replaced is not None:
-                self._remove_replaced(replaced)
-            self._known_files.add(
-                parent_id, name, item["id"], item.get("mimeType")
-            )
+            try:
+                if replaced is not None:
+                    self._remove_replaced(replaced, target_files)
+            finally:
+                # A copy that a failed removal left beside the old file counts too.
+                self._known_files.add(
+                    parent_id, name, item["id"], item.get("mimeType")
+                )
 
-    def _remove_replaced(self, item):
+    def _remove_replaced(self, replaced, target_files):
         """Remove the file a copy or move replaced, as rm_file would."""
-        self._gdrive_delete_file(item.id)
-        self._known_files.discard(item.parent, item.name)
+        self._gdrive_delete_file(replaced.id)
+        self._known_files.discard(replaced.parent, replaced.name)
+        # Reads now return the lowest ID left at the path, so writes must too.
+        left = [
+            item
+            for item in target_files
+            if item.id != replaced.id
+            and item.parent == replaced.parent
+            and not item.ambiguous
+        ]
+        if left:
+            first = min(left, key=attrgetter("id"))
+            self._known_files.add(
+                first.parent,
+                first.name,
+                first.id,
+                first.mime_type,
+                looked_up=True,
+            )
 
     def _gdrive_copy_file(self, source_id, parent_id, name):
         source = self.client.CreateFile({"id": source_id})
@@ -1495,15 +1517,17 @@ class GDriveFileSystem(AbstractFileSystem):
             self._dirs.file_added(
                 destination_parent, dst_name, parent_path=parent_path
             )
-            # The old target goes only after the move has succeeded.
-            if replaced is not None:
-                self._remove_replaced(replaced)
             moved = next(item for item in match.files if item.id == file1_id)
             self._known_files.discard(moved.parent, moved.name)
-            if destination_parent is not None:
-                self._known_files.add(
-                    destination_parent, dst_name, file1_id, moved.mime_type
-                )
+            try:
+                # The old target goes only after the move has succeeded.
+                if replaced is not None:
+                    self._remove_replaced(replaced, target_files)
+            finally:
+                if destination_parent is not None:
+                    self._known_files.add(
+                        destination_parent, dst_name, file1_id, moved.mime_type
+                    )
 
     def get_file(self, rpath, lpath, callback=None, block_size=None, **kwargs):
         with _translate_not_found(rpath):
