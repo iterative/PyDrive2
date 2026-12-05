@@ -14,6 +14,7 @@ from googleapiclient.http import HttpRequest
 
 from pydrive2.drive import GoogleDrive
 from pydrive2.fs import GDriveFileSystem
+from pydrive2.test import big_listing
 from pydrive2.test.test_util import (
     GDRIVE_USER_CREDENTIALS_DATA,
     pydrive_retry,
@@ -734,3 +735,84 @@ def test_cp_file_of_a_shortcut_after_the_answer_was_lost_leaves_one_copy(
     fs.cp_file(f"root/{workspace_files}-link", remote_dir + "/copy")
     assert len(lost) == 1
     assert items_below(fs_factory()[0], remote_dir) == ["copy"]
+
+
+@pytest.fixture(scope="module")
+def big_listing_id(service_auth):
+    """The permanent big-listing folder's ID, once its marker is checked."""
+    folder_id = big_listing.ready_folder_id(service_auth)
+    if folder_id is None:
+        pytest.fail(
+            f"The big-listing folder {big_listing.PATH} is missing or "
+            f"incomplete. {big_listing.REBUILD}"
+        )
+    return folder_id
+
+
+@pytest.fixture(params=["folder ID", "path"])
+def big_listing_root(request, big_listing_id):
+    """The big-listing folder as DVC mounts it, by ID, and by its path."""
+    return {"folder ID": big_listing_id, "path": big_listing.PATH}[
+        request.param
+    ]
+
+
+@pytest.fixture
+def listings(monkeypatch):
+    """Each listing page Drive sends: query, number of files, first page."""
+    pages = []
+    execute = HttpRequest.execute
+
+    def record(request, *args, **kwargs):
+        result = execute(request, *args, **kwargs)
+        if request.methodId == "drive.files.list":
+            # A query too long for the URL is sent in the body instead.
+            sent = urlsplit(request.uri).query or request.body
+            params = dict(parse_qsl(sent))
+            first = "pageToken" not in params
+            pages.append((params["q"], len(result.get("files", [])), first))
+        return result
+
+    monkeypatch.setattr(HttpRequest, "execute", record)
+    return pages
+
+
+def test_ls_after_building_1001_files_returns_each_once_from_several_pages(
+    service_auth, big_listing_root, listings
+):
+    fs = GDriveFileSystem(
+        big_listing_root, service_auth, skip_instance_cache=True
+    )
+    entries = fs.ls(big_listing_root + "/flat", detail=True)
+    sizes = sorted(
+        (posixpath.basename(entry["name"]), entry["size"]) for entry in entries
+    )
+    assert sizes == [
+        (big_listing.flat_name(n), len(big_listing.flat_content(n)))
+        for n in range(big_listing.FLAT_FILES)
+    ]
+    # Name lookups resolve the path; the other pages list the folder.
+    pages = [files for query, files, _ in listings if "name=" not in query]
+    assert sum(pages) == big_listing.FLAT_FILES
+    assert 2 <= len(pages) <= 11, pages
+
+
+def test_find_after_building_51_folders_lists_their_children_in_two_queries(
+    service_auth, big_listing_root, listings
+):
+    fs = GDriveFileSystem(
+        big_listing_root, service_auth, skip_instance_cache=True
+    )
+    found = fs.find(big_listing_root + "/tree")
+    assert found == [
+        f"{big_listing_root}/tree/{big_listing.tree_folder(n)}/"
+        f"{big_listing.TREE_FILE}"
+        for n in range(big_listing.TREE_FOLDERS)
+    ]
+    # The tree folder is asked about alone, its 51 children 50 and 1 at a time.
+    parents = [
+        query.count(" in parents")
+        for query, _, first in listings
+        if first and "name=" not in query
+    ]
+    assert sorted(parents) == [1, 1, 50]
