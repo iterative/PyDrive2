@@ -1361,6 +1361,8 @@ class GDriveFileSystem(AbstractFileSystem):
         if is_folder:
             self.makedirs(rpath, exist_ok=True)
             return
+        if self._split_mounted_path(lpath)[1] == base:
+            return
         parent, name = self._split_file_path(rpath)
         _, parent_base = self._split_mounted_path(parent)
         parents = (
