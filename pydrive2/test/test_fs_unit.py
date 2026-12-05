@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 
 import pytest
 from fsspec.callbacks import Callback
+from fsspec.implementations.local import make_path_posix
 from google.auth.exceptions import TransportError
 from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials
@@ -4094,6 +4095,23 @@ def test_get_after_a_google_doc_writes_docx_under_the_local_name(
     export = requests[-1]
     assert urlsplit(export[0]).path.endswith("/files/doc-ID/export")
     assert query(export)["mimeType"] == [DOCX]
+
+
+def test_get_after_a_doc_and_a_file_named_like_its_export_keeps_the_first(
+    mock_drive, tmp_path, caplog
+):
+    stored = {"id": "file-ID", "name": "doc.docx", "mimeType": "text/plain"}
+    drive, requests = mock_drive(
+        listing(GOOGLE_DOC), ({"status": "200"}, b"PK"), listing(stored)
+    )
+    filesystem(drive).get(["root/doc", "root/doc.docx"], f"{tmp_path}/")
+    assert os.listdir(tmp_path) == ["doc.docx"]
+    assert (tmp_path / "doc.docx").read_bytes() == b"PK"
+    assert len(requests) == 3
+    saved = make_path_posix(str(tmp_path / "doc.docx"))
+    assert caplog.messages == [
+        f"Skipping root/doc.docx: another item was saved as {saved}"
+    ]
 
 
 def test_open_after_the_root_is_a_google_doc_exports_docx(mock_drive):
