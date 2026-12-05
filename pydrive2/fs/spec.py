@@ -720,16 +720,21 @@ class GDriveFileSystem(AbstractFileSystem):
         if self.root == "appDataFolder":
             params["spaces"] = "appDataFolder"
         elif self.root != "root":
-            try:
-                metadata = self._get_root_metadata()
-            except FileNotFoundError as exc:
-                raise PermissionError from exc
-            _refuse_trashed(metadata, self.root)
+            metadata = self._checked_root_metadata()
             if "appDataFolder" in metadata.get("spaces", ()):
                 params["spaces"] = "appDataFolder"
             elif metadata.get("driveId"):
                 params.update(driveId=metadata["driveId"], corpora="drive")
         return params
+
+    def _checked_root_metadata(self):
+        """Return the root's metadata, refusing a missing or trashed root."""
+        try:
+            metadata = self._get_root_metadata()
+        except FileNotFoundError as exc:
+            raise PermissionError from exc
+        _refuse_trashed(metadata, self.root)
+        return metadata
 
     @_gdrive_retry_repeatable
     def _get_root_metadata(
@@ -871,6 +876,9 @@ class GDriveFileSystem(AbstractFileSystem):
         if create and base:
             match = self._resolver().directory(base, create=True)
             return _select_item_id(path, match.folders)
+        if create and self.root not in _ROOT_ALIASES:
+            # Drive accepts new files in a trashed folder.
+            self._checked_root_metadata()
         match, _ = self._lookup_path(base)
         return _select_item_id(path, match.ids)
 

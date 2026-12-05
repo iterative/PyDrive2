@@ -769,6 +769,9 @@ def assert_missing(fs, root):
     assert fs.find(root) == []
     assert fs.find(child) == []
     assert list(fs.walk(root)) == []
+    # Drive accepts new files in a trashed folder.
+    with pytest.raises(FileNotFoundError):
+        fs.pipe_file(f"{root}/c.txt", b"c")
 
 
 def test_folder_id_root_trashed_by_another_client_is_missing_with_or_without_cache(
@@ -777,6 +780,8 @@ def test_folder_id_root_trashed_by_another_client_is_missing_with_or_without_cac
     root = folder_with_a_file
     cached = GDriveFileSystem(root, service_auth, skip_instance_cache=True)
     assert cached.ls(root) == [f"{root}/a.txt"]
+    # After a write the filesystem holds IDs that Drive generated for later ones.
+    cached.pipe_file(f"{root}/b.txt", b"b")
 
     pydrive_retry(GoogleDrive(service_auth).CreateFile({"id": root}).Trash)
 
