@@ -146,4 +146,8 @@ used it can fetch the metadata at the start of the method:
 The ``revoke_uri`` client setting is no longer read. A settings file that
 still has it keeps working.
 
+The filesystem's ``find()`` takes ``maxdepth`` as its second argument, as
+other fsspec filesystems do. Pass ``detail`` by keyword:
+``fs.find(path, detail=True)``. ``fs.find(path, True)`` raises ``TypeError``.
+
 .. _Drive v2 to v3 reference: https://developers.google.com/workspace/drive/api/guides/v2-to-v3-reference

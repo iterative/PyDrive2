@@ -119,6 +119,44 @@ def test_find_trashed_root_id_skips_listing(mock_drive):
     assert "trashed" in query(stat)["fields"][0].split(",")
 
 
+@pytest.mark.parametrize(
+    "operation",
+    [
+        lambda fs: fs.info("FolderID/a.txt"),
+        lambda fs: fs.ls("FolderID/a.txt"),
+        lambda fs: fs.cat_file("FolderID/a.txt"),
+    ],
+    ids=["info", "ls", "cat_file"],
+)
+def test_path_under_a_trashed_folder_id_root_is_missing_while_drive_lists_it(
+    mock_drive, operation
+):
+    a_file = {"name": "a.txt", "id": "A", "mimeType": "text/plain"}
+    drive, requests = mock_drive(
+        response({"mimeType": FOLDER_MIME_TYPE, "trashed": True}),
+        listing(a_file),
+    )
+    with pytest.raises(FileNotFoundError):
+        operation(filesystem(drive, "FolderID"))
+    (stat,) = requests
+    assert "trashed" in query(stat)["fields"][0].split(",")
+
+
+@pytest.mark.parametrize(("detail", "nothing"), [(False, []), (True, {})])
+def test_find_under_a_trashed_folder_id_root_finds_nothing_while_drive_lists_it(
+    mock_drive, detail, nothing
+):
+    a_file = {"name": "a.txt", "id": "A", "mimeType": "text/plain"}
+    drive, requests = mock_drive(
+        response({"mimeType": FOLDER_MIME_TYPE, "trashed": True}),
+        listing(a_file),
+    )
+    fs = filesystem(drive, "FolderID")
+    assert fs.find("FolderID/a.txt", detail=detail) == nothing
+    (stat,) = requests
+    assert "trashed" in query(stat)["fields"][0].split(",")
+
+
 @pytest.mark.parametrize("survivors", [[], [folder("empty", "B")]])
 def test_find_after_external_removal_of_a_cached_named_folder(
     mock_drive, survivors
@@ -571,22 +609,22 @@ def test_expanding_a_bounded_glob_does_not_list_children(mock_drive, pattern):
     assert "'root' in parents" in query(lookup)["q"][0]
 
 
-def test_find_legacy_positional_detail_and_invalid_depth(mock_drive):
-    item = {
-        "name": "file",
-        "id": "F",
-        "mimeType": "text/plain",
-        "parents": ["root"],
-    }
-    page = response({"files": [item]})
-    drive, _ = mock_drive(page, page)
-    fs = filesystem(drive)
-    with pytest.warns(DeprecationWarning, match="detail"):
-        legacy = fs.find("root", True)
-    assert legacy == fs.find("root", detail=True)
-    for depth in (0, -1):
-        with pytest.raises(ValueError, match="maxdepth"):
-            fs.find("root", maxdepth=depth)
+@pytest.mark.parametrize(
+    ("maxdepth", "error", "message"),
+    [
+        (True, TypeError, "detail=True"),
+        (False, TypeError, "detail=False"),
+        (0, ValueError, "maxdepth"),
+        (-1, ValueError, "maxdepth"),
+    ],
+)
+def test_find_with_a_depth_that_is_not_a_positive_number_raises_before_listing(
+    mock_drive, maxdepth, error, message
+):
+    drive, requests = mock_drive()
+    with pytest.raises(error, match=message):
+        filesystem(drive).find("root", maxdepth)
+    assert requests == []
 
 
 @pytest.mark.parametrize("bare", [True, False])

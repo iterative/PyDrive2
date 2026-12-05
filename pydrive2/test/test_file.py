@@ -1,15 +1,11 @@
 import filecmp
-import json
 import os
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from itertools import count
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from time import time
-from unittest.mock import MagicMock
 
-import httplib2
 import pytest
 import timeout_decorator
 from googleapiclient import errors
@@ -27,61 +23,9 @@ from pydrive2.test.test_util import (
     delete_file,
     pydrive_retry,
     settings_file_path,
-    setup_credentials,
 )
 
 pytestmark = pytest.mark.drive
-
-
-def auth_with_resource_key_mock() -> GoogleAuth:
-    """
-    Create GoogleAuth with mocked inner httplib2.Http simulating need
-    for resourceKey header.
-    """
-    http_mock = MagicMock()
-
-    def resource_key_request(
-        uri,
-        method="GET",
-        body=None,
-        headers=None,
-        redirections=1,
-        connection_type=None,
-    ):
-        """httplib2.Http.request mock."""
-        # If "media" is not requested, it means we expect metadata
-        fetch_meta_data = "alt=media" not in uri
-        if (
-            headers
-            and "X-Goog-Drive-Resource-Keys" in headers
-            and headers["X-Goog-Drive-Resource-Keys"]
-            == "0BxphPoRgwhnodHNjS3JESnFNS1E/0-vjzOveuin3fnf4LUlfsD3A"
-        ):
-            if fetch_meta_data:
-                # Fake meta data query response
-                content = json.dumps({"name": "N48E012.zip"}).encode()
-            else:
-                # Fake file content query response
-                content = b"some content"
-            return (
-                httplib2.Response(
-                    {"status": "200", "content-length": str(len(content))}
-                ),
-                content,
-            )
-        # Simulate 404 response for file not found; body must be valid error JSON
-        return (
-            httplib2.Response({"status": "404"}),
-            json.dumps({"error": {"code": 404}}).encode(),
-        )
-
-    http_mock.request.side_effect = resource_key_request
-    setup_credentials()
-    with TemporaryDirectory() as tmpdir:
-        ga = GoogleAuth(settings_file_path("default.yaml", tmpdir))
-    ga.thread_local.http = http_mock
-    ga.ServiceAuth()
-    return ga
 
 
 FILE_UPLOAD_COUNT = 10
@@ -349,6 +293,90 @@ def test_move_after_a_partial_read_puts_the_file_in_the_new_folder(
     }
 
 
+@pytest.mark.parametrize(
+    ("field", "created", "edited"),
+    [
+        ("appProperties", {"stage": "draft"}, {"stage": "done"}),
+        ("properties", {"owner": "ml"}, {"owner": "ops"}),
+    ],
+    ids=["appProperties", "properties"],
+)
+def test_upload_after_an_in_place_edit_of_a_nested_field_stores_the_edit(
+    service_auth, request, field, created, edited
+):
+    drive = GoogleDrive(service_auth)
+    file = drive.CreateFile(
+        {"name": test_util.CreateRandomFileName(), field: created}
+    )
+    pydrive_retry(file.Upload)
+    request.addfinalizer(lambda: pydrive_retry(file.Delete))
+
+    read = drive.CreateFile({"id": file["id"]})
+    pydrive_retry(read.FetchMetadata, fields=field)
+    (key,) = edited
+    read[field][key] = edited[key]
+    pydrive_retry(read.Upload)
+
+    assert stored(service_auth, file["id"], field) == {field: edited}
+
+
+# new_folder comes first, so that the file in it is deleted before it.
+def test_upload_after_an_in_place_edit_of_parents_moves_the_file(
+    service_auth, new_folder, uploaded_file
+):
+    read = GoogleDrive(service_auth).CreateFile({"id": uploaded_file["id"]})
+    pydrive_retry(read.FetchMetadata, fields="parents")
+    read["parents"][0] = new_folder["id"]
+    pydrive_retry(read.Upload)
+
+    assert stored(service_auth, uploaded_file["id"], "parents") == {
+        "parents": [new_folder["id"]]
+    }
+
+
+# new_folder comes first, so that the file in it is deleted before it.
+def test_upload_after_an_in_place_edit_of_parents_of_a_listed_file_moves_it(
+    service_auth, new_folder, uploaded_file
+):
+    query = f"name = '{uploaded_file['name']}'"
+    listing = GoogleDrive(service_auth).ListFile({"q": query})
+    (listed,) = pydrive_retry(listing.GetList)
+    listed["parents"][0] = new_folder["id"]
+    pydrive_retry(listed.Upload)
+
+    assert stored(service_auth, uploaded_file["id"], "parents") == {
+        "parents": [new_folder["id"]]
+    }
+
+
+def test_upload_after_appending_a_second_parent_in_place_raises(
+    service_auth, uploaded_file
+):
+    read = GoogleDrive(service_auth).CreateFile({"id": uploaded_file["id"]})
+    pydrive_retry(read.FetchMetadata, fields="parents")
+    read["parents"].append("another-folder")
+    with pytest.raises(ValueError, match="only one parent"):
+        read.Upload()
+
+
+def test_upload_after_an_in_place_edit_of_content_restrictions_unlocks_it(
+    service_auth, uploaded_file
+):
+    uploaded_file["contentRestrictions"] = [{"readOnly": True}]
+    pydrive_retry(uploaded_file.Upload)
+
+    read = GoogleDrive(service_auth).CreateFile({"id": uploaded_file["id"]})
+    pydrive_retry(read.FetchMetadata, fields="contentRestrictions(readOnly)")
+    read["contentRestrictions"][0]["readOnly"] = False
+    pydrive_retry(read.Upload)
+
+    restrictions = stored(service_auth, read["id"], "contentRestrictions")
+    assert not any(
+        restriction.get("readOnly")
+        for restriction in restrictions["contentRestrictions"] or []
+    )
+
+
 def test_changing_the_id_of_an_uploaded_file_raises_and_changes_neither_file(
     service_auth, uploaded_file, request
 ):
@@ -543,126 +571,22 @@ def test_Files_Get_Content_Buffer(service_auth, delete_after_test, temp_file):
     assert "".join(iter(buffer2)) == content
 
 
-def test_Files_Get_Content_Buffer_resourceKey_missing():
-    """404 expected for file secured with resourceKey when not provided."""
+# A file shared by link before 2021. Drive serves it only with its key to
+# an account that has not opened it recently.
+LINK_SHARED_FILE = {"id": "0BxphPoRgwhnodHNjS3JESnFNS1E"}
+RESOURCE_KEY = "0-vjzOveuin3fnf4LUlfsD3A"
 
-    ga = auth_with_resource_key_mock()
 
-    drive = GoogleDrive(ga)
-    file1 = drive.CreateFile(
-        {
-            "id": "0BxphPoRgwhnodHNjS3JESnFNS1E",
-        }
+def test_link_shared_file_with_its_resource_key_is_served(service_auth):
+    file = GoogleDrive(service_auth).CreateFile(
+        dict(LINK_SHARED_FILE, resourceKey=RESOURCE_KEY)
     )
-    with pytest.raises(ApiRequestError, match="HttpError 404 when requesting"):
-        pydrive_retry(file1.GetContentIOBuffer)
-
-
-def test_Files_Get_Content_Buffer_resourceKey():
-    """End to end scenario with real file."""
-    ga = auth_with_resource_key_mock()
-    drive = GoogleDrive(ga)
-    file1 = drive.CreateFile(
-        {
-            "id": "0BxphPoRgwhnodHNjS3JESnFNS1E",
-            "resourceKey": "0-vjzOveuin3fnf4LUlfsD3A",
-        }
-    )
-
-    buffer1 = pydrive_retry(file1.GetContentIOBuffer)
-
-    assert len(buffer1) == 12
-
-
-@pytest.mark.manual
-def test_Files_Get_Content_Buffer_resourceKey_missing_real(service_auth):
-    """
-    404 expected for file secured with resourceKey when not provided.
-    End to end scenario with real public file.
-    """
-    drive = GoogleDrive(service_auth)
-    file1 = drive.CreateFile(
-        {
-            "id": "0BxphPoRgwhnodHNjS3JESnFNS1E",
-        }
-    )
-    with pytest.raises(ApiRequestError, match="HttpError 404 when requesting"):
-        pydrive_retry(file1.GetContentIOBuffer)
-
-
-@pytest.mark.manual
-def test_Files_Get_Content_Buffer_resourceKey_real(service_auth):
-    """End to end scenario with real public file."""
-    drive = GoogleDrive(service_auth)
-    file1 = drive.CreateFile(
-        {
-            "id": "0BxphPoRgwhnodHNjS3JESnFNS1E",
-            "resourceKey": "0-vjzOveuin3fnf4LUlfsD3A",
-        }
-    )
-
-    buffer1 = pydrive_retry(file1.GetContentIOBuffer)
-
-    assert len(buffer1) == 6128902
-
-
-def test_Files_Get_Content_File_resourceKey_missing(temp_file):
-    """404 expected for file secured with resourceKey when not provided."""
-    ga = auth_with_resource_key_mock()
-    drive = GoogleDrive(ga)
-    file1 = drive.CreateFile(
-        {
-            "id": "0BxphPoRgwhnodHNjS3JESnFNS1E",
-        }
-    )
-    fileOut = temp_file()
-    with pytest.raises(ApiRequestError, match="HttpError 404 when requesting"):
-        pydrive_retry(file1.GetContentFile, fileOut)
-
-
-def test_Files_Get_Content_File_resourceKey(temp_file):
-    ga = auth_with_resource_key_mock()
-    drive = GoogleDrive(ga)
-    file1 = drive.CreateFile(
-        {
-            "id": "0BxphPoRgwhnodHNjS3JESnFNS1E",
-            "resourceKey": "0-vjzOveuin3fnf4LUlfsD3A",
-        }
-    )
-
-    fileOut = temp_file()
-    pydrive_retry(file1.GetContentFile, fileOut)
-
-    with open(fileOut, "rb") as f:
-        assert len(f.read()) == 12
-
-
-def test_Files_Fetch_Metadata_resourceKey_missing():
-    """404 expected for file secured with resourceKey when not provided."""
-    ga = auth_with_resource_key_mock()
-    drive = GoogleDrive(ga)
-    file1 = drive.CreateFile(
-        {
-            "id": "0BxphPoRgwhnodHNjS3JESnFNS1E",
-        }
-    )
-    with pytest.raises(ApiRequestError, match="HttpError 404 when requesting"):
-        pydrive_retry(file1.FetchMetadata)
-
-
-def test_Files_Fetch_Metadata_resourceKey():
-    ga = auth_with_resource_key_mock()
-    drive = GoogleDrive(ga)
-    file1 = drive.CreateFile(
-        {
-            "id": "0BxphPoRgwhnodHNjS3JESnFNS1E",
-            "resourceKey": "0-vjzOveuin3fnf4LUlfsD3A",
-        }
-    )
-
-    pydrive_retry(file1.FetchMetadata)
-
-    assert file1.metadata["name"] == "N48E012.zip"
+    pydrive_retry(file.FetchMetadata, fields="id")
+    # The first kilobyte is enough to show that Drive serves the content.
+    stream = pydrive_retry(file.GetContentIOBuffer, chunksize=1024)
+    chunk = stream.read()
+    assert len(chunk) == 1024
+    assert chunk.startswith(b"PK\x03\x04")
 
 
 def test_Upload_Download_Empty_File(
