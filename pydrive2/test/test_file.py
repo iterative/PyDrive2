@@ -28,18 +28,6 @@ FILE_UPLOAD_COUNT = 10
 
 
 @pytest.fixture
-def delete_after_test(service_auth, request):
-    drive = GoogleDrive(service_auth)
-
-    def register(file):
-        # A test may change the object, so delete by the ID Drive gave.
-        created = drive.CreateFile({"id": file["id"]})
-        request.addfinalizer(lambda: pydrive_retry(created.Delete))
-
-    return register
-
-
-@pytest.fixture
 def temp_file(tmp_path):
     numbers = count()
 
@@ -52,43 +40,38 @@ def temp_file(tmp_path):
     return make
 
 
-def test_Files_Insert(service_auth, delete_after_test, temp_file):
+def test_Files_Insert(service_auth, new_file, temp_file):
     drive = GoogleDrive(service_auth)
-    file1 = drive.CreateFile()
+    file1 = new_file()
     filename = temp_file("firsttestfile")
     file1["name"] = filename
     pydrive_retry(file1.Upload)  # Files.create
-    delete_after_test(file1)
 
     assert file1.metadata["name"] == filename
     file2 = drive.CreateFile({"id": file1["id"]})  # Download file from id.
     assert file2["name"] == filename
 
 
-def test_Files_Insert_Unicode(service_auth, delete_after_test, temp_file):
+def test_Files_Insert_Unicode(service_auth, new_file, temp_file):
     drive = GoogleDrive(service_auth)
-    file1 = drive.CreateFile()
+    file1 = new_file()
     filename = temp_file("첫번째 파일")
     file1["name"] = filename
     pydrive_retry(file1.Upload)  # Files.create
-    delete_after_test(file1)
 
     assert file1.metadata["name"] == filename
     file2 = drive.CreateFile({"id": file1["id"]})  # Download file from id.
     assert file2["name"] == filename
 
 
-def test_Files_Insert_Content_String(
-    service_auth, delete_after_test, temp_file
-):
+def test_Files_Insert_Content_String(service_auth, new_file, temp_file):
     drive = GoogleDrive(service_auth)
-    file1 = drive.CreateFile()
+    file1 = new_file()
     filename = temp_file("secondtestfile")
     content = "hello world!"
     file1["name"] = filename
     file1.SetContentString(content)
     pydrive_retry(file1.Upload)  # Files.create
-    delete_after_test(file1)
 
     assert file1.GetContentString() == content
 
@@ -105,16 +88,15 @@ def test_Files_Insert_Content_String(
 
 
 def test_Files_Insert_Content_Unicode_String(
-    service_auth, delete_after_test, temp_file
+    service_auth, new_file, temp_file
 ):
     drive = GoogleDrive(service_auth)
-    file1 = drive.CreateFile()
+    file1 = new_file()
     filename = temp_file("두번째 파일")
     content = "안녕 세상아!"
     file1["name"] = filename
     file1.SetContentString(content)
     pydrive_retry(file1.Upload)  # Files.create
-    delete_after_test(file1)
 
     assert file1.GetContentString() == content
     assert file1.metadata["name"] == filename
@@ -129,13 +111,12 @@ def test_Files_Insert_Content_Unicode_String(
     assert file2.metadata["name"] == filename
 
 
-def test_Files_Insert_Content_File(service_auth, delete_after_test, temp_file):
+def test_Files_Insert_Content_File(service_auth, new_file, temp_file):
     drive = GoogleDrive(service_auth)
-    file1 = drive.CreateFile()
+    file1 = new_file()
     contentFile = temp_file("actual_content", "some string")
     file1.SetContentFile(contentFile)
     pydrive_retry(file1.Upload)  # Files.create
-    delete_after_test(file1)
 
     assert file1.metadata["name"] == os.path.basename(contentFile)
     pydrive_retry(
@@ -151,14 +132,13 @@ def test_Files_Insert_Content_File(service_auth, delete_after_test, temp_file):
     assert filecmp.cmp(contentFile, fileOut)
 
 
-def test_Files_Patch(service_auth, delete_after_test, temp_file):
+def test_Files_Patch(service_auth, new_file, temp_file):
     drive = GoogleDrive(service_auth)
-    file1 = drive.CreateFile()
+    file1 = new_file()
     filename = temp_file("prepatchtestfile")
     newfilename = temp_file("patchtestfile")
     file1["name"] = filename
     pydrive_retry(file1.Upload)  # Files.create
-    delete_after_test(file1)
 
     assert file1.metadata["name"] == filename
     file1["name"] = newfilename
@@ -170,14 +150,13 @@ def test_Files_Patch(service_auth, delete_after_test, temp_file):
     assert file2.metadata["name"] == newfilename
 
 
-def test_Files_Patch_By_Id(service_auth, delete_after_test, temp_file):
+def test_Files_Patch_By_Id(service_auth, new_file, temp_file):
     drive = GoogleDrive(service_auth)
-    file1 = drive.CreateFile()
+    file1 = new_file()
     filename = temp_file("prepatchtestfile")
     newfilename = temp_file("patchtestfile")
     file1["name"] = filename
     pydrive_retry(file1.Upload)  # Files.create
-    delete_after_test(file1)
 
     file2 = drive.CreateFile({"id": file1["id"]})  # Patch file no download.
     file2["name"] = newfilename
@@ -189,11 +168,9 @@ def test_Files_Patch_By_Id(service_auth, delete_after_test, temp_file):
 
 
 @pytest.fixture
-def uploaded_file(service_auth, delete_after_test):
-    drive = GoogleDrive(service_auth)
-    file = drive.CreateFile({"name": test_util.CreateRandomFileName()})
+def uploaded_file(new_file):
+    file = new_file({"name": test_util.CreateRandomFileName()})
     pydrive_retry(file.Upload)
-    delete_after_test(file)
     return file
 
 
@@ -264,19 +241,17 @@ def test_upload_after_an_edit_is_undone_across_a_read_changes_nothing(
 
 
 @pytest.fixture
-def new_folder(service_auth, request):
-    folder = GoogleDrive(service_auth).CreateFile(
+def new_folder(new_file):
+    folder = new_file(
         {
             "name": test_util.CreateRandomFileName(),
             "mimeType": "application/vnd.google-apps.folder",
         }
     )
     pydrive_retry(folder.Upload)
-    request.addfinalizer(lambda: pydrive_retry(folder.Delete))
     return folder
 
 
-# new_folder comes first, so that the file in it is deleted before it.
 def test_move_after_a_partial_read_puts_the_file_in_the_new_folder(
     service_auth, new_folder, uploaded_file
 ):
@@ -298,16 +273,12 @@ def test_move_after_a_partial_read_puts_the_file_in_the_new_folder(
     ids=["appProperties", "properties"],
 )
 def test_upload_after_an_in_place_edit_of_a_nested_field_stores_the_edit(
-    service_auth, request, field, created, edited
+    service_auth, new_file, field, created, edited
 ):
-    drive = GoogleDrive(service_auth)
-    file = drive.CreateFile(
-        {"name": test_util.CreateRandomFileName(), field: created}
-    )
+    file = new_file({"name": test_util.CreateRandomFileName(), field: created})
     pydrive_retry(file.Upload)
-    request.addfinalizer(lambda: pydrive_retry(file.Delete))
 
-    read = drive.CreateFile({"id": file["id"]})
+    read = GoogleDrive(service_auth).CreateFile({"id": file["id"]})
     pydrive_retry(read.FetchMetadata, fields=field)
     (key,) = edited
     read[field][key] = edited[key]
@@ -316,7 +287,6 @@ def test_upload_after_an_in_place_edit_of_a_nested_field_stores_the_edit(
     assert stored(service_auth, file["id"], field) == {field: edited}
 
 
-# new_folder comes first, so that the file in it is deleted before it.
 def test_upload_after_an_in_place_edit_of_parents_moves_the_file(
     service_auth, new_folder, uploaded_file
 ):
@@ -330,7 +300,6 @@ def test_upload_after_an_in_place_edit_of_parents_moves_the_file(
     }
 
 
-# new_folder comes first, so that the file in it is deleted before it.
 def test_upload_after_an_in_place_edit_of_parents_of_a_listed_file_moves_it(
     service_auth, new_folder, uploaded_file
 ):
@@ -374,11 +343,10 @@ def test_upload_after_an_in_place_edit_of_content_restrictions_unlocks_it(
 
 
 def test_changing_the_id_of_an_uploaded_file_raises_and_changes_neither_file(
-    service_auth, uploaded_file, request
+    service_auth, new_file, uploaded_file
 ):
-    other = GoogleDrive(service_auth).CreateFile({"name": "other file"})
+    other = new_file({"name": "other file"})
     pydrive_retry(other.Upload)
-    request.addfinalizer(lambda: pydrive_retry(other.Delete))
     file_id, name = uploaded_file["id"], uploaded_file["name"]
 
     uploaded_file["id"] = other["id"]
@@ -392,11 +360,8 @@ def test_changing_the_id_of_an_uploaded_file_raises_and_changes_neither_file(
     assert stored(service_auth, other["id"], "name") == {"name": "other file"}
 
 
-def test_Files_Patch_Skipping_Content(
-    service_auth, delete_after_test, temp_file
-):
-    drive = GoogleDrive(service_auth)
-    file1 = drive.CreateFile()
+def test_Files_Patch_Skipping_Content(new_file, temp_file):
+    file1 = new_file()
     filename = temp_file("prepatchtestfile")
     newfilename = temp_file("patchtestfile")
     content = "hello world!"
@@ -404,7 +369,6 @@ def test_Files_Patch_Skipping_Content(
     file1["name"] = filename
     file1.SetContentString(content)
     pydrive_retry(file1.Upload)  # Files.create
-    delete_after_test(file1)
     assert file1.metadata["name"] == filename
 
     file1["name"] = newfilename
@@ -413,9 +377,8 @@ def test_Files_Patch_Skipping_Content(
     assert file1.GetContentString() == content
 
 
-def test_Files_Update_String(service_auth, delete_after_test, temp_file):
-    drive = GoogleDrive(service_auth)
-    file1 = drive.CreateFile()
+def test_Files_Update_String(new_file, temp_file):
+    file1 = new_file()
     filename = temp_file("preupdatetestfile")
     newfilename = temp_file("updatetestfile")
     content = "hello world!"
@@ -424,7 +387,6 @@ def test_Files_Update_String(service_auth, delete_after_test, temp_file):
     file1["name"] = filename
     file1.SetContentString(content)
     pydrive_retry(file1.Upload)  # Files.create
-    delete_after_test(file1)
     assert file1.metadata["name"] == filename
     assert file1.GetContentString() == content
 
@@ -440,9 +402,8 @@ def test_Files_Update_String(service_auth, delete_after_test, temp_file):
     assert file1.GetContentString() == newcontent
 
 
-def test_Files_Update_File(service_auth, delete_after_test, temp_file):
-    drive = GoogleDrive(service_auth)
-    file1 = drive.CreateFile()
+def test_Files_Update_File(new_file, temp_file):
+    file1 = new_file()
     filename = temp_file("preupdatetestfile")
     newfilename = temp_file("updatetestfile")
     contentFile = temp_file("actual_content", "some string")
@@ -451,7 +412,6 @@ def test_Files_Update_File(service_auth, delete_after_test, temp_file):
     file1["name"] = filename
     file1.SetContentFile(contentFile)
     pydrive_retry(file1.Upload)  # Files.create
-    delete_after_test(file1)
     assert file1.metadata["name"] == filename
 
     pydrive_retry(
@@ -471,12 +431,10 @@ def test_Files_Update_File(service_auth, delete_after_test, temp_file):
     assert filecmp.cmp(contentFile2, fileOut)
 
 
-def test_Files_Update_File_Keeps_Filename(
-    service_auth, delete_after_test, temp_file
-):
+def test_Files_Update_File_Keeps_Filename(service_auth, new_file, temp_file):
     # Tests https://github.com/iterative/PyDrive2/issues/272
     drive = GoogleDrive(service_auth)
-    file1 = drive.CreateFile()
+    file1 = new_file()
     filename = temp_file("preupdatetestfile")
     contentFile = temp_file("actual_content", "some string")
     contentFile2 = temp_file("actual_content_2", "some string")
@@ -484,7 +442,6 @@ def test_Files_Update_File_Keeps_Filename(
     file1["name"] = filename
     file1.SetContentFile(contentFile)
     pydrive_retry(file1.Upload)  # Files.create
-    delete_after_test(file1)
     assert file1.metadata["name"] == filename
 
     same_file = drive.CreateFile({"id": file1["id"]})
@@ -493,9 +450,9 @@ def test_Files_Update_File_Keeps_Filename(
     assert same_file.metadata["name"] == filename
 
 
-def test_Files_Update_By_Id(service_auth, delete_after_test, temp_file):
+def test_Files_Update_By_Id(service_auth, new_file, temp_file):
     drive = GoogleDrive(service_auth)
-    file1 = drive.CreateFile()
+    file1 = new_file()
     filename = temp_file("preupdatetestfile")
     newfilename = temp_file("updatetestfile")
     content = "hello world!"
@@ -504,7 +461,6 @@ def test_Files_Update_By_Id(service_auth, delete_after_test, temp_file):
     file1["name"] = filename
     file1.SetContentString(content)
     pydrive_retry(file1.Upload)  # Files.create
-    delete_after_test(file1)
 
     file2 = drive.CreateFile({"id": file1["id"]})
     file2["name"] = newfilename
@@ -517,22 +473,18 @@ def test_Files_Update_By_Id(service_auth, delete_after_test, temp_file):
     assert file3["name"] == newfilename
 
 
-def test_Files_Download_Service(
-    service_auth, delete_after_test, tmp_path, temp_file
-):
+def test_Files_Download_Service(new_file, tmp_path, temp_file):
     """
     Tests that a fresh GoogleDrive object can correctly authenticate
     and download from a file ID.
     """
-    drive = GoogleDrive(service_auth)
-    file1 = drive.CreateFile()
+    file1 = new_file()
     filename = temp_file("prepatchtestfile")
     content = "hello world!"
 
     file1["name"] = filename
     file1.SetContentString(content)
     pydrive_retry(file1.Upload)  # Files.create
-    delete_after_test(file1)
     assert file1.metadata["name"] == filename
     fileOut1 = temp_file()
     pydrive_retry(file1.GetContentFile, fileOut1)
@@ -547,15 +499,13 @@ def test_Files_Download_Service(
     assert filecmp.cmp(fileOut1, fileOut2)
 
 
-def test_Files_Get_Content_Buffer(service_auth, delete_after_test, temp_file):
-    drive = GoogleDrive(service_auth)
-    file1 = drive.CreateFile()
+def test_Files_Get_Content_Buffer(new_file, temp_file):
+    file1 = new_file()
     filename = temp_file()
     content = "hello world!\ngoodbye, cruel world!"
     file1["name"] = filename
     file1.SetContentString(content)
     pydrive_retry(file1.Upload)  # Files.create
-    delete_after_test(file1)
 
     buffer1 = pydrive_retry(file1.GetContentIOBuffer)
     assert file1.metadata["name"] == filename
@@ -585,29 +535,24 @@ def test_link_shared_file_with_its_resource_key_is_served(service_auth):
     assert chunk.startswith(b"PK\x03\x04")
 
 
-def test_Upload_Download_Empty_File(
-    service_auth, delete_after_test, tmp_path, temp_file
-):
+def test_Upload_Download_Empty_File(new_file, tmp_path, temp_file):
     filename = os.path.join(tmp_path, str(time()))
     create_file(filename, "")
 
-    drive = GoogleDrive(service_auth)
-    file1 = drive.CreateFile()
+    file1 = new_file()
     file1.SetContentFile(filename)
     pydrive_retry(file1.Upload)
-    delete_after_test(file1)
 
     fileOut1 = temp_file()
     pydrive_retry(file1.GetContentFile, fileOut1)
     assert os.path.getsize(fileOut1) == 0
 
 
-def test_Upload_Download_Empty_String(service_auth, delete_after_test):
+def test_Upload_Download_Empty_String(service_auth, new_file):
     drive = GoogleDrive(service_auth)
-    file1 = drive.CreateFile()
+    file1 = new_file()
     file1.SetContentString("")
     pydrive_retry(file1.Upload)
-    delete_after_test(file1)
 
     assert pydrive_retry(file1.GetContentString) == ""
 
@@ -685,9 +630,9 @@ def test_Files_UnTrash_File_Just_ID(service_auth, uploaded_file):
     assert not uploaded_file.metadata["trashed"]
 
 
-def test_Files_Delete_File(service_auth):
+def test_Files_Delete_File(service_auth, new_file):
     drive = GoogleDrive(service_auth)
-    file1 = drive.CreateFile()
+    file1 = new_file()
     pydrive_retry(file1.Upload)
     file2 = drive.CreateFile({"id": file1["id"]})
 
@@ -697,9 +642,9 @@ def test_Files_Delete_File(service_auth):
         pydrive_retry(file2.FetchMetadata)
 
 
-def test_Files_Delete_File_Just_ID(service_auth):
+def test_Files_Delete_File_Just_ID(service_auth, new_file):
     drive = GoogleDrive(service_auth)
-    file1 = drive.CreateFile()
+    file1 = new_file()
     pydrive_retry(file1.Upload)
     file2 = drive.CreateFile({"id": file1["id"]})
 
@@ -797,14 +742,11 @@ def test_Files_Get_Revisions(uploaded_file):
     assert "revisions" in uploaded_file
 
 
-def test_ApiRequestError_HttpError_Propagation(service_auth):
-    file = GoogleDrive(service_auth).CreateFile()
+def test_ApiRequestError_HttpError_Propagation(new_file):
+    file = new_file()
     pydrive_retry(file.Upload)
-    try:
-        with pytest.raises(ApiRequestError) as raised:
-            pydrive_retry(file.DeletePermission, "invalid id")
-    finally:
-        pydrive_retry(file.Delete)
+    with pytest.raises(ApiRequestError) as raised:
+        pydrive_retry(file.DeletePermission, "invalid id")
     exc = raised.value
     assert exc.args and isinstance(exc.args[0], errors.HttpError)
     assert exc.error is not None
@@ -812,17 +754,14 @@ def test_ApiRequestError_HttpError_Propagation(service_auth):
     assert exc.error["code"] == 404
 
 
-def test_GFile_Conversion_Lossless_String(service_auth, request, temp_file):
-    drive = GoogleDrive(service_auth)
-    file1 = drive.CreateFile()
+def test_GFile_Conversion_Lossless_String(new_file, temp_file):
+    file1 = new_file()
 
     # Upload a string, and convert into Google Doc format.
     test_string = "Generic, non-exhaustive ASCII test string."
     file1.SetContentString(test_string)
     file1["mimeType"] = "application/vnd.google-apps.document"
     pydrive_retry(file1.Upload, media_mime_type="text/plain")
-
-    request.addfinalizer(lambda: pydrive_retry(file1.Delete))
 
     # A plain-text Google Docs export includes a UTF-8 BOM.
     downloaded_string = file1.GetContentString(
@@ -848,15 +787,12 @@ def test_GFile_Conversion_Lossless_String(service_auth, request, temp_file):
 
 
 @pytest.fixture
-def uploaded_document(service_auth, temp_file):
+def uploaded_document(new_file, temp_file):
     content = "Generic, non-exhaustive\n ASCII test string."
-    file = GoogleDrive(service_auth).CreateFile(
-        {"mimeType": "application/vnd.google-apps.document"}
-    )
+    file = new_file({"mimeType": "application/vnd.google-apps.document"})
     file.SetContentFile(temp_file("source", content))
     pydrive_retry(file.Upload, media_mime_type="text/plain")
-    yield file, test_util.StripNewlines(content)
-    pydrive_retry(file.Delete)
+    return file, test_util.StripNewlines(content)
 
 
 def test_GFile_Conversion_Remove_BOM(temp_file, uploaded_document):
@@ -913,7 +849,7 @@ def test_Gfile_Conversion_Add_Remove_BOM(uploaded_document):
 
 
 def _parallel_uploader(
-    service_auth, temp_file, delete_after_test, num_of_uploads, num_of_workers
+    service_auth, temp_file, new_file, num_of_uploads, num_of_workers
 ):
     """
     :returns: list[str] of file IDs
@@ -927,7 +863,7 @@ def _parallel_uploader(
     remote_name = test_util.CreateRandomFileName()
     for i in range(num_of_uploads):
         file_name = first_file if i % 2 == 0 else second_file
-        up_file = drive.CreateFile()
+        up_file = new_file()
         up_file["name"] = remote_name
         up_file.SetContentFile(file_name)
         upload_files.append(up_file)
@@ -940,19 +876,12 @@ def _parallel_uploader(
     )
     assert len(files) == 0
 
-    try:
-        with ThreadPoolExecutor(max_workers=num_of_workers) as pool:
-            futures = [
-                pool.submit(pydrive_retry, file.Upload)
-                for file in upload_files
-            ]
-            for future in as_completed(futures):
-                future.result()
-    finally:
-        # All workers have finished, including successes after a failed upload.
-        for file in upload_files:
-            if file.get("id"):
-                delete_after_test(file)
+    with ThreadPoolExecutor(max_workers=num_of_workers) as pool:
+        futures = [
+            pool.submit(pydrive_retry, file.Upload) for file in upload_files
+        ]
+        for future in as_completed(futures):
+            future.result()
 
     file_ids = [file["id"] for file in upload_files]
     assert len(set(file_ids)) == num_of_uploads
@@ -1006,11 +935,9 @@ def _parallel_downloader(service_auth, temp_file, file_ids, num_of_workers):
     reason="timeout_decorator doesn't support Windows",
 )
 @timeout_decorator.timeout(320)
-def test_Parallel_Insert_File_Passed_HTTP(
-    service_auth, temp_file, delete_after_test
-):
+def test_Parallel_Insert_File_Passed_HTTP(service_auth, temp_file, new_file):
     files = _parallel_uploader(
-        service_auth, temp_file, delete_after_test, FILE_UPLOAD_COUNT, 10
+        service_auth, temp_file, new_file, FILE_UPLOAD_COUNT, 10
     )
     _parallel_downloader(service_auth, temp_file, files, 10)
 
@@ -1019,42 +946,37 @@ def test_Parallel_Insert_File_Passed_HTTP(
 # ====================
 
 
-def test_CopyFileSameFolder(service_auth, delete_after_test, temp_file):
-    drive = GoogleDrive(service_auth)
-
+def test_CopyFileSameFolder(new_file, temp_file):
     content = "hello world!"
 
     # create a temp file and set it's content to a known string
-    file1 = drive.CreateFile()
+    file1 = new_file()
     filename = temp_file("copytestfile", content=content)
     file1["name"] = filename
     file1.SetContentFile(filename)
     pydrive_retry(file1.Upload)
-    delete_after_test(file1)
 
     # copy the file
     file2 = pydrive_retry(file1.Copy, new_name="copytestfile_copy")
 
     assert file2 is not None
-    delete_after_test(file2)
 
     pydrive_retry(file2.FetchContent)
     # assert that the content of the copied file is the same as the original (file1)
     assert file2.GetContentString() == content
 
 
-def test_CopyFileDifferentFolder(service_auth, delete_after_test, temp_file):
+def test_CopyFileDifferentFolder(service_auth, new_file, temp_file):
     drive = GoogleDrive(service_auth)
 
     content = "hello world!"
 
     # create a temp file and set it's content to a known string
-    file1 = drive.CreateFile()
+    file1 = new_file()
     filename = temp_file("copytestfile", content=content)
     file1["name"] = filename
     file1.SetContentFile(filename)
     pydrive_retry(file1.Upload)
-    delete_after_test(file1)
 
     # create a temp directory
     temp_dir = pydrive_retry(
@@ -1066,7 +988,6 @@ def test_CopyFileDifferentFolder(service_auth, delete_after_test, temp_file):
         },
     )
     pydrive_retry(temp_dir.Upload)
-    delete_after_test(temp_dir)
 
     # copy the file into the new folder
     file2 = pydrive_retry(
@@ -1074,7 +995,6 @@ def test_CopyFileDifferentFolder(service_auth, delete_after_test, temp_file):
     )
 
     assert file2 is not None
-    delete_after_test(file2)
 
     pydrive_retry(file2.FetchContent)
     # assert that the content of the copied file is the same as the original (file1)

@@ -12,7 +12,6 @@ import fsspec
 import pytest
 from googleapiclient.http import HttpRequest
 
-from pydrive2.drive import GoogleDrive
 from pydrive2.fs import GDriveFileSystem
 from pydrive2.test.test_util import (
     GDRIVE_USER_CREDENTIALS_DATA,
@@ -26,9 +25,8 @@ TEST_GDRIVE_REPO_BUCKET = "root"
 
 
 @pytest.fixture(scope="module")
-def base_remote_dir():
-    path = TEST_GDRIVE_REPO_BUCKET + "/" + str(uuid.uuid4())
-    return path
+def base_remote_dir(run_folder):
+    return f"{TEST_GDRIVE_REPO_BUCKET}/{run_folder['name']}/{uuid.uuid4()}"
 
 
 @pytest.fixture
@@ -37,24 +35,22 @@ def remote_dir(base_remote_dir):
 
 
 @pytest.fixture(scope="module")
-def fs_factory(base_remote_dir, service_auth):
+def fs_factory(base_remote_dir, service_auth, run_folder):
     base_item = None
     GDriveFileSystem.cachable = False
 
     def _create_fs():
         nonlocal base_item
-        _, base = base_remote_dir.split("/", 1)
+        base = posixpath.basename(base_remote_dir)
         fs = GDriveFileSystem(base_remote_dir, service_auth)
         if base_item is None:
-            base_item = fs._gdrive_create_dir("root", base)
+            base_item = fs._gdrive_create_dir(run_folder["id"], base)
 
         return fs, base_item
 
     yield _create_fs
 
     GDriveFileSystem.cachable = True
-    fs = GDriveFileSystem(base_remote_dir, service_auth)
-    fs.rm_file(base_remote_dir)
 
 
 @pytest.fixture
@@ -709,17 +705,15 @@ def test_delete_after_drive_did_it_and_the_answer_was_lost_removes_the_file(
 
 
 @pytest.fixture
-def workspace_files(service_auth, request):
-    """A Google Doc and a shortcut to it, in the root of the Drive."""
-    drive = GoogleDrive(service_auth)
+def workspace_files(new_file, run_folder):
+    """The path of a Google Doc in the run folder, with a shortcut to it."""
     name = uuid.uuid4().hex
-    document = drive.CreateFile(
+    document = new_file(
         {"name": name, "mimeType": "application/vnd.google-apps.document"}
     )
     document.SetContentString("text")
     pydrive_retry(document.Upload, media_mime_type="text/plain")
-    request.addfinalizer(lambda: pydrive_retry(document.Delete))
-    shortcut = drive.CreateFile(
+    shortcut = new_file(
         {
             "name": name + "-link",
             "mimeType": "application/vnd.google-apps.shortcut",
@@ -727,15 +721,14 @@ def workspace_files(service_auth, request):
         }
     )
     pydrive_retry(shortcut.Upload)
-    request.addfinalizer(lambda: pydrive_retry(shortcut.Delete))
-    return name
+    return f"{TEST_GDRIVE_REPO_BUCKET}/{run_folder['name']}/{name}"
 
 
 def test_cp_file_copies_a_google_doc_which_drive_gives_its_own_id(
     fs, fs_factory, remote_dir, workspace_files
 ):
     fs.makedirs(remote_dir)
-    fs.cp_file(f"root/{workspace_files}", remote_dir + "/copy")
+    fs.cp_file(workspace_files, remote_dir + "/copy")
     assert items_below(fs_factory()[0], remote_dir) == ["copy"]
 
 
@@ -744,6 +737,6 @@ def test_cp_file_of_a_shortcut_after_the_answer_was_lost_leaves_one_copy(
 ):
     fs.makedirs(remote_dir)
     lost = lose_answers("POST", "/copy")
-    fs.cp_file(f"root/{workspace_files}-link", remote_dir + "/copy")
+    fs.cp_file(workspace_files + "-link", remote_dir + "/copy")
     assert len(lost) == 1
     assert items_below(fs_factory()[0], remote_dir) == ["copy"]
