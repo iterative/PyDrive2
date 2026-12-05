@@ -54,6 +54,10 @@ class ApiResource(dict):
         self.update(*args, **kwargs)
         self.metadata = dict(self)
 
+    def __getstate__(self):
+        # Pickle protocols 0 and 1 save slots only when a class defines this.
+        return object.__getstate__(self)
+
     def __repr__(self):
         """Overwritten method of dictionary."""
         dict_representation = dict.__repr__(self)
