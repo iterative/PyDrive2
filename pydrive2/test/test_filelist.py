@@ -8,7 +8,7 @@ import pytest
 
 from pydrive2.drive import GoogleDrive
 from pydrive2.test import test_util
-from pydrive2.test.test_util import pydrive_list_item, pydrive_retry
+from pydrive2.test.test_util import pydrive_retry
 
 pytestmark = pytest.mark.drive
 
@@ -74,16 +74,24 @@ def test_get_list_from_a_given_page_returns_the_same_files_each_time(
     assert second == first
 
 
-def test_iteration_returns_files_across_pages(service_auth, title, file_list):
+def test_iteration_with_a_field_mask_returns_files_across_pages(
+    service_auth, title, file_list
+):
     drive = GoogleDrive(service_auth)
-    query = f"name = '{title}' and trashed = false"
-    files = list(pydrive_list_item(drive, query, 2))
-    for file1 in file_list:
-        found = False
-        for file2 in files:
-            if file1["id"] == file2["id"]:
-                found = True
-        assert found
+    listing = drive.ListFile(
+        {
+            "q": f"name = '{title}' and trashed = false",
+            "fields": "files(id,name)",
+            "pageSize": 3,
+        }
+    )
+    pages = list(iter(lambda: pydrive_retry(next, listing, None), None))
+    files = [file for page in pages for file in page]
+    assert len(pages) > 1
+    assert sorted(file["id"] for file in files) == sorted(
+        file["id"] for file in file_list
+    )
+    assert all(set(file) == {"id", "name"} for file in files)
 
 
 def test_get_list_with_page_size_returns_successive_pages(
