@@ -1309,9 +1309,26 @@ class GDriveFileSystem(AbstractFileSystem):
             return
         parent, name = self._split_file_path(rpath)
         parent_id = self._get_item_id(parent, create=True)
-        with _translate_not_found(lpath):
+        try:
             self._gdrive_copy_file(source_id, parent_id, name)
+        except ApiRequestError as exc:
+            # A missing destination folder is also a 404 on the copy.
+            if _is_not_found(exc) and not self._gdrive_exists(source_id):
+                raise FileNotFoundError(
+                    errno.ENOENT, os.strerror(errno.ENOENT), lpath
+                ) from exc
+            raise
         self._dirs.file_added(parent_id, name)
+
+    def _gdrive_exists(self, item_id):
+        item = self.client.CreateFile({"id": item_id})
+        try:
+            _gdrive_retry_repeatable(item.FetchMetadata)(fields="id")
+        except ApiRequestError as exc:
+            if _is_not_found(exc):
+                return False
+            raise
+        return True
 
     def _gdrive_copy_file(self, source_id, parent_id, name):
         source = self.client.CreateFile({"id": source_id})

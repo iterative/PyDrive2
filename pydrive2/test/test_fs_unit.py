@@ -3040,10 +3040,27 @@ def test_cp_file_after_the_source_is_deleted_raises_file_not_found(mock_drive):
     drive, requests = mock_drive(
         listing(TEXT_FILE),
         error_response(404, "notFound"),
+        error_response(404, "notFound"),
     )
     with pytest.raises(FileNotFoundError):
         filesystem(drive).cp_file("root/a.txt", "root/b.txt")
-    assert urlsplit(requests[-1][0]).path == "/drive/v3/files/A/copy"
+    copy, check = (urlsplit(uri).path for uri, *_ in requests[-2:])
+    assert (copy, check) == ("/drive/v3/files/A/copy", "/drive/v3/files/A")
+
+
+def test_cp_file_after_the_destination_folder_is_deleted_raises_drive_error(
+    mock_drive,
+):
+    drive, requests = mock_drive(
+        listing(TEXT_FILE),
+        error_response(404, "notFound"),
+        response({"id": "A"}),
+    )
+    with pytest.raises(ApiRequestError) as error:
+        filesystem(drive).cp_file("root/a.txt", "root/b.txt")
+    assert not isinstance(error.value, FileNotFoundError)
+    assert error.value.error["code"] == 404
+    assert urlsplit(requests[-1][0]).path == "/drive/v3/files/A"
 
 
 def test_recursive_copy_after_a_listed_file_is_deleted_copies_the_rest(
@@ -3055,11 +3072,16 @@ def test_recursive_copy_after_a_listed_file_is_deleted_copies_the_rest(
         listing(TEXT_FILE, second),
         response({"mimeType": FOLDER_MIME_TYPE}),
         error_response(404, "notFound"),
+        error_response(404, "notFound"),
         response({"id": "copy"}),
     )
     filesystem(drive).copy("root/source/", "root", recursive=True)
-    copies = [urlsplit(uri).path for uri, *_ in requests[-2:]]
-    assert copies == ["/drive/v3/files/A/copy", "/drive/v3/files/B/copy"]
+    paths = [urlsplit(uri).path for uri, *_ in requests[-3:]]
+    assert paths == [
+        "/drive/v3/files/A/copy",
+        "/drive/v3/files/A",
+        "/drive/v3/files/B/copy",
+    ]
 
 
 class GetAgainBeforeTransfer(Callback):
