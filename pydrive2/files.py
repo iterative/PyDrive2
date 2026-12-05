@@ -1,4 +1,5 @@
 import codecs
+import errno
 import io
 import json
 import mimetypes
@@ -347,8 +348,9 @@ class _MediaStream:
             if _range_answer(response) != (self.progress, self.size):
                 response.close()
                 raise OSError(
+                    errno.EIO,
                     "Drive cannot continue this download from byte "
-                    f"{self.progress}; it changed or must start over"
+                    f"{self.progress}; it changed or must start over",
                 )
         else:
             length = response.headers.get("content-length")
