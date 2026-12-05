@@ -3020,6 +3020,48 @@ def test_recursive_get_makes_one_download_per_file_and_no_lookup(
     assert len(requests) == 3
 
 
+def test_recursive_get_after_listing_a_name_with_a_slash_looks_it_up(
+    mock_drive, tmp_path
+):
+    slashed = dict(TEXT_FILE, name="a/b.txt", id="E")
+    drive, requests = mock_drive(
+        listing(folder("source", "S")),
+        listing(slashed),
+        listing(),
+    )
+    with pytest.raises(FileNotFoundError):
+        filesystem(drive).get(
+            "root/source", str(tmp_path / "out"), recursive=True
+        )
+    assert "name='a'" in query(requests[-1])["q"][0]
+
+
+def test_cp_file_after_the_source_is_deleted_raises_file_not_found(mock_drive):
+    drive, requests = mock_drive(
+        listing(TEXT_FILE),
+        error_response(404, "notFound"),
+    )
+    with pytest.raises(FileNotFoundError):
+        filesystem(drive).cp_file("root/a.txt", "root/b.txt")
+    assert urlsplit(requests[-1][0]).path == "/drive/v3/files/A/copy"
+
+
+def test_recursive_copy_after_a_listed_file_is_deleted_copies_the_rest(
+    mock_drive,
+):
+    second = dict(TEXT_FILE, name="b.txt", id="B")
+    drive, requests = mock_drive(
+        listing(folder("source", "S")),
+        listing(TEXT_FILE, second),
+        response({"mimeType": FOLDER_MIME_TYPE}),
+        error_response(404, "notFound"),
+        response({"id": "copy"}),
+    )
+    filesystem(drive).copy("root/source/", "root", recursive=True)
+    copies = [urlsplit(uri).path for uri, *_ in requests[-2:]]
+    assert copies == ["/drive/v3/files/A/copy", "/drive/v3/files/B/copy"]
+
+
 class GetAgainBeforeTransfer(Callback):
     """Start another recursive get of the same folder before one file."""
 

@@ -1215,6 +1215,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 entry = file.entry(start)
             contents.append(entry)
         fields = _LIST_FIELDS if detail else _NAME_FIELDS
+        unreachable: set[str] = set()
         for parent, children in self._walk_folders(
             start, match.folders, resolver.generation, maxdepth, fields
         ):
@@ -1223,7 +1224,13 @@ class GDriveFileSystem(AbstractFileSystem):
             preferred = _preferred_ids(children, withdirs) if detail else {}
             for item in _drain(children):
                 name = posixpath.join(parent, item.name)
-                if listed is not None:
+                if listed is None:
+                    pass
+                elif parent in unreachable or "/" in item.name:
+                    # A lookup splits paths at slashes and cannot reach it.
+                    if item.is_folder:
+                        unreachable.add(name)
+                else:
                     _remember_id(listed, name, item.id, item.is_folder)
                 if item.is_folder and not withdirs:
                     continue
