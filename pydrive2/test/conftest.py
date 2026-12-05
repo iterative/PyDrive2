@@ -58,8 +58,10 @@ class DriveAdapter(requests.adapters.BaseAdapter):
         super().__init__()
         self.http = http
         self.bodies = []
+        self.verified = []
 
     def send(self, request, **kwargs):
+        self.verified.append(kwargs.get("verify"))
         answer, content = self.http.request(
             request.url,
             request.method,
