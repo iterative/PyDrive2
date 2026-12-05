@@ -864,10 +864,15 @@ def test_set_unknown_attribute_after_listing_raises_attribute_error(
         file.my_tag = 1
 
 
+def _pickled(protocol):
+    return lambda file: pickle.loads(pickle.dumps(file, protocol=protocol))
+
+
 @pytest.mark.parametrize(
     "duplicate",
-    [deepcopy, lambda file: pickle.loads(pickle.dumps(file))],
-    ids=["deepcopy", "pickle"],
+    [deepcopy] + [_pickled(p) for p in range(pickle.HIGHEST_PROTOCOL + 1)],
+    ids=["deepcopy"]
+    + [f"pickle-{p}" for p in range(pickle.HIGHEST_PROTOCOL + 1)],
 )
 def test_edit_after_duplicating_a_file_leaves_the_original_unchanged(
     duplicate,
@@ -888,6 +893,13 @@ def test_get_changes_after_editing_an_api_resource_returns_the_edits(initial):
     resource = ApiResource(initial)
     resource["a"] = 2
     assert resource.GetChanges() == {"a": 2}
+
+
+def test_get_changes_after_pickling_an_api_resource_with_protocol_0_keeps_edits():
+    resource = ApiResource({"a": 1})
+    resource["a"] = 2
+    clone = pickle.loads(pickle.dumps(resource, protocol=0))
+    assert clone.GetChanges() == {"a": 2}
 
 
 def test_set_attribute_after_shallow_copy_changes_the_original():

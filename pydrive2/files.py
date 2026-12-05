@@ -293,6 +293,10 @@ class _FileState:
         "uploaded",
     )
 
+    def __getstate__(self):
+        # Pickle protocols 0 and 1 save slots only when a class defines this.
+        return object.__getstate__(self)
+
 
 class _SharedAttribute(ApiAttribute):
     """An API attribute kept in the state a file's shallow copies share."""
