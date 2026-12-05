@@ -22,7 +22,7 @@ PARENT_NAME = "pydrive2-ci-fixtures"
 NAME = "big-v1"
 PATH = f"root/{PARENT_NAME}/{NAME}"
 
-# One more than the largest page Drive returns.
+# More than the 1,000 entries a listing asks Drive for per page.
 FLAT_FILES = 1001
 # One more than the folders that one listing query asks about.
 TREE_FOLDERS = 51
