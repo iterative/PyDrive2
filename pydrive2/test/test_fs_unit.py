@@ -557,22 +557,22 @@ def test_expanding_a_bounded_glob_does_not_list_children(mock_drive, pattern):
     assert "'root' in parents" in query(lookup)["q"][0]
 
 
-def test_find_legacy_positional_detail_and_invalid_depth(mock_drive):
-    item = {
-        "name": "file",
-        "id": "F",
-        "mimeType": "text/plain",
-        "parents": ["root"],
-    }
-    page = response({"files": [item]})
-    drive, _ = mock_drive(page, page)
-    fs = filesystem(drive)
-    with pytest.warns(DeprecationWarning, match="detail"):
-        legacy = fs.find("root", True)
-    assert legacy == fs.find("root", detail=True)
-    for depth in (0, -1):
-        with pytest.raises(ValueError, match="maxdepth"):
-            fs.find("root", maxdepth=depth)
+@pytest.mark.parametrize(
+    ("maxdepth", "error", "message"),
+    [
+        (True, TypeError, "detail=True"),
+        (False, TypeError, "detail=False"),
+        (0, ValueError, "maxdepth"),
+        (-1, ValueError, "maxdepth"),
+    ],
+)
+def test_find_with_a_depth_that_is_not_a_positive_number_raises_before_listing(
+    mock_drive, maxdepth, error, message
+):
+    drive, requests = mock_drive()
+    with pytest.raises(error, match=message):
+        filesystem(drive).find("root", maxdepth)
+    assert requests == []
 
 
 @pytest.mark.parametrize("bare", [True, False])
