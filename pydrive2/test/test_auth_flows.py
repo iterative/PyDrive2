@@ -373,6 +373,7 @@ def test_download_whose_refresh_fails_after_the_first_chunk_raises_refresh_error
         stream.read()
     message = str(error.value)
     assert message.startswith("Access token refresh failed: (invalid_client) ")
+    assert "{" not in message
     assert isinstance(error.value.__cause__, GoogleRefreshError)
 
 
