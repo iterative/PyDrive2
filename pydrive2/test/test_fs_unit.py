@@ -20,6 +20,9 @@ from google.auth.exceptions import TransportError
 from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials
 from httplib2 import Response, ServerNotFoundError
+from requests.exceptions import ChunkedEncodingError, ReadTimeout
+from requests.exceptions import ConnectionError as RequestsConnectionError
+from requests.exceptions import SSLError as RequestsSSLError
 
 from pydrive2.files import ApiRequestError
 from pydrive2.fs import GDriveFileSystem
@@ -2475,9 +2478,11 @@ def test_newer_listing_determines_which_id_a_warm_read_uses(
 
         worker, _ = mock_drive(listing(*items), media, on_request=hold_lookup)
         http = worker.auth.thread_local.http
+        session = worker.auth.thread_local.session
 
         def read():
             drive.auth.thread_local.http = http
+            drive.auth.thread_local.session = session
             with fs.open(path, "rb") as stream:
                 return stream.read()
 
@@ -2919,15 +2924,12 @@ def test_info_and_listing_request_only_required_fields(mock_drive):
     ("media", "expected"),
     [
         (
-            [
-                ({"status": "206", "content-range": "bytes 0-1/3"}, b"xy"),
-                ({"status": "206", "content-range": "bytes 2-2/3"}, b"z"),
-            ],
+            [({"status": "200", "content-length": "3"}, b"xyz")],
             [(3, 0), (3, 2), (3, 3)],
         ),
-        ([({"status": "200"}, b"xyz")], [(None, 3)]),
+        ([({"status": "200"}, b"xyz")], [(None, 2), (None, 3)]),
     ],
-    ids=["two-chunks", "unknown-total"],
+    ids=["known-total", "unknown-total"],
 )
 def test_download_progress_uses_media_responses(
     mock_drive, tmp_path, media, expected
@@ -3180,14 +3182,26 @@ def test_readinto_releases_destination_on_download_error():
         assert str(error.value) == "download failed"
 
 
-def test_open_uses_requested_download_block_size(mock_drive):
+def test_read_after_open_with_a_block_size_returns_one_block_of_one_response(
+    mock_drive,
+):
     drive, requests = mock_drive(
-        ({"status": "206", "content-range": "bytes 0-1/3"}, b"xy"),
-        ({"status": "206", "content-range": "bytes 2-2/3"}, b"z"),
+        ({"status": "200", "content-length": "3"}, b"xyz")
     )
     with filesystem(drive, "FileID").open("FileID", block_size=2) as stream:
-        assert stream.read() == b"xyz"
-    assert [r[3]["range"] for r in requests] == ["bytes=0-1", "bytes=2-3"]
+        assert stream.read(5) == b"xy"
+        assert stream.read() == b"z"
+    assert len(requests) == 1
+    assert "range" not in requests[0][3]
+
+
+def test_close_after_a_partial_read_releases_the_response(mock_drive):
+    drive, _ = mock_drive(({"status": "200", "content-length": "3"}, b"xyz"))
+    adapter = drive.auth.thread_local.session.get_adapter("https://")
+    with filesystem(drive, "FileID").open("FileID", block_size=1) as stream:
+        assert stream.read(1) == b"x"
+        assert not adapter.bodies[0].closed
+    assert adapter.bodies[0].closed
 
 
 @pytest.mark.parametrize("mode", ["wb", "wt"])
@@ -3704,40 +3718,90 @@ def test_open_repeats_a_first_read_that_timed_out(mock_drive, mocker):
     assert len(attempts) == 3
 
 
-TWO_CHUNKS = [
-    ({"status": "206", "content-range": "bytes 0-1/3"}, b"xy"),
-    ({"status": "206", "content-range": "bytes 2-2/3"}, b"z"),
-]
+# The answer ends early, as when the connection drops during the body.
+CUT_ANSWER = ({"status": "200", "content-length": "3"}, b"xy")
+REST = ({"status": "206", "content-range": "bytes 2-2/3"}, b"z")
 
 
-def test_get_file_resumes_at_the_chunk_that_timed_out(
+def test_get_file_after_a_dropped_connection_resumes_at_the_next_byte(
     mock_drive, mocker, tmp_path
 ):
     mocker.patch("time.sleep")
-    attempts, on_request = fail_requests(
-        {3}, TimeoutError("The read operation timed out")
-    )
-    drive, requests = mock_drive(
-        listing(NOTE), *TWO_CHUNKS, on_request=on_request
-    )
+    drive, requests = mock_drive(listing(NOTE), CUT_ANSWER, REST)
     filesystem(drive).get_file("root/note", tmp_path / "note", block_size=2)
     assert (tmp_path / "note").read_bytes() == b"xyz"
-    assert len(attempts) == 4
-    assert [request[3]["range"] for request in requests[1:]] == [
-        "bytes=0-1",
-        "bytes=2-3",
+    assert [request[3].get("range") for request in requests[1:]] == [
+        None,
+        "bytes=2-",
     ]
 
 
-def test_open_resumes_at_the_chunk_that_timed_out(mock_drive, mocker):
+def test_read_after_a_dropped_connection_resumes_at_the_next_byte(
+    mock_drive, mocker
+):
     mocker.patch("time.sleep")
-    attempts, on_request = fail_requests(
-        {3}, TimeoutError("The read operation timed out")
-    )
-    drive, _ = mock_drive(listing(NOTE), *TWO_CHUNKS, on_request=on_request)
+    drive, requests = mock_drive(listing(NOTE), CUT_ANSWER, REST)
     with filesystem(drive).open("root/note", block_size=2) as stream:
         assert stream.read() == b"xyz"
-    assert len(attempts) == 4
+    assert [request[3].get("range") for request in requests[1:]] == [
+        None,
+        "bytes=2-",
+    ]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        ({"status": "200", "content-length": "3"}, b"xyz"),
+        ({"status": "206", "content-range": "bytes 2-3/4"}, b"zw"),
+    ],
+    ids=["from-the-start", "another-size"],
+)
+def test_read_after_a_dropped_connection_raises_if_drive_cannot_resume(
+    mock_drive, mocker, answer
+):
+    mocker.patch("time.sleep")
+    drive, _ = mock_drive(listing(NOTE), CUT_ANSWER, answer)
+    with filesystem(drive).open("root/note", block_size=2) as stream:
+        assert stream.read(2) == b"xy"
+        with pytest.raises(OSError, match="cannot continue this download"):
+            stream.read()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        RequestsConnectionError("Connection aborted."),
+        ChunkedEncodingError("Connection broken: IncompleteRead"),
+        ReadTimeout("Read timed out."),
+    ],
+    ids=lambda failure: type(failure).__name__,
+)
+def test_open_after_a_lost_connection_repeats_the_request(
+    mock_drive, mocker, failure
+):
+    mocker.patch("time.sleep")
+    attempts, on_request = fail_requests({2}, failure)
+    drive, _ = mock_drive(listing(NOTE), DOWNLOAD, on_request=on_request)
+    with filesystem(drive).open("root/note") as stream:
+        assert stream.read() == b"data"
+    assert len(attempts) == 3
+
+
+def test_open_after_a_wrapped_certificate_failure_does_not_repeat_it(
+    mock_drive, mocker
+):
+    sleep = mocker.patch("time.sleep")
+    failure = RequestsSSLError("certificate verify failed")
+    failure.__cause__ = ssl.SSLCertVerificationError(
+        "certificate verify failed"
+    )
+    attempts, on_request = fail_requests({2}, failure)
+    drive, _ = mock_drive(listing(NOTE), on_request=on_request)
+    with pytest.raises(RequestsSSLError):
+        filesystem(drive).open("root/note")
+    assert len(attempts) == 2
+    sleep.assert_not_called()
 
 
 def test_get_file_does_not_download_again_when_the_callback_fails(

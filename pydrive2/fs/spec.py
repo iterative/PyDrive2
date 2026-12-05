@@ -24,6 +24,8 @@ from fsspec.spec import AbstractFileSystem
 from google.auth.exceptions import TransportError
 from google.oauth2 import service_account
 from httplib2 import ServerNotFoundError
+from requests.exceptions import ChunkedEncodingError, Timeout
+from requests.exceptions import ConnectionError as RequestsConnectionError
 
 from pydrive2.auth import (
     AuthenticationError,
@@ -61,6 +63,9 @@ _CONNECTION_ERRORS = (
     ssl.SSLError,
     ServerNotFoundError,
     TransportError,
+    RequestsConnectionError,
+    ChunkedEncodingError,
+    Timeout,
 )
 _CSIDL_LOCAL_APPDATA = 28
 _ROOT_ALIASES = {"root", "appDataFolder"}
@@ -360,10 +365,14 @@ class _ReadProgress:
 
 
 def _is_connection_failure(exc):
-    # A certificate that fails verification will fail again.
-    return isinstance(exc, _CONNECTION_ERRORS) and not isinstance(
+    if not isinstance(exc, _CONNECTION_ERRORS):
+        return False
+    # A certificate that fails verification will fail again, even wrapped.
+    while exc is not None and not isinstance(
         exc, ssl.SSLCertVerificationError
-    )
+    ):
+        exc = exc.__cause__ or exc.__context__
+    return exc is None
 
 
 def _gdrive_retry(func, *, connection_failures=False, server_errors=True):
@@ -1385,26 +1394,24 @@ class GDriveFileSystem(AbstractFileSystem):
         param = {"id": item_id}
         # it does not create a file on the remote
         gdrive_file = self.client.CreateFile(param)
-
-        options = {"acknowledge_abuse": self._acknowledge_abuse}
-        if block_size:
-            options["chunksize"] = block_size
-
-        # Each chunk is retried by itself, so a failure resumes the download.
-        stream = _gdrive_retry_repeatable(gdrive_file.GetContentIOBuffer)(
-            **options
+        # One response carries the file, written to disk a piece at a time.
+        stream = _gdrive_retry_repeatable(gdrive_file._GetContentStream)(
+            chunksize=block_size or self.blocksize,
+            acknowledge_abuse=self._acknowledge_abuse,
         )
         reported_size = None
-        with open(lpath, "wb") as fd:
-            for chunk in iter(_gdrive_retry_repeatable(stream.read), None):
-                fd.write(chunk)
-                # Release the response body before the next HTTP request.
-                del chunk
-                if callback:
-                    if stream.size not in (None, reported_size):
-                        callback.set_size(stream.size)
-                        reported_size = stream.size
-                    callback.absolute_update(stream.progress)
+        try:
+            with open(lpath, "wb") as fd:
+                # A repeated read continues after the last byte written.
+                for chunk in iter(_gdrive_retry_repeatable(stream.read), None):
+                    fd.write(chunk)
+                    if callback:
+                        if stream.size not in (None, reported_size):
+                            callback.set_size(stream.size)
+                            reported_size = stream.size
+                        callback.absolute_update(stream.progress)
+        finally:
+            stream.close()
 
     def _open(self, path, mode, block_size=None, **kwargs):
         if mode not in {"rb", "wb"}:
@@ -1422,14 +1429,16 @@ class GDriveFileSystem(AbstractFileSystem):
         param = {"id": item_id}
         # it does not create a file on the remote
         gdrive_file = self.client.CreateFile(param)
-        # Each read() asks Drive for one block, so a short read stays short.
-        options = {"chunksize": self.blocksize}
+        chunksize = self.blocksize
         if block_size not in (None, "default") and block_size > 0:
-            options["chunksize"] = block_size
-        fd = _gdrive_retry_repeatable(gdrive_file.GetContentIOBuffer)(
-            acknowledge_abuse=self._acknowledge_abuse, **options
+            chunksize = block_size
+        # One response carries the file, and each read takes the next block.
+        fd = _gdrive_retry_repeatable(gdrive_file._GetContentStream)(
+            chunksize=chunksize, acknowledge_abuse=self._acknowledge_abuse
         )
-        return IterStream(iter(_gdrive_retry_repeatable(fd.read), None))
+        return IterStream(
+            iter(_gdrive_retry_repeatable(fd.read), None), on_close=fd.close
+        )
 
     def cat_file(self, path, start=None, end=None, **kwargs):
         """Return the file's bytes, or bytes start to end, as a slice would.
