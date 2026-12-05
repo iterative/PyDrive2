@@ -1,5 +1,6 @@
 import errno
 import gc
+import hashlib
 import io
 import json
 import multiprocessing
@@ -3619,6 +3620,12 @@ def test_ls_of_a_missing_path_raises_not_found(mock_drive):
         filesystem(drive).ls("root/missing")
 
 
+def note_of(content):
+    """A listing of the note with the size and MD5 of these bytes."""
+    md5 = hashlib.md5(content).hexdigest()
+    return listing(dict(NOTE, size=str(len(content)), md5Checksum=md5))
+
+
 def fail_requests(numbers, failure):
     attempts = []
 
@@ -3660,7 +3667,7 @@ def test_get_file_repeats_a_read_that_timed_out(
     attempts, on_request = fail_requests(
         {timed_out}, TimeoutError("The read operation timed out")
     )
-    drive, _ = mock_drive(listing(NOTE), DOWNLOAD, on_request=on_request)
+    drive, _ = mock_drive(note_of(b"data"), DOWNLOAD, on_request=on_request)
     filesystem(drive).get_file("root/note", tmp_path / "note")
     assert (tmp_path / "note").read_bytes() == b"data"
     assert len(attempts) == 3
@@ -3696,7 +3703,7 @@ def test_get_file_after_a_dropped_connection_resumes_at_the_next_byte(
     mock_drive, mocker, tmp_path
 ):
     mocker.patch("time.sleep")
-    drive, requests = mock_drive(listing(NOTE), CUT_ANSWER, REST)
+    drive, requests = mock_drive(note_of(b"xyz"), CUT_ANSWER, REST)
     filesystem(drive).get_file("root/note", tmp_path / "note", block_size=2)
     assert (tmp_path / "note").read_bytes() == b"xyz"
     assert [request[3].get("range") for request in requests[1:]] == [
