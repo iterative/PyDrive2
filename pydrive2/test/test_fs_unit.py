@@ -3841,6 +3841,17 @@ def tls_server(tmp_path):
     server.server_close()
 
 
+def test_download_session_after_setting_a_ca_bundle_keeps_refresh_retries(
+    ca_environment, tmp_path
+):
+    shutil.copyfile(certifi.where(), tmp_path / "bundle.pem")
+    ca_environment.setenv("REQUESTS_CA_BUNDLE", str(tmp_path / "bundle.pem"))
+    auth = GoogleAuth(settings_file=None)
+    auth.credentials = Credentials("token")
+    refresh = auth._download_session()._auth_request.func.session
+    assert refresh.get_adapter("https://").max_retries.total == 3
+
+
 def test_token_refresh_after_setting_both_ca_bundles_checks_with_the_first(
     ca_environment, tls_server, tmp_path
 ):
