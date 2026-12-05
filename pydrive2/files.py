@@ -1,4 +1,5 @@
 import codecs
+import contextlib
 import io
 import json
 import mimetypes
@@ -13,7 +14,6 @@ from googleapiclient.http import (
 
 from .apiattr import (
     ApiAttribute,
-    ApiAttributeMixin,
     ApiResource,
     ApiResourceList,
 )
@@ -281,17 +281,55 @@ class MediaIoReadable:
         return self.size
 
 
-class GoogleDriveFile(ApiAttributeMixin, ApiResource):
+class _FileState:
+    """The attributes a shallow copy of a file shares with the original."""
+
+    __slots__ = (
+        "auth",
+        "content",
+        "content_changed",
+        "metadata",
+        "owns_content",
+        "uploaded",
+    )
+
+
+class _SharedAttribute(ApiAttribute):
+    """An API attribute kept in the state a file's shallow copies share."""
+
+    def __get__(self, obj, type=None):
+        return self if obj is None else getattr(obj._state, self.name, None)
+
+    def __set__(self, obj, value):
+        setattr(obj._state, self.name, value)
+
+    def __delete__(self, obj):
+        with contextlib.suppress(AttributeError):
+            delattr(obj._state, self.name)
+
+
+class GoogleDriveFile(ApiResource):
     """Google Drive File instance.
 
     Inherits ApiResource which inherits dict.
     Can access and modify metadata like dictionary.
     """
 
-    _content = ApiAttribute("content")
-    _owns_content = ApiAttribute("owns_content")
-    uploaded = ApiAttribute("uploaded")
-    metadata = ApiAttribute("metadata")
+    # Listings keep many of these, so they have slots instead of dictionaries.
+    __slots__ = (
+        "__weakref__",
+        "_export_mimetype",
+        "_state",
+        "has_bom",
+        "http",
+    )
+
+    auth = _SharedAttribute("auth")
+    metadata = _SharedAttribute("metadata")
+    uploaded = _SharedAttribute("uploaded")
+    _content = _SharedAttribute("content")
+    _owns_content = _SharedAttribute("owns_content")
+    _content_changed = _SharedAttribute("content_changed")
 
     def __init__(self, auth=None, metadata=None, uploaded=False):
         """Create an instance of GoogleDriveFile.
@@ -303,10 +341,12 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
         :param uploaded: True if this file is confirmed to be uploaded.
         :type uploaded: bool.
         """
-        ApiAttributeMixin.__init__(self)
+        self._state = _FileState()
         ApiResource.__init__(self)
-        self.metadata = {}
-        self.dirty = {"content": False}
+        self.http = None
+        self._content = None
+        self._owns_content = False
+        self._content_changed = False
         self.auth = auth
         self.uploaded = uploaded
         if uploaded:
@@ -352,6 +392,7 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
             self._content.close()
             self._owns_content = False
         self._content = stream
+        self._content_changed = True
 
     def SetContentString(self, content, encoding="utf-8"):
         """Set content of this file to be a string.
@@ -408,7 +449,7 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
         :returns: File content decoded with the requested encoding.
         :raises: ApiRequestError, FileNotUploadedError, FileNotDownloadableError
         """
-        stale = not self.dirty["content"] and (
+        stale = not self._content_changed and (
             self.has_bom == remove_bom or self._export_mimetype != mimetype
         )
         if not isinstance(self.content, io.BytesIO) or stale:
@@ -579,7 +620,7 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
             }:
                 raise FileNotDownloadableError(str(error)) from error
             raise
-        self.dirty["content"] = False
+        self._content_changed = False
         self.has_bom = not remove_bom
         self._export_mimetype = mimetype
 
@@ -604,7 +645,7 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
             raise ValueError("A Drive v3 file can have only one parent")
         file_id = self._FileId() if self.uploaded else self.get("id")
         files = self.auth.service.files()
-        if self.dirty["content"]:
+        if self._content_changed:
             source_type = (
                 media_mime_type
                 or self.get("mimeType")
@@ -639,12 +680,12 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
             metadata.get("mimeType") or self.get("mimeType") or ""
         )
         if self._owns_content or (
-            self.dirty["content"]
+            self._content_changed
             and destination_type.startswith("application/vnd.google-apps.")
         ):
             self.content = None
         self.uploaded = True
-        self.dirty["content"] = False
+        self._content_changed = False
         self.UpdateMetadata(metadata)
 
     def _MoveParents(self, parents, params):
