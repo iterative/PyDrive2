@@ -114,9 +114,10 @@ Failed requests
 The filesystem repeats a request that Drive answers with a server error or
 a rate limit. Every request is also repeated, up to three times, after a
 timeout or a lost connection. A download, or a read from a file opened with
-``open()``, resumes at the first byte it has not returned yet. If Drive
-cannot continue from there, because the file changed or because it
-restarts a Google Workspace export, the read raises ``OSError``.
+``open()``, resumes at the first byte it has not returned yet. If the file
+now has another size, or Drive starts a Google Workspace export over, the
+read raises ``OSError``. Drive sends no version with a download, so a file
+overwritten with one of the same size during the break is not detected.
 
 A write may have reached Drive before the connection failed, so the
 filesystem makes it safe to send again:
