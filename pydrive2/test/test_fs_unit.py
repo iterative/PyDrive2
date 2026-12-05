@@ -4114,6 +4114,31 @@ def test_get_after_a_doc_and_a_file_named_like_its_export_keeps_the_first(
     ]
 
 
+def test_recursive_get_after_a_dangling_shortcut_saves_a_file_of_its_name(
+    mock_drive, tmp_path
+):
+    shortcut = {
+        "id": "link-ID",
+        "name": "doc",
+        "mimeType": "application/vnd.google-apps.shortcut",
+        "shortcutDetails": {
+            "targetId": "gone",
+            "targetMimeType": GOOGLE_DOC["mimeType"],
+        },
+    }
+    stored = {"id": "file-ID", "name": "doc.docx", "mimeType": "text/plain"}
+    drive, _ = mock_drive(
+        listing(shortcut, stored),
+        listing(shortcut),
+        error_response(404, "notFound"),
+        listing(stored),
+        ({"status": "200"}, b"stored"),
+    )
+    filesystem(drive).get("root", str(tmp_path / "out"), recursive=True)
+    assert os.listdir(tmp_path / "out") == ["doc.docx"]
+    assert (tmp_path / "out" / "doc.docx").read_bytes() == b"stored"
+
+
 def test_open_after_the_root_is_a_google_doc_exports_docx(mock_drive):
     drive, requests = mock_drive(
         response({"mimeType": GOOGLE_DOC["mimeType"]}),

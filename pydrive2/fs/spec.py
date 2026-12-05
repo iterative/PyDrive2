@@ -1539,7 +1539,6 @@ class GDriveFileSystem(AbstractFileSystem):
                     "Skipping %s: another item was saved as %s", rpath, lpath
                 )
                 return
-            call.written.add(lpath)
         parent = os.path.dirname(lpath)
         if parent:
             os.makedirs(parent, exist_ok=True)
@@ -1547,6 +1546,8 @@ class GDriveFileSystem(AbstractFileSystem):
             self._gdrive_get_file(
                 download, lpath, callback=callback, block_size=block_size
             )
+        if call is not None:
+            call.written.add(lpath)
 
     def _gdrive_get_file(
         self, download, lpath, callback=None, block_size=None
