@@ -59,9 +59,9 @@ def fs(fs_factory):
 
 
 @pytest.mark.manual
-def test_fs_oauth(base_remote_dir):
+def test_fs_oauth():
     GDriveFileSystem(
-        base_remote_dir,
+        TEST_GDRIVE_REPO_BUCKET,
         client_id="47794215776-cd9ssb6a4vv5otkq6n0iadpgc4efgjb1.apps.googleusercontent.com",
         client_secret="i2gerGA7uBjZbR08HqSOSt9Z",
     )
