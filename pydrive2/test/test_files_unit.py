@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 import pytest
 from googleapiclient.http import HttpMockSequence
 
-from pydrive2.apiattr import ApiAttribute
+from pydrive2.apiattr import ApiAttribute, ApiResource
 from pydrive2.auth import GoogleAuth
 from pydrive2.drive import GoogleDrive
 from pydrive2.files import (
@@ -881,6 +881,13 @@ def test_edit_after_duplicating_a_file_leaves_the_original_unchanged(
     assert clone.GetChanges() == {"name": "b"}
     assert original.GetChanges() == {}
     assert original.uploaded
+
+
+@pytest.mark.parametrize("initial", [{}, {"a": 1}], ids=["empty", "filled"])
+def test_get_changes_after_editing_an_api_resource_returns_the_edits(initial):
+    resource = ApiResource(initial)
+    resource["a"] = 2
+    assert resource.GetChanges() == {"a": 2}
 
 
 def test_set_attribute_after_shallow_copy_changes_the_original():

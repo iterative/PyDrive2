@@ -44,7 +44,7 @@ class ApiResource(dict):
     Provides changed metadata elements to efficiently update api resources.
     """
 
-    __slots__ = ()
+    __slots__ = ("metadata",)
 
     auth = ApiAttribute("auth")
 
