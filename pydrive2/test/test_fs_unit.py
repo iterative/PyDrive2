@@ -3007,18 +3007,17 @@ def test_upload_progress_goes_up_to_the_file_size(
     assert (progress.size, progress.value) == (size, size)
 
 
-def test_recursive_get_makes_one_lookup_and_one_download_per_file(
+def test_recursive_get_makes_one_download_per_file_and_no_lookup(
     mock_drive, tmp_path
 ):
     drive, requests = mock_drive(
         listing(folder("source", "S")),
         listing(TEXT_FILE),
-        listing(TEXT_FILE),
         DOWNLOAD,
     )
     filesystem(drive).get("root/source", str(tmp_path / "out"), recursive=True)
     assert (tmp_path / "out" / "a.txt").read_bytes() == b"data"
-    assert len(requests) == 4
+    assert len(requests) == 3
 
 
 def test_recursive_put_uploads_files_and_creates_empty_folders(
@@ -3049,10 +3048,10 @@ def test_recursive_copy_puts_the_contents_of_a_folder_into_the_root(
         listing(folder("source", "S")),
         listing(TEXT_FILE),
         response({"mimeType": FOLDER_MIME_TYPE}),
-        listing(TEXT_FILE),
         response({"id": "copy"}),
     )
     filesystem(drive).copy("root/source/", "root", recursive=True)
+    assert len(requests) == 4
     copy = requests[-1]
     assert urlsplit(copy[0]).path == "/drive/v3/files/A/copy"
     assert json.loads(copy[2]) == {
