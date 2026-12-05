@@ -4,7 +4,7 @@ import json
 import os
 import threading
 import webbrowser
-from contextlib import contextmanager, suppress
+from contextlib import suppress
 from functools import wraps
 from inspect import signature
 from pathlib import Path
@@ -75,13 +75,16 @@ def _refresh_failure(exc):
     return f"Access token refresh failed: ({code}) {description}"
 
 
-@contextmanager
-def _refresh_errors():
-    """Raise PyDrive2's RefreshError when google-auth cannot refresh."""
-    try:
-        yield
-    except GoogleRefreshError as exc:
-        raise RefreshError(_refresh_failure(exc)) from exc
+class _AuthorizedHttp(AuthorizedHttp):
+    """AuthorizedHttp that raises PyDrive2's RefreshError."""
+
+    def request(self, *args, **kwargs):
+        # google-auth refreshes the token inside a request when it expires
+        # or when Drive answers 401.
+        try:
+            return super().request(*args, **kwargs)
+        except GoogleRefreshError as exc:
+            raise RefreshError(_refresh_failure(exc)) from exc
 
 
 _auth_creation_lock = threading.Lock()
@@ -754,8 +757,10 @@ class GoogleAuth(ApiAttributeMixin):
                 if isinstance(self.http, AuthorizedHttp)
                 else self.http
             )
-            with _refresh_errors():
+            try:
                 self.credentials.refresh(Request(http))
+            except GoogleRefreshError as exc:
+                raise RefreshError(_refresh_failure(exc)) from exc
             if (
                 user
                 and self.settings.get("save_credentials")
@@ -822,7 +827,7 @@ class GoogleAuth(ApiAttributeMixin):
                 self.http = self._build_http()
             if isinstance(self.http, AuthorizedHttp):
                 self.http = self.http.http
-            self.http = AuthorizedHttp(self.credentials, http=self.http)
+            self.http = _AuthorizedHttp(self.credentials, http=self.http)
             self.service = build(
                 "drive", "v3", http=self.http, cache_discovery=False
             )
@@ -833,4 +838,4 @@ class GoogleAuth(ApiAttributeMixin):
         :return: The http object to be used in each call.
         :rtype: httplib2.Http
         """
-        return AuthorizedHttp(self.credentials, http=self._build_http())
+        return _AuthorizedHttp(self.credentials, http=self._build_http())
