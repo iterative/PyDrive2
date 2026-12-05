@@ -234,7 +234,8 @@ def test_basic_ops_caching(fs, remote_dir, monkeypatch):
     leaf = remote_dir + "/a/b/c"
     path = leaf + "/test.txt"
     fs.touch(path)
-    assert len(queries) == 5
+    # One listing per folder below root.
+    assert len(queries) == leaf.count("/")
 
     for operation, target, expected in (
         (fs.exists, path, True),
