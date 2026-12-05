@@ -72,7 +72,10 @@ same name. Other writes still create a file without asking Drive first, so
 call ``fs.exists(path)`` before writing to replace a file that another
 client or an earlier process wrote. Writing to the path of a known folder
 raises ``IsADirectoryError``, and to the path of a known Google Docs file
-or shortcut ``PermissionError``. See :ref:`fsspec-writing-files`.
+or shortcut ``PermissionError``. ``cp_file()`` onto a known file and
+``mv()`` onto any file now replace it, moving the old file to the trash;
+``mv()`` used to raise ``NotADirectoryError``. See
+:ref:`fsspec-writing-files`.
 
 The :doc:`fsspec filesystem <fsspec>` now caches folders returned by
 ``ls()``. Later calls such as ``exists("root/data")`` can reuse those IDs.
