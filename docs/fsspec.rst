@@ -114,7 +114,21 @@ Failed requests
 The filesystem repeats a request that Drive answers with a server error or
 a rate limit. Every request is also repeated, up to three times, after a
 timeout or a lost connection. A download, or a read from a file opened with
-``open()``, resumes at the chunk that failed.
+``open()``, resumes at the first byte it has not returned yet. If the file
+now has another size, or Drive starts a Google Workspace export over, the
+read raises ``OSError`` with ``errno.EIO``, and ``get_file()`` removes the
+local file.
+
+Drive sends no version with a download, so a resumed read cannot tell that
+the file was overwritten with one of the same size. As rclone does,
+``fs.get_file()`` checks every download instead: it compares the size and
+MD5 of the bytes it wrote with the ones the path lookup returned, without
+another request. If they differ, the file changed or was corrupted during
+the download: ``get_file()`` removes the local file and raises ``OSError``
+with ``errno.EIO``. It does not download the file again. A Google
+Workspace file has no checksum, and a filesystem opened at a file ID makes
+no lookup, so neither download is checked. A file read with ``open()`` is
+not checked either, as in ``rclone mount``.
 
 A write may have reached Drive before the connection failed, so the
 filesystem makes it safe to send again:
@@ -255,9 +269,19 @@ repeated lookups. After an external move or deletion, use
 When listing a single Drive folder, ``ls()`` returns entries in page order.
 A file renamed during pagination can appear under both names.
 
-For sequential reads, pass a positive ``block_size`` to ``fs.open()`` to set
-the Drive download request size in bytes. A writer buffers data locally,
-using a temporary file for larger uploads. Calling ``flush()`` flushes the
+A file opened for reading, and ``fs.get_file()``, download the whole file
+with one request, as rclone does, and take ``fs.blocksize`` bytes (4 MiB
+by default) from the connection at a time. Pass a positive ``block_size``
+to ``fs.open()`` or ``fs.get_file()`` to take another number of bytes at a
+time. A download holds about two blocks in memory, whatever the size of
+the file. Closing a file before its end closes the connection.
+``fs.head()``, ``fs.tail()`` and ``fs.cat_file(path, start, end)``
+download only the bytes they return, with three exceptions. On a
+filesystem opened at a file ID, a negative ``end`` downloads from
+``start`` to the end of the file. A read with ``compression`` downloads
+blocks from the beginning of the file. Drive exports a Google Workspace
+file whole. A writer buffers data locally, using a
+temporary file for larger uploads. Calling ``flush()`` flushes the
 local buffer. Closing the writer uploads the file to Drive and reports any
 upload error.
 

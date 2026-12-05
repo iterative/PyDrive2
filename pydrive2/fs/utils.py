@@ -8,15 +8,18 @@ if TYPE_CHECKING:
 class IterStream(io.RawIOBase):
     """Wraps an iterator yielding bytes as a file object."""
 
-    def __init__(self, iterator):
+    def __init__(self, iterator, on_close=None):
         super().__init__()
         self.iterator: Iterator[bytes] = filter(None, iterator)
         self.leftover: bytes | memoryview = b""
+        self._on_close = on_close
 
     def readable(self):
         return True
 
     def close(self):
+        if not self.closed and self._on_close is not None:
+            self._on_close()
         self.leftover = b""
         self.iterator = iter(())
         super().close()

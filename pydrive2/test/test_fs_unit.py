@@ -1,27 +1,40 @@
 import errno
 import gc
+import hashlib
 import io
+import ipaddress
 import json
 import multiprocessing
 import re
+import shutil
 import ssl
 import sys
 import tempfile
 import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from http.client import IncompleteRead
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import pairwise
-from threading import Event
+from threading import Event, Thread
 from urllib.parse import urlsplit
 
+import certifi
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 from fsspec.callbacks import Callback
 from google.auth.exceptions import TransportError
 from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials
-from googleapiclient.http import DEFAULT_CHUNK_SIZE
 from httplib2 import Response, ServerNotFoundError
+from requests.exceptions import ChunkedEncodingError, ReadTimeout
+from requests.exceptions import ConnectionError as RequestsConnectionError
+from requests.exceptions import SSLError as RequestsSSLError
 
+from pydrive2.auth import GoogleAuth
 from pydrive2.files import ApiRequestError
 from pydrive2.fs import GDriveFileSystem
 from pydrive2.fs.spec import FOLDER_MIME_TYPE
@@ -2446,9 +2459,11 @@ def test_newer_listing_determines_which_id_a_warm_read_uses(
 
         worker, _ = mock_drive(listing(*items), media, on_request=hold_lookup)
         http = worker.auth.thread_local.http
+        session = worker.auth.thread_local.session
 
         def read():
             drive.auth.thread_local.http = http
+            drive.auth.thread_local.session = session
             with fs.open(path, "rb") as stream:
                 return stream.read()
 
@@ -2891,15 +2906,12 @@ def test_info_and_listing_request_only_required_fields(mock_drive):
     ("media", "expected"),
     [
         (
-            [
-                ({"status": "206", "content-range": "bytes 0-1/3"}, b"xy"),
-                ({"status": "206", "content-range": "bytes 2-2/3"}, b"z"),
-            ],
+            [({"status": "200", "content-length": "3"}, b"xyz")],
             [(3, 0), (3, 2), (3, 3)],
         ),
-        ([({"status": "200"}, b"xyz")], [(None, 3)]),
+        ([({"status": "200"}, b"xyz")], [(None, 2), (None, 3)]),
     ],
-    ids=["two-chunks", "unknown-total"],
+    ids=["known-total", "unknown-total"],
 )
 def test_download_progress_uses_media_responses(
     mock_drive, tmp_path, media, expected
@@ -3152,24 +3164,26 @@ def test_readinto_releases_destination_on_download_error():
         assert str(error.value) == "download failed"
 
 
-def test_open_uses_requested_download_block_size(mock_drive):
+def test_read_after_open_with_a_block_size_returns_one_block_of_one_response(
+    mock_drive,
+):
     drive, requests = mock_drive(
-        ({"status": "206", "content-range": "bytes 0-1/3"}, b"xy"),
-        ({"status": "206", "content-range": "bytes 2-2/3"}, b"z"),
+        ({"status": "200", "content-length": "3"}, b"xyz")
     )
     with filesystem(drive, "FileID").open("FileID", block_size=2) as stream:
-        assert stream.read() == b"xyz"
-    assert [r[3]["range"] for r in requests] == ["bytes=0-1", "bytes=2-3"]
+        assert stream.read(5) == b"xy"
+        assert stream.read() == b"z"
+    assert len(requests) == 1
+    assert "range" not in requests[0][3]
 
 
-@pytest.mark.parametrize("block_size", [None, "default"])
-def test_open_uses_default_download_block_size(mock_drive, block_size):
-    drive, requests = mock_drive(({"status": "200"}, b"data"))
-    fs = filesystem(drive, "FileID")
-    with fs.open("FileID", block_size=block_size) as stream:
-        assert stream.read() == b"data"
-    (request,) = requests
-    assert request[3]["range"] == f"bytes=0-{DEFAULT_CHUNK_SIZE - 1}"
+def test_close_after_a_partial_read_releases_the_response(mock_drive):
+    drive, _ = mock_drive(({"status": "200", "content-length": "3"}, b"xyz"))
+    adapter = drive.auth.thread_local.session.get_adapter("https://")
+    with filesystem(drive, "FileID").open("FileID", block_size=1) as stream:
+        assert stream.read(1) == b"x"
+        assert not adapter.bodies[0].closed
+    assert adapter.bodies[0].closed
 
 
 @pytest.mark.parametrize("mode", ["wb", "wt"])
@@ -3616,6 +3630,12 @@ def test_ls_of_a_missing_path_raises_not_found(mock_drive):
         filesystem(drive).ls("root/missing")
 
 
+def note_of(content):
+    """A listing of the note with the size and MD5 of these bytes."""
+    md5 = hashlib.md5(content).hexdigest()
+    return listing(dict(NOTE, size=str(len(content)), md5Checksum=md5))
+
+
 def fail_requests(numbers, failure):
     attempts = []
 
@@ -3657,10 +3677,170 @@ def test_get_file_repeats_a_read_that_timed_out(
     attempts, on_request = fail_requests(
         {timed_out}, TimeoutError("The read operation timed out")
     )
-    drive, _ = mock_drive(listing(NOTE), DOWNLOAD, on_request=on_request)
+    drive, _ = mock_drive(note_of(b"data"), DOWNLOAD, on_request=on_request)
     filesystem(drive).get_file("root/note", tmp_path / "note")
     assert (tmp_path / "note").read_bytes() == b"data"
     assert len(attempts) == 3
+
+
+CA_BUNDLE_VARIABLES = [
+    "HTTPLIB2_CA_CERTS",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+]
+
+
+@pytest.fixture
+def ca_environment(monkeypatch):
+    for name in CA_BUNDLE_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    return monkeypatch
+
+
+def pydrive2_session(drive):
+    """Answer downloads in the session PyDrive2 builds, not the fixture's."""
+    adapter = drive.auth.thread_local.session.get_adapter("https://")
+    del drive.auth.thread_local.session
+    drive.auth._download_session().mount("https://", adapter)
+    return adapter
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        ["HTTPLIB2_CA_CERTS"],
+        ["REQUESTS_CA_BUNDLE"],
+        ["CURL_CA_BUNDLE"],
+        ["HTTPLIB2_CA_CERTS", "REQUESTS_CA_BUNDLE"],
+        ["REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"],
+    ],
+    ids="+".join,
+)
+def test_get_file_after_setting_ca_bundles_checks_both_libraries_with_the_first(
+    mock_drive, ca_environment, tmp_path, names
+):
+    for name in names:
+        shutil.copyfile(certifi.where(), tmp_path / f"{name}.pem")
+        ca_environment.setenv(name, str(tmp_path / f"{name}.pem"))
+    first = str(tmp_path / f"{names[0]}.pem")
+    drive, _ = mock_drive(note_of(b"data"), DOWNLOAD)
+    adapter = pydrive2_session(drive)
+    filesystem(drive).get_file("root/note", tmp_path / "note")
+    assert drive.auth.Get_Http_Object().http.ca_certs == first
+    assert adapter.verified == [first]
+
+
+def test_get_file_after_setting_a_ca_directory_checks_only_requests_with_it(
+    mock_drive, ca_environment, tmp_path
+):
+    ca_environment.setenv("REQUESTS_CA_BUNDLE", str(tmp_path))
+    drive, _ = mock_drive(note_of(b"data"), DOWNLOAD)
+    adapter = pydrive2_session(drive)
+    filesystem(drive).get_file("root/note", tmp_path / "note")
+    assert drive.auth.Get_Http_Object().http.ca_certs is None
+    assert adapter.verified == [str(tmp_path)]
+
+
+class TokenHandler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers["content-length"]))
+        self.answer(b'{"access_token": "fresh", "expires_in": 3600}')
+
+    def do_GET(self):
+        self.answer(b"data")
+
+    def answer(self, body):
+        self.send_response(200)
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def tls_server(tmp_path):
+    """An HTTPS server on 127.0.0.1 and a PEM file with its certificate."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
+    now = datetime.now(UTC)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=5))
+        .not_valid_after(now + timedelta(hours=1))
+        .add_extension(
+            x509.SubjectAlternativeName(
+                [x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]
+            ),
+            critical=False,
+        )
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), True)
+        .add_extension(
+            x509.SubjectKeyIdentifier.from_public_key(key.public_key()), False
+        )
+        .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_public_key(
+                key.public_key()
+            ),
+            False,
+        )
+        .sign(key, hashes.SHA256())
+    )
+    pem = tmp_path / "server.pem"
+    pem.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+    key_file = tmp_path / "server.key"
+    key_file.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(pem, key_file)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), TokenHandler)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    Thread(target=server.serve_forever, daemon=True).start()
+    yield f"https://127.0.0.1:{server.server_port}", str(pem)
+    server.shutdown()
+    server.server_close()
+
+
+def test_download_session_after_setting_a_ca_bundle_keeps_refresh_retries(
+    ca_environment, tmp_path
+):
+    shutil.copyfile(certifi.where(), tmp_path / "bundle.pem")
+    ca_environment.setenv("REQUESTS_CA_BUNDLE", str(tmp_path / "bundle.pem"))
+    auth = GoogleAuth(settings_file=None)
+    auth.credentials = Credentials("token")
+    refresh = auth._download_session()._auth_request.func.session
+    assert refresh.get_adapter("https://").max_retries.total == 3
+
+
+def test_token_refresh_after_setting_both_ca_bundles_checks_with_the_first(
+    ca_environment, tls_server, tmp_path
+):
+    url, pem = tls_server
+    shutil.copyfile(certifi.where(), tmp_path / "other.pem")
+    ca_environment.setenv("HTTPLIB2_CA_CERTS", pem)
+    ca_environment.setenv("REQUESTS_CA_BUNDLE", str(tmp_path / "other.pem"))
+    auth = GoogleAuth(settings_file=None)
+    auth.credentials = Credentials(
+        None,
+        refresh_token="refresh",
+        token_uri=f"{url}/token",
+        client_id="client",
+        client_secret="secret",
+    )
+    session = auth._download_session()
+    assert session.get(f"{url}/file", verify=pem).content == b"data"
+    assert auth.credentials.token == "fresh"
 
 
 def test_info_repeats_a_metadata_read_that_timed_out(mock_drive, mocker):
@@ -3684,40 +3864,90 @@ def test_open_repeats_a_first_read_that_timed_out(mock_drive, mocker):
     assert len(attempts) == 3
 
 
-TWO_CHUNKS = [
-    ({"status": "206", "content-range": "bytes 0-1/3"}, b"xy"),
-    ({"status": "206", "content-range": "bytes 2-2/3"}, b"z"),
-]
+# The answer ends early, as when the connection drops during the body.
+CUT_ANSWER = ({"status": "200", "content-length": "3"}, b"xy")
+REST = ({"status": "206", "content-range": "bytes 2-2/3"}, b"z")
 
 
-def test_get_file_resumes_at_the_chunk_that_timed_out(
+def test_get_file_after_a_dropped_connection_resumes_at_the_next_byte(
     mock_drive, mocker, tmp_path
 ):
     mocker.patch("time.sleep")
-    attempts, on_request = fail_requests(
-        {3}, TimeoutError("The read operation timed out")
-    )
-    drive, requests = mock_drive(
-        listing(NOTE), *TWO_CHUNKS, on_request=on_request
-    )
+    drive, requests = mock_drive(note_of(b"xyz"), CUT_ANSWER, REST)
     filesystem(drive).get_file("root/note", tmp_path / "note", block_size=2)
     assert (tmp_path / "note").read_bytes() == b"xyz"
-    assert len(attempts) == 4
-    assert [request[3]["range"] for request in requests[1:]] == [
-        "bytes=0-1",
-        "bytes=2-3",
+    assert [request[3].get("range") for request in requests[1:]] == [
+        None,
+        "bytes=2-",
     ]
 
 
-def test_open_resumes_at_the_chunk_that_timed_out(mock_drive, mocker):
+def test_read_after_a_dropped_connection_resumes_at_the_next_byte(
+    mock_drive, mocker
+):
     mocker.patch("time.sleep")
-    attempts, on_request = fail_requests(
-        {3}, TimeoutError("The read operation timed out")
-    )
-    drive, _ = mock_drive(listing(NOTE), *TWO_CHUNKS, on_request=on_request)
+    drive, requests = mock_drive(listing(NOTE), CUT_ANSWER, REST)
     with filesystem(drive).open("root/note", block_size=2) as stream:
         assert stream.read() == b"xyz"
-    assert len(attempts) == 4
+    assert [request[3].get("range") for request in requests[1:]] == [
+        None,
+        "bytes=2-",
+    ]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        ({"status": "200", "content-length": "3"}, b"xyz"),
+        ({"status": "206", "content-range": "bytes 2-3/4"}, b"zw"),
+    ],
+    ids=["from-the-start", "another-size"],
+)
+def test_read_after_a_dropped_connection_raises_if_drive_cannot_resume(
+    mock_drive, mocker, answer
+):
+    mocker.patch("time.sleep")
+    drive, _ = mock_drive(listing(NOTE), CUT_ANSWER, answer)
+    with filesystem(drive).open("root/note", block_size=2) as stream:
+        assert stream.read(2) == b"xy"
+        with pytest.raises(OSError, match="cannot continue this download"):
+            stream.read()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        RequestsConnectionError("Connection aborted."),
+        ChunkedEncodingError("Connection broken: IncompleteRead"),
+        ReadTimeout("Read timed out."),
+    ],
+    ids=lambda failure: type(failure).__name__,
+)
+def test_open_after_a_lost_connection_repeats_the_request(
+    mock_drive, mocker, failure
+):
+    mocker.patch("time.sleep")
+    attempts, on_request = fail_requests({2}, failure)
+    drive, _ = mock_drive(listing(NOTE), DOWNLOAD, on_request=on_request)
+    with filesystem(drive).open("root/note") as stream:
+        assert stream.read() == b"data"
+    assert len(attempts) == 3
+
+
+def test_open_after_a_wrapped_certificate_failure_does_not_repeat_it(
+    mock_drive, mocker
+):
+    sleep = mocker.patch("time.sleep")
+    failure = RequestsSSLError("certificate verify failed")
+    failure.__cause__ = ssl.SSLCertVerificationError(
+        "certificate verify failed"
+    )
+    attempts, on_request = fail_requests({2}, failure)
+    drive, _ = mock_drive(listing(NOTE), on_request=on_request)
+    with pytest.raises(RequestsSSLError):
+        filesystem(drive).open("root/note")
+    assert len(attempts) == 2
+    sleep.assert_not_called()
 
 
 def test_get_file_does_not_download_again_when_the_callback_fails(

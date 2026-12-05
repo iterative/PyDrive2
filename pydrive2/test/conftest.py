@@ -1,11 +1,14 @@
+import io
 import json
 from itertools import count
 from urllib.parse import parse_qs, urlsplit
 
 import httplib2
 import pytest
+import requests
 from google.oauth2.credentials import Credentials
 from googleapiclient.http import HttpMockSequence
+from requests.structures import CaseInsensitiveDict
 
 from pydrive2.auth import GoogleAuth
 from pydrive2.drive import GoogleDrive
@@ -40,6 +43,39 @@ class DriveHttpMock(HttpMockSequence):
         )
 
 
+class DriveAdapter(requests.adapters.BaseAdapter):
+    """Answer a requests session from the same canned answers as httplib2."""
+
+    def __init__(self, http):
+        super().__init__()
+        self.http = http
+        self.bodies = []
+        self.verified = []
+
+    def send(self, request, **kwargs):
+        self.verified.append(kwargs.get("verify"))
+        answer, content = self.http.request(
+            request.url,
+            request.method,
+            body=request.body,
+            headers=dict(request.headers),
+        )
+        response = requests.Response()
+        response.status_code = answer.status
+        response.reason = answer.reason
+        response.headers = CaseInsensitiveDict(answer)
+        if isinstance(content, str):
+            content = content.encode()
+        response.raw = io.BytesIO(content)
+        self.bodies.append(response.raw)
+        response.url = request.url
+        response.request = request
+        return response
+
+    def close(self):
+        pass
+
+
 @pytest.fixture(scope="module")
 def service_auth(tmp_path_factory):
     setup_credentials()
@@ -60,6 +96,9 @@ def mock_drive():
         )
         auth.Authorize()
         auth.thread_local.http = http
+        session = requests.Session()
+        session.mount("https://", DriveAdapter(http))
+        auth.thread_local.session = session
         return GoogleDrive(auth), http.request_sequence
 
     return build

@@ -5,21 +5,25 @@ import os
 import threading
 import webbrowser
 from contextlib import suppress
-from functools import wraps
+from functools import partial, wraps
 from inspect import signature
 from pathlib import Path
 from typing import ClassVar
 
 import httplib2
+import requests
 from cryptography.hazmat.primitives.serialization import pkcs12
 from google.auth.crypt import RSASigner
 from google.auth.exceptions import RefreshError as GoogleRefreshError
+from google.auth.transport.requests import AuthorizedSession
+from google.auth.transport.requests import Request as SessionRequest
 from google.oauth2 import credentials as user_credentials
 from google.oauth2 import service_account
 from google_auth_httplib2 import AuthorizedHttp, Request
 from google_auth_oauthlib.flow import InstalledAppFlow, WSGITimeoutError
 from googleapiclient.discovery import build
 from oauthlib.oauth2 import AccessDeniedError, OAuth2Error
+from requests.adapters import HTTPAdapter
 
 from ._credentials import (
     CredentialStore,
@@ -34,6 +38,20 @@ from .settings import (
     SettingsError,
     ValidateSettings,
 )
+
+_CA_BUNDLE_VARIABLES = (
+    "HTTPLIB2_CA_CERTS",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+)
+
+
+def _ca_bundle():
+    """The CA bundle set for either HTTP library, so every request uses it."""
+    for name in _CA_BUNDLE_VARIABLES:
+        if value := os.environ.get(name):
+            return value
+    return None
 
 
 class _DefaultSettingsFile(str):
@@ -796,7 +814,11 @@ class GoogleAuth(ApiAttributeMixin):
             ) from exc
 
     def _build_http(self):
-        http = httplib2.Http(timeout=self.http_timeout)
+        bundle = _ca_bundle()
+        # httplib2 takes only a file, so a directory is left to requests.
+        if bundle is not None and os.path.isdir(bundle):
+            bundle = None
+        http = httplib2.Http(timeout=self.http_timeout, ca_certs=bundle)
         # Drive answers 308 to continue a resumable upload, not to redirect.
         http.redirect_codes = http.redirect_codes - {308}
         return http
@@ -827,3 +849,30 @@ class GoogleAuth(ApiAttributeMixin):
         :rtype: httplib2.Http
         """
         return AuthorizedHttp(self.credentials, http=self._build_http())
+
+    def _download_session(self):
+        """This thread's requests session, which can stream a download."""
+        session = getattr(self.thread_local, "session", None)
+        # As with the thread's HTTP object, a new login gets a new session.
+        if session is None or (
+            isinstance(session, AuthorizedSession)
+            and session.credentials is not self.credentials
+        ):
+            bundle = _ca_bundle()
+            if bundle is None:
+                session = AuthorizedSession(self.credentials)
+            else:
+                # As in google-auth's default, a refresh retries a connection.
+                refresh = requests.Session()
+                refresh.mount("https://", HTTPAdapter(max_retries=3))
+                # Named in each refresh, the bundle is not replaced by
+                # REQUESTS_CA_BUNDLE.
+                session = AuthorizedSession(
+                    self.credentials,
+                    auth_request=partial(
+                        SessionRequest(refresh), verify=bundle
+                    ),
+                )
+                session.verify = bundle
+            self.thread_local.session = session
+        return session

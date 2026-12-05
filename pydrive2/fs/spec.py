@@ -1,6 +1,7 @@
 import copy
 import ctypes
 import errno
+import hashlib
 import io
 import logging
 import os
@@ -12,7 +13,7 @@ import tempfile
 import threading
 import time
 from collections import deque
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from functools import wraps
 from http.client import IncompleteRead
@@ -24,6 +25,8 @@ from fsspec.spec import AbstractFileSystem
 from google.auth.exceptions import TransportError
 from google.oauth2 import service_account
 from httplib2 import ServerNotFoundError
+from requests.exceptions import ChunkedEncodingError, Timeout
+from requests.exceptions import ConnectionError as RequestsConnectionError
 
 from pydrive2.auth import (
     AuthenticationError,
@@ -61,6 +64,9 @@ _CONNECTION_ERRORS = (
     ssl.SSLError,
     ServerNotFoundError,
     TransportError,
+    RequestsConnectionError,
+    ChunkedEncodingError,
+    Timeout,
 )
 _CSIDL_LOCAL_APPDATA = 28
 _ROOT_ALIASES = {"root", "appDataFolder"}
@@ -265,6 +271,17 @@ def _file_entry(name, item, detail=True):
     return name
 
 
+def _content_size(size, checksum):
+    """The size of a file's stored bytes, or None if Drive stores none.
+
+    Drive gives no checksum to Google Workspace files and shortcuts, and
+    their size is not the length of an export.
+    """
+    if checksum is None or size is None:
+        return None
+    return int(size)
+
+
 def _quote_query_value(value):
     escaped = value.replace("\\", "\\\\").replace("'", "\\'")
     return f"'{escaped}'"
@@ -349,10 +366,14 @@ class _ReadProgress:
 
 
 def _is_connection_failure(exc):
-    # A certificate that fails verification will fail again.
-    return isinstance(exc, _CONNECTION_ERRORS) and not isinstance(
+    if not isinstance(exc, _CONNECTION_ERRORS):
+        return False
+    # A certificate that fails verification will fail again, even wrapped.
+    while exc is not None and not isinstance(
         exc, ssl.SSLCertVerificationError
-    )
+    ):
+        exc = exc.__cause__ or exc.__context__
+    return exc is None
 
 
 def _gdrive_retry(func, *, connection_failures=False, server_errors=True):
@@ -867,18 +888,23 @@ class GDriveFileSystem(AbstractFileSystem):
         return _select_item_id(path, match.ids)
 
     def _lookup_item(self, path):
-        """Return the ID at a path and whether it is a folder."""
+        """Return the ID at a path, whether it is a folder, and its listing.
+
+        The listing, with the size and checksum, comes only from a lookup by
+        name, not for a filesystem opened at a file ID.
+        """
         _, base = self._split_mounted_path(path)
         match, _ = self._lookup_path(base)
         item_id = _select_item_id(path, match.ids)
         if base or self.root in _ROOT_ALIASES:
-            return item_id, item_id in match.folders
+            listed = next((f for f in match.files if f.id == item_id), None)
+            return item_id, item_id in match.folders, listed
         metadata = self._get_root_metadata()
         if metadata.get("trashed"):
             raise FileNotFoundError(
                 errno.ENOENT, os.strerror(errno.ENOENT), path
             )
-        return item_id, metadata.get("mimeType") == FOLDER_MIME_TYPE
+        return item_id, metadata.get("mimeType") == FOLDER_MIME_TYPE, None
 
     def _forget_new_ids(self):
         self._new_ids: dict[str, deque[str]] = {
@@ -1244,7 +1270,7 @@ class GDriveFileSystem(AbstractFileSystem):
     def cp_file(self, lpath, rpath, **kwargs):
         """Ask Drive to copy the file directly into the destination folder."""
         self._split_mounted_path(rpath)
-        source_id, is_folder = self._lookup_item(lpath)
+        source_id, is_folder, _ = self._lookup_item(lpath)
         if is_folder:
             self.makedirs(rpath, exist_ok=True)
             return
@@ -1343,41 +1369,77 @@ class GDriveFileSystem(AbstractFileSystem):
 
     def get_file(self, rpath, lpath, callback=None, block_size=None, **kwargs):
         with _translate_not_found(rpath):
-            item_id, is_folder = self._lookup_item(rpath)
+            item_id, is_folder, listed = self._lookup_item(rpath)
             if is_folder:
                 os.makedirs(lpath, exist_ok=True)
-                return None
+                return
             parent = os.path.dirname(os.fspath(lpath))
             if parent:
                 os.makedirs(parent, exist_ok=True)
-            return self._gdrive_get_file(
-                item_id, lpath, callback=callback, block_size=block_size
-            )
+            # Workspace files and files opened by ID come without a checksum.
+            checked = listed is not None and listed.checksum is not None
+            try:
+                written, digest = self._gdrive_get_file(
+                    item_id,
+                    lpath,
+                    callback=callback,
+                    block_size=block_size,
+                    hash_content=checked,
+                )
+                # As rclone does, compare the size and MD5 with the listing.
+                if checked and (written, digest) != (
+                    listed.size,
+                    listed.checksum,
+                ):
+                    raise OSError(
+                        errno.EIO,
+                        "The file changed or was corrupted during the "
+                        f"download: Drive listed {listed.size} bytes with "
+                        f"MD5 {listed.checksum}, and {written} bytes with "
+                        f"MD5 {digest} arrived",
+                        rpath,
+                    )
+            except OSError as error:
+                # As rclone does, remove the copy of a file that changed.
+                if error.errno == errno.EIO:
+                    with suppress(OSError):
+                        os.remove(lpath)
+                raise
 
-    def _gdrive_get_file(self, item_id, lpath, callback=None, block_size=None):
+    def _gdrive_get_file(
+        self,
+        item_id,
+        lpath,
+        callback=None,
+        block_size=None,
+        hash_content=False,
+    ):
+        """Download a file and return its length and, if asked, its MD5."""
         param = {"id": item_id}
         # it does not create a file on the remote
         gdrive_file = self.client.CreateFile(param)
-
-        options = {"acknowledge_abuse": self._acknowledge_abuse}
-        if block_size:
-            options["chunksize"] = block_size
-
-        # Each chunk is retried by itself, so a failure resumes the download.
-        stream = _gdrive_retry_repeatable(gdrive_file.GetContentIOBuffer)(
-            **options
+        # One response carries the file, written to disk a piece at a time.
+        stream = _gdrive_retry_repeatable(gdrive_file._GetContentStream)(
+            chunksize=block_size or self.blocksize,
+            acknowledge_abuse=self._acknowledge_abuse,
         )
+        md5 = hashlib.md5(usedforsecurity=False) if hash_content else None
         reported_size = None
-        with open(lpath, "wb") as fd:
-            for chunk in iter(_gdrive_retry_repeatable(stream.read), None):
-                fd.write(chunk)
-                # Release the response body before the next HTTP request.
-                del chunk
-                if callback:
-                    if stream.size not in (None, reported_size):
-                        callback.set_size(stream.size)
-                        reported_size = stream.size
-                    callback.absolute_update(stream.progress)
+        try:
+            with open(lpath, "wb") as fd:
+                # A repeated read continues after the last byte written.
+                for chunk in iter(_gdrive_retry_repeatable(stream.read), None):
+                    fd.write(chunk)
+                    if md5 is not None:
+                        md5.update(chunk)
+                    if callback:
+                        if stream.size not in (None, reported_size):
+                            callback.set_size(stream.size)
+                            reported_size = stream.size
+                        callback.absolute_update(stream.progress)
+        finally:
+            stream.close()
+        return stream.progress, md5.hexdigest() if md5 is not None else None
 
     def _open(self, path, mode, block_size=None, **kwargs):
         if mode not in {"rb", "wb"}:
@@ -1395,13 +1457,95 @@ class GDriveFileSystem(AbstractFileSystem):
         param = {"id": item_id}
         # it does not create a file on the remote
         gdrive_file = self.client.CreateFile(param)
-        options = {}
+        chunksize = self.blocksize
         if block_size not in (None, "default") and block_size > 0:
-            options["chunksize"] = block_size
-        fd = _gdrive_retry_repeatable(gdrive_file.GetContentIOBuffer)(
-            acknowledge_abuse=self._acknowledge_abuse, **options
+            chunksize = block_size
+        # One response carries the file, and each read takes the next block.
+        fd = _gdrive_retry_repeatable(gdrive_file._GetContentStream)(
+            chunksize=chunksize, acknowledge_abuse=self._acknowledge_abuse
         )
-        return IterStream(iter(_gdrive_retry_repeatable(fd.read), None))
+        return IterStream(
+            iter(_gdrive_retry_repeatable(fd.read), None), on_close=fd.close
+        )
+
+    def cat_file(self, path, start=None, end=None, **kwargs):
+        """Return the file's bytes, or bytes start to end, as a slice would.
+
+        A range is read with one request, not by downloading the whole file.
+        """
+        # Options such as compression change the bytes, so fsspec reads them.
+        if (start is None and end is None) or kwargs.get("compression"):
+            return super().cat_file(path, start=start, end=end, **kwargs)
+        first, last = start or 0, end
+        # Only a range from the end to a position from the start needs the
+        # size, and a Google Workspace file has none that fits its export.
+        need_size = first < 0 and last is not None and last >= 0
+        with _translate_not_found(path):
+            item_id, size = self._file_for_range(path, need_size)
+            if need_size and size is None:
+                return super().cat_file(path, **kwargs)[start:end]
+            # The size from a path lookup makes any range exact.
+            if size is not None:
+                first, last, _ = slice(first, last).indices(size)
+            # Bounds on the same side of the file are empty if out of order.
+            same_side = last is not None and (first < 0) == (last < 0)
+            if same_side and last <= first:
+                return b""
+            # A negative end is cut from the bytes read to the end.
+            cut = last if last is not None and last < 0 else None
+            file = self.client.CreateFile({"id": item_id})
+            try:
+                data = _gdrive_retry_repeatable(file._GetContentRange)(
+                    first,
+                    None if last is None or cut else last - 1,
+                    acknowledge_abuse=self._acknowledge_abuse,
+                )
+            except ApiRequestError as error:
+                if error.GetField("reason") != "fileNotDownloadable":
+                    raise
+            else:
+                return data[:cut]
+        if item_id == self.root:
+            # A folder opened by its ID cannot be downloaded either.
+            self._file_for_range(path, need_size=True)
+        return super().cat_file(path, **kwargs)[start:end]
+
+    def _file_for_range(self, path, need_size):
+        """The ID of the file at the path and, when needed, its size."""
+        _, base = self._split_mounted_path(path)
+        if base or self.root in _ROOT_ALIASES:
+            match, _ = self._lookup_path(base)
+            item_id = _select_item_id(path, match.ids)
+            if item_id in match.folders:
+                raise IsADirectoryError(
+                    errno.EISDIR, os.strerror(errno.EISDIR), path
+                )
+            file = next(file for file in match.files if file.id == item_id)
+            return item_id, _content_size(file.size, file.checksum)
+        if not need_size:
+            return self.root, None
+        item = self._get_root_metadata(
+            fresh=True, fields=f"driveId,trashed,{_INFO_FIELDS}"
+        )
+        if item.get("trashed"):
+            raise FileNotFoundError(
+                errno.ENOENT, os.strerror(errno.ENOENT), path
+            )
+        if item["mimeType"] == FOLDER_MIME_TYPE:
+            raise IsADirectoryError(
+                errno.EISDIR, os.strerror(errno.EISDIR), path
+            )
+        size = _content_size(item.get("size"), item.get("md5Checksum"))
+        return self.root, size
+
+    def head(self, path, size=1024):
+        return self.cat_file(path, 0, size)
+
+    def tail(self, path, size=1024):
+        # As in fsspec, no size or a negative one returns nothing.
+        if size <= 0:
+            return b""
+        return self.cat_file(path, -size)
 
     def rmdir(self, path):
         """Remove one empty Drive folder, honoring the trash_only setting."""
