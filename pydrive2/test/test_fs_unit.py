@@ -5,6 +5,7 @@ import io
 import json
 import multiprocessing
 import re
+import shutil
 import ssl
 import sys
 import tempfile
@@ -15,6 +16,7 @@ from itertools import pairwise
 from threading import Event
 from urllib.parse import urlsplit
 
+import certifi
 import pytest
 from fsspec.callbacks import Callback
 from google.auth.exceptions import TransportError
@@ -3671,6 +3673,64 @@ def test_get_file_repeats_a_read_that_timed_out(
     filesystem(drive).get_file("root/note", tmp_path / "note")
     assert (tmp_path / "note").read_bytes() == b"data"
     assert len(attempts) == 3
+
+
+CA_BUNDLE_VARIABLES = [
+    "HTTPLIB2_CA_CERTS",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+]
+
+
+@pytest.fixture
+def ca_environment(monkeypatch):
+    for name in CA_BUNDLE_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    return monkeypatch
+
+
+def pydrive2_session(drive):
+    """Answer downloads in the session PyDrive2 builds, not the fixture's."""
+    adapter = drive.auth.thread_local.session.get_adapter("https://")
+    del drive.auth.thread_local.session
+    drive.auth._download_session().mount("https://", adapter)
+    return adapter
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        ["HTTPLIB2_CA_CERTS"],
+        ["REQUESTS_CA_BUNDLE"],
+        ["CURL_CA_BUNDLE"],
+        ["HTTPLIB2_CA_CERTS", "REQUESTS_CA_BUNDLE"],
+        ["REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"],
+    ],
+    ids="+".join,
+)
+def test_get_file_after_setting_ca_bundles_checks_both_libraries_with_the_first(
+    mock_drive, ca_environment, tmp_path, names
+):
+    for name in names:
+        shutil.copyfile(certifi.where(), tmp_path / f"{name}.pem")
+        ca_environment.setenv(name, str(tmp_path / f"{name}.pem"))
+    first = str(tmp_path / f"{names[0]}.pem")
+    drive, _ = mock_drive(note_of(b"data"), DOWNLOAD)
+    adapter = pydrive2_session(drive)
+    filesystem(drive).get_file("root/note", tmp_path / "note")
+    assert drive.auth.Get_Http_Object().http.ca_certs == first
+    assert adapter.verified == [first]
+
+
+def test_get_file_after_setting_a_ca_directory_checks_only_requests_with_it(
+    mock_drive, ca_environment, tmp_path
+):
+    ca_environment.setenv("REQUESTS_CA_BUNDLE", str(tmp_path))
+    drive, _ = mock_drive(note_of(b"data"), DOWNLOAD)
+    adapter = pydrive2_session(drive)
+    filesystem(drive).get_file("root/note", tmp_path / "note")
+    assert drive.auth.Get_Http_Object().http.ca_certs is None
+    assert adapter.verified == [str(tmp_path)]
 
 
 def test_info_repeats_a_metadata_read_that_timed_out(mock_drive, mocker):

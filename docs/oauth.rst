@@ -77,6 +77,15 @@ The timeout does not cover the browser sign-in: ``LocalWebserverAuth()``
 and ``CommandLineAuth()`` exchange the authorization code over a separate
 connection.
 
+CA certificates
+---------------
+
+Every request checks the server's certificate against the first CA bundle
+set in ``HTTPLIB2_CA_CERTS``, ``REQUESTS_CA_BUNDLE`` or ``CURL_CA_BUNDLE``,
+or against each library's default bundle when none is set. A directory of
+certificates applies only to the downloads of ``fs.open()`` and
+``fs.get_file()``, because httplib2 accepts only a file.
+
 Settings reference
 ------------------
 

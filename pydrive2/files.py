@@ -339,8 +339,13 @@ class _MediaStream:
         headers = dict(self._headers)
         if self.progress:
             headers["range"] = f"bytes={self.progress}-"
+        # Named here, the bundle is not replaced by REQUESTS_CA_BUNDLE.
         response = self._session.get(
-            self._uri, headers=headers, stream=True, timeout=self._timeout
+            self._uri,
+            headers=headers,
+            stream=True,
+            timeout=self._timeout,
+            verify=self._session.verify,
         )
         if response.status_code not in (200, 206):
             raise ApiRequestError(_http_error(response, self._uri))
