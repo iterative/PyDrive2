@@ -84,6 +84,43 @@ visits every matching folder. If a file and a folder both match the
 starting path, the default ``withdirs=False`` lists only files inside
 the folder.
 
+.. _fsspec-google-files:
+
+Google files and shortcuts
+--------------------------
+
+Docs, Sheets, Slides and Drawings have no stored file on Drive. Reads
+export them the way Drive's web app and rclone do: Docs as ``.docx``,
+Sheets as ``.xlsx``, Slides as ``.pptx`` and Drawings as ``.svg``.
+``cat_file()``, ``open()`` and ``get()`` all return the exported bytes.
+Drive exports files up to 10 MB.
+
+Listings show Drive's names, so ``cat_file()`` reads every path that
+``ls()`` or ``find()`` returns. When ``get()`` names a local file after
+the Drive item, it adds the extension. A local name of its own is used as
+given:
+
+.. code-block:: python
+
+    fs.get("root/reports", "local/", recursive=True)
+    # local/reports/budget.xlsx, local/reports/summary.docx, ...
+
+    fs.get("root/reports/summary", "local/notes")  # writes local/notes
+
+Forms, Sites, Maps and other Google types have no export. A recursive
+``get()`` skips them and logs a warning. Reading one by its path raises
+:class:`~pydrive2.files.FileNotDownloadableError`.
+
+A shortcut to a file reads as its target, under the shortcut's name.
+Shortcuts to folders are not followed, because following them can visit a
+folder twice or loop. A recursive ``get()`` skips them with a warning, as
+it does a shortcut whose target is deleted or not shared with the
+account. Reading either kind by its path raises
+``FileNotDownloadableError``.
+
+To read a Doc in another format, use the core API, for example
+``drive.CreateFile({"id": doc_id}).GetContentString(mimetype="text/plain")``.
+
 Directory cache
 ---------------
 
@@ -104,9 +141,9 @@ Trashed items
 
 Drive queries for directory entries exclude trashed items. For a bare file
 ID, ``exists()`` returns false and ``info()`` raises ``FileNotFoundError``
-when the item is in the trash. Opening or downloading by ID requests the
-content directly. Drive can still serve a trashed file this way if the
-account has access.
+when the item is in the trash. Opening by ID reads the item's type once,
+then requests the content. Drive can still serve a trashed file this way
+if the account has access.
 
 Failed requests
 ---------------
