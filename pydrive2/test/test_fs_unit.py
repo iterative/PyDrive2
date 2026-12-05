@@ -4018,3 +4018,200 @@ def test_one_request_for_ids_covers_many_new_folders(mock_drive):
     fs.mkdir("root/b")
     fs.mkdir("root/c")
     assert asked.count(True) == 1
+
+
+@pytest.mark.parametrize(
+    "conflict_count",
+    [1, 3],
+    ids=["once", "multiple"],
+)
+def test_permanent_delete_retries_conflict(mock_drive, mocker, conflict_count):
+    sleep = mocker.patch("time.sleep")
+    item = {"name": "file", "id": "file-id", "mimeType": "text/plain"}
+    drive, requests = mock_drive(
+        listing(item),
+        *[error_response(409, "conflict") for _ in range(conflict_count)],
+        response({}),
+    )
+
+    fs = filesystem(drive, trash_only=False)
+    invalidate = mocker.spy(fs, "_invalidate_folder")
+    fs.rm_file("root/file")
+
+    mutation_methods = [request[1] for request in requests]
+    assert mutation_methods == ["GET"] + ["DELETE"] * (conflict_count + 1)
+    invalidate.assert_called_once()
+    assert sleep.call_count == conflict_count
+
+
+def test_permanent_delete_conflict_followed_by_not_found_succeeds(
+    mock_drive, mocker
+):
+    sleep = mocker.patch("time.sleep")
+    item = {"name": "file", "id": "file-id", "mimeType": "text/plain"}
+    drive, requests = mock_drive(
+        listing(item),
+        error_response(409, "conflict"),
+        error_response(404, "notFound"),
+    )
+
+    fs = filesystem(drive, trash_only=False)
+    invalidate = mocker.spy(fs, "_invalidate_folder")
+    fs.rm_file("root/file")
+
+    assert [request[1] for request in requests] == [
+        "GET",
+        "DELETE",
+        "DELETE",
+    ]
+    invalidate.assert_called_once()
+    sleep.assert_called_once()
+
+
+def test_first_permanent_delete_not_found_remains_an_error(mock_drive, mocker):
+    sleep = mocker.patch("time.sleep")
+    item = {"name": "file", "id": "file-id", "mimeType": "text/plain"}
+    drive, requests = mock_drive(
+        listing(item),
+        error_response(404, "notFound"),
+    )
+
+    fs = filesystem(drive, trash_only=False)
+    invalidate = mocker.spy(fs, "_invalidate_folder")
+    with pytest.raises(ApiRequestError) as error:
+        fs.rm_file("root/file")
+
+    assert error.value.error["code"] == 404
+    assert [request[1] for request in requests] == ["GET", "DELETE"]
+    invalidate.assert_not_called()
+    sleep.assert_not_called()
+
+
+def test_permanent_delete_does_not_retry_unrelated_conflict(
+    mock_drive, mocker
+):
+    sleep = mocker.patch("time.sleep")
+    item = {"name": "file", "id": "file-id", "mimeType": "text/plain"}
+    drive, requests = mock_drive(
+        listing(item),
+        error_response(409, "fileIdInUse"),
+    )
+
+    fs = filesystem(drive, trash_only=False)
+    invalidate = mocker.spy(fs, "_invalidate_folder")
+    with pytest.raises(ApiRequestError) as error:
+        fs.rm_file("root/file")
+
+    assert error.value.error["code"] == 409
+    assert error.value.GetField("reason") == "fileIdInUse"
+    assert [request[1] for request in requests] == ["GET", "DELETE"]
+    invalidate.assert_not_called()
+    sleep.assert_not_called()
+
+
+def test_permanent_delete_does_not_retry_bad_request(mock_drive, mocker):
+    sleep = mocker.patch("time.sleep")
+    item = {"name": "file", "id": "file-id", "mimeType": "text/plain"}
+    drive, requests = mock_drive(
+        listing(item),
+        error_response(400, "badRequest"),
+    )
+
+    fs = filesystem(drive, trash_only=False)
+    invalidate = mocker.spy(fs, "_invalidate_folder")
+    with pytest.raises(ApiRequestError) as error:
+        fs.rm_file("root/file")
+
+    assert error.value.error["code"] == 400
+    assert error.value.GetField("reason") == "badRequest"
+    assert [request[1] for request in requests] == ["GET", "DELETE"]
+    invalidate.assert_not_called()
+    sleep.assert_not_called()
+
+
+def test_trash_does_not_retry_conflict(mock_drive, mocker):
+    sleep = mocker.patch("time.sleep")
+    item = {"name": "file", "id": "file-id", "mimeType": "text/plain"}
+    drive, requests = mock_drive(
+        listing(item),
+        error_response(409, "conflict"),
+    )
+
+    fs = filesystem(drive, trash_only=True)
+    invalidate = mocker.spy(fs, "_invalidate_folder")
+    with pytest.raises(ApiRequestError) as error:
+        fs.rm_file("root/file")
+
+    assert error.value.error["code"] == 409
+    assert error.value.GetField("reason") == "conflict"
+    assert [request[1] for request in requests] == ["GET", "PATCH"]
+    invalidate.assert_not_called()
+    sleep.assert_not_called()
+
+
+def test_permanent_delete_keeps_retrying_server_errors(mock_drive, mocker):
+    sleep = mocker.patch("time.sleep")
+    item = {"name": "file", "id": "file-id", "mimeType": "text/plain"}
+    drive, requests = mock_drive(
+        listing(item),
+        error_response(503, "backendError"),
+        response({}),
+    )
+
+    fs = filesystem(drive, trash_only=False)
+    invalidate = mocker.spy(fs, "_invalidate_folder")
+    fs.rm_file("root/file")
+
+    assert [request[1] for request in requests] == ["GET", "DELETE", "DELETE"]
+    invalidate.assert_called_once()
+    sleep.assert_called_once()
+
+
+def test_permanent_delete_stops_after_sixteen_conflict_tries(
+    mock_drive, mocker
+):
+    sleep = mocker.patch("time.sleep")
+    item = {"name": "file", "id": "file-id", "mimeType": "text/plain"}
+    drive, requests = mock_drive(
+        listing(item),
+        *[error_response(409, "conflict")] * 16,
+    )
+
+    fs = filesystem(drive, trash_only=False)
+    invalidate = mocker.spy(fs, "_invalidate_folder")
+    with pytest.raises(ApiRequestError) as error:
+        fs.rm_file("root/file")
+
+    assert error.value.error["code"] == 409
+    assert error.value.GetField("reason") == "conflict"
+    assert [request[1] for request in requests] == ["GET"] + ["DELETE"] * 16
+    assert sleep.call_count == 15
+    invalidate.assert_not_called()
+
+
+def test_rmdir_retries_conflict_and_rechecks_emptiness(mock_drive, mocker):
+    sleep = mocker.patch("time.sleep")
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        listing(),
+        error_response(409, "conflict"),
+        listing(),
+        response({}),
+    )
+
+    fs = filesystem(drive, trash_only=False)
+    invalidate = mocker.spy(fs, "_invalidate_folder")
+    fs.rmdir("root/dir")
+
+    assert [request[1] for request in requests] == [
+        "GET",
+        "GET",
+        "DELETE",
+        "GET",
+        "DELETE",
+    ]
+    for check in (requests[1], requests[3]):
+        assert "'D' in parents" in query(check)["q"][0]
+        assert query(check)["pageSize"] == ["1"]
+    sleep.assert_called_once()
+    invalidate.assert_called_once_with("D", "root/dir", known_folder=True)
