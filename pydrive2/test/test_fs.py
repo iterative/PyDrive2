@@ -633,6 +633,23 @@ def test_get_file_after_a_recursive_get_looks_the_path_up_again(
     assert len(downloads(answered_requests)) == 1
 
 
+def test_recursive_copy_after_making_names_with_slashes_copies_what_a_lookup_finds(
+    fs_factory, base_remote_dir
+):
+    fs, base_item = fs_factory()
+    name = uuid.uuid4().hex
+    folder = add_item(fs.client, name, base_item["id"])
+    add_item(fs.client, "a.txt", folder, "a")
+    add_item(fs.client, "../escaped.txt", folder, "escaped")
+    add_item(fs.client, "c.txt", add_item(fs.client, "x/y", folder), "c")
+    source = f"{base_remote_dir}/{name}"
+    target = source + "-copy"
+
+    fs.copy(source, target, recursive=True)
+
+    assert fs.find(target) == [target + "/a.txt"]
+
+
 class RemoveBeforeTransfer(fsspec.Callback):
     """Remove a file through another filesystem just before its transfer."""
 
