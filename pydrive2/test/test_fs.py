@@ -706,7 +706,7 @@ def test_delete_after_drive_did_it_and_the_answer_was_lost_removes_the_file(
 
 @pytest.fixture
 def workspace_files(new_file, run_folder):
-    """The path of a Google Doc in the run folder, with a shortcut to it."""
+    """A Google Doc and a shortcut to it, by their path below root."""
     name = uuid.uuid4().hex
     document = new_file(
         {"name": name, "mimeType": "application/vnd.google-apps.document"}
@@ -721,14 +721,14 @@ def workspace_files(new_file, run_folder):
         }
     )
     pydrive_retry(shortcut.Upload)
-    return f"{TEST_GDRIVE_REPO_BUCKET}/{run_folder['name']}/{name}"
+    return f"{run_folder['name']}/{name}"
 
 
 def test_cp_file_copies_a_google_doc_which_drive_gives_its_own_id(
     fs, fs_factory, remote_dir, workspace_files
 ):
     fs.makedirs(remote_dir)
-    fs.cp_file(workspace_files, remote_dir + "/copy")
+    fs.cp_file(f"root/{workspace_files}", remote_dir + "/copy")
     assert items_below(fs_factory()[0], remote_dir) == ["copy"]
 
 
@@ -737,6 +737,6 @@ def test_cp_file_of_a_shortcut_after_the_answer_was_lost_leaves_one_copy(
 ):
     fs.makedirs(remote_dir)
     lost = lose_answers("POST", "/copy")
-    fs.cp_file(workspace_files + "-link", remote_dir + "/copy")
+    fs.cp_file(f"root/{workspace_files}-link", remote_dir + "/copy")
     assert len(lost) == 1
     assert items_below(fs_factory()[0], remote_dir) == ["copy"]
