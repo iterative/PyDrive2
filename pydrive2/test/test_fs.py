@@ -772,6 +772,8 @@ def assert_missing(fs, root):
     # Drive accepts new files in a trashed folder.
     with pytest.raises(FileNotFoundError):
         fs.pipe_file(f"{root}/c.txt", b"c")
+    with pytest.raises(FileNotFoundError):
+        fs.rm_file(root)
 
 
 def test_folder_id_root_trashed_by_another_client_is_missing_with_or_without_cache(
