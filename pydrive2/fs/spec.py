@@ -1016,17 +1016,19 @@ class GDriveFileSystem(AbstractFileSystem):
                 fresh=True, fields=f"driveId,trashed,{_INFO_FIELDS}"
             )
         elif base:
-            # The name lookup already returns what info() reports.
-            match, _ = self._lookup_path(base)
+            # The name lookup already returns everything info() reports.
+            with _translate_not_found(path):
+                match, _ = self._lookup_path(base)
             item_id = _select_item_id(path, match.ids)
-            name = posixpath.join(bucket, base)
+            name = posixpath.join(bucket, base).rstrip("/")
             if item_id in match.folders:
                 return _directory_entry(name + "/")
-            (item,) = (item for item in match.files if item.id == item_id)
+            item = next(item for item in match.files if item.id == item_id)
             return item.entry(name)
         else:
             with _translate_not_found(path):
-                gdrive_file = self.client.CreateFile({"id": bucket})
+                item_id = self._get_item_id(path)
+                gdrive_file = self.client.CreateFile({"id": item_id})
                 _gdrive_retry_repeatable(gdrive_file.FetchMetadata)(
                     fields=f"{_INFO_FIELDS},trashed"
                 )
