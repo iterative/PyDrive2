@@ -373,6 +373,9 @@ used it can fetch the metadata at the start of the method:</p>
 </div>
 <p>The <code class="docutils literal notranslate"><span class="pre">revoke_uri</span></code> client setting is no longer read. A settings file that
 still has it keeps working.</p>
+<p>The filesystem’s <code class="docutils literal notranslate"><span class="pre">find()</span></code> takes <code class="docutils literal notranslate"><span class="pre">maxdepth</span></code> as its second argument, as
+other fsspec filesystems do. Pass <code class="docutils literal notranslate"><span class="pre">detail</span></code> by keyword:
+<code class="docutils literal notranslate"><span class="pre">fs.find(path,</span> <span class="pre">detail=True)</span></code>. <code class="docutils literal notranslate"><span class="pre">fs.find(path,</span> <span class="pre">True)</span></code> raises <code class="docutils literal notranslate"><span class="pre">TypeError</span></code>.</p>
 </section>
 </section>
 
@@ -447,7 +450,7 @@ still has it keeps working.</p>
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=a0d9ab95"></script>
+</div><script src="../_static/documentation_options.js?v=34c354f1"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>
