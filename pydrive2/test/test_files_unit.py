@@ -22,6 +22,36 @@ from pydrive2.files import (
 from pydrive2.test.http_mock import error_response, query, response
 
 
+# The CI account opens the real link-shared file in test_file.py, and Drive
+# then serves it without the key, so only a mock shows the header is needed.
+@pytest.mark.parametrize(
+    "read",
+    [
+        lambda file: file.FetchMetadata(fields="id"),
+        lambda file: file.GetContentIOBuffer().read(),
+    ],
+    ids=["metadata", "download"],
+)
+@pytest.mark.parametrize(
+    ("metadata", "header"),
+    [
+        ({"id": "file", "resourceKey": "key"}, "file/key"),
+        ({"id": "file"}, None),
+    ],
+    ids=["with-key", "without-key"],
+)
+def test_request_for_a_file_carries_its_resource_key(
+    mock_drive, read, metadata, header
+):
+    body = b'{"id": "file"}'
+    drive, requests = mock_drive(
+        ({"status": "200", "content-length": str(len(body))}, body)
+    )
+    read(drive.CreateFile(metadata))
+    (request,) = requests
+    assert request[3].get("X-Goog-Drive-Resource-Keys") == header
+
+
 @pytest.mark.parametrize("kind", ["folder", "shortcut"])
 def test_get_content_of_non_downloadable_file(mock_drive, kind):
     drive, requests = mock_drive(
@@ -108,6 +138,22 @@ def test_upload_rejects_listed_file_without_id(mock_drive):
     with pytest.raises(FileNotUploadedError, match="Drive file ID"):
         file.Upload()
     assert [request[1] for request in requests] == ["GET"]
+
+
+def test_upload_after_an_in_place_edit_of_content_hints_sends_them(
+    mock_drive,
+):
+    # Drive never returns contentHints, so only the request can show this.
+    drive, requests = mock_drive(response({"id": "A"}), response({"id": "A"}))
+    file = drive.CreateFile({"contentHints": {"indexableText": "draft"}})
+    file.Upload()
+    file["contentHints"]["indexableText"] = "final"
+    file.Upload()
+    update = requests[-1]
+    assert update[1] == "PATCH"
+    assert json.loads(update[2]) == {
+        "contentHints": {"indexableText": "final"}
+    }
 
 
 def test_upload_updates_listed_file_with_id(mock_drive):
