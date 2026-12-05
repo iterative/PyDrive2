@@ -14,8 +14,14 @@ Live Drive tests
 
 The ``drive`` tests make real Google Drive requests, including creating,
 sharing, and deleting test files. Use a dedicated test account with the
-Drive API enabled. The filesystem tests create files under the account's
-``root`` and require write access and storage there.
+Drive API enabled and write access and storage in its ``root``.
+
+Each session creates one folder in ``root`` named ``pydrive2-test-``
+followed by random hex digits, and the tests create everything inside it.
+The session permanently deletes the folder when it ends. A cancelled
+session leaves its folder behind, so every session first permanently
+deletes the folders in ``root`` whose names start with ``pydrive2-test-``
+and that are more than a day old. Keep nothing of your own in such folders.
 
 For the noninteractive suite, set ``GDRIVE_USER_CREDENTIALS_DATA`` to the
 **contents of a service-account JSON key**. Some tests read this variable

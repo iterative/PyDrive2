@@ -2,18 +2,16 @@
 
 import pytest
 
-from pydrive2.drive import GoogleDrive
 from pydrive2.test.test_util import pydrive_retry
 
 pytestmark = pytest.mark.drive
 
 
 @pytest.fixture
-def file1(service_auth):
-    file = GoogleDrive(service_auth).CreateFile()
+def file1(new_file):
+    file = new_file()
     pydrive_retry(file.Upload)
-    yield file
-    pydrive_retry(file.Delete)
+    return file
 
 
 def test_UpdateMetadataNotInfinitelyNesting(file1):

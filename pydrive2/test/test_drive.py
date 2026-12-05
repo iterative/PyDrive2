@@ -2,12 +2,20 @@
 Drive account.
 """
 
+import uuid
+from datetime import UTC, datetime, timedelta
+
 import pytest
 from googleapiclient.errors import HttpError
 
 from pydrive2.drive import GoogleDrive
-from pydrive2.files import ApiRequestError
-from pydrive2.test.test_util import pydrive_retry
+from pydrive2.files import FOLDER_MIME_TYPE, ApiRequestError
+from pydrive2.test.test_util import (
+    RUN_FOLDER_PREFIX,
+    PyDriveRetriableError,
+    pydrive_retry,
+    remove_old_run_folders,
+)
 
 pytestmark = pytest.mark.drive
 
@@ -27,3 +35,36 @@ def test_get_about_with_a_field_drive_rejects_raises_api_request_error(
         drive.GetAbout(fields="noSuchField")
     assert error.value.error["code"] == 400
     assert isinstance(error.value.__cause__, HttpError)
+
+
+def test_sweep_after_a_two_day_old_run_folder_deletes_it_and_keeps_this_one(
+    service_auth, run_folder
+):
+    drive = GoogleDrive(service_auth)
+    two_days_ago = datetime.now(UTC) - timedelta(days=2)
+    old = drive.CreateFile(
+        {
+            "name": RUN_FOLDER_PREFIX + uuid.uuid4().hex,
+            "mimeType": FOLDER_MIME_TYPE,
+            "createdTime": f"{two_days_ago:%Y-%m-%dT%H:%M:%S}Z",
+        }
+    )
+    pydrive_retry(old.Upload)
+    pydrive_retry(old.FetchMetadata, fields="createdTime")
+    assert old["createdTime"].startswith(f"{two_days_ago:%Y-%m-%d}")
+
+    def sweep_until_gone():
+        remove_old_run_folders(drive)
+        try:
+            drive.CreateFile({"id": old["id"]}).FetchMetadata(fields="id")
+        except ApiRequestError as error:
+            if error.error["code"] == 404:
+                return
+            raise
+        # A new folder can take time to appear in searches.
+        raise PyDriveRetriableError("the sweep has not found the old folder")
+
+    pydrive_retry(sweep_until_gone)
+    kept = drive.CreateFile({"id": run_folder["id"]})
+    pydrive_retry(kept.FetchMetadata, fields="trashed")
+    assert not kept["trashed"]

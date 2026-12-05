@@ -2,8 +2,6 @@
 Equivalent to Files.list in Google Drive API.
 """
 
-from functools import partial
-
 import pytest
 
 from pydrive2.drive import GoogleDrive
@@ -36,13 +34,12 @@ def title():
 
 
 @pytest.fixture(scope="module")
-def file_list(request, service_auth, title):
+def file_list(service_auth, new_file, title):
     drive = GoogleDrive(service_auth)
     files = []
     for _ in range(10):
-        file = drive.CreateFile({"name": title})
+        file = new_file({"name": title})
         pydrive_retry(file.Upload)
-        request.addfinalizer(partial(pydrive_retry, file.Delete))
         files.append(file)
     ids_once_listed(drive, title, [file["id"] for file in files])
     return files
@@ -113,10 +110,10 @@ def test_get_list_with_page_size_returns_successive_pages(
 
 
 def test_get_list_returns_a_folder_with_the_files(
-    service_auth, title, file_list
+    service_auth, new_file, title, file_list
 ):
     drive = GoogleDrive(service_auth)
-    folder1 = drive.CreateFile(
+    folder1 = new_file(
         {
             "mimeType": "application/vnd.google-apps.folder",
             "name": title,
@@ -128,4 +125,5 @@ def test_get_list_returns_a_folder_with_the_files(
         listed = ids_once_listed(drive, title, expected)
         assert sorted(listed) == sorted(expected)
     finally:
+        # The other tests here expect only the files under this name.
         pydrive_retry(folder1.Delete)
