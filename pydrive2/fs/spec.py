@@ -1015,13 +1015,20 @@ class GDriveFileSystem(AbstractFileSystem):
             gdrive_file = self._get_root_metadata(
                 fresh=True, fields=f"driveId,trashed,{_INFO_FIELDS}"
             )
+        elif base:
+            # The name lookup already returns what info() reports.
+            match, _ = self._lookup_path(base)
+            item_id = _select_item_id(path, match.ids)
+            name = posixpath.join(bucket, base)
+            if item_id in match.folders:
+                return _directory_entry(name + "/")
+            (item,) = (item for item in match.files if item.id == item_id)
+            return item.entry(name)
         else:
             with _translate_not_found(path):
-                item_id = self._get_item_id(path)
-                gdrive_file = self.client.CreateFile({"id": item_id})
-                fields = _INFO_FIELDS if base else f"{_INFO_FIELDS},trashed"
+                gdrive_file = self.client.CreateFile({"id": bucket})
                 _gdrive_retry_repeatable(gdrive_file.FetchMetadata)(
-                    fields=fields
+                    fields=f"{_INFO_FIELDS},trashed"
                 )
         if not base and gdrive_file.get("trashed"):
             raise FileNotFoundError(
