@@ -2,6 +2,7 @@ import errno
 import gc
 import hashlib
 import io
+import ipaddress
 import json
 import multiprocessing
 import re
@@ -11,13 +12,19 @@ import sys
 import tempfile
 import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from http.client import IncompleteRead
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import pairwise
-from threading import Event
+from threading import Event, Thread
 from urllib.parse import urlsplit
 
 import certifi
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 from fsspec.callbacks import Callback
 from google.auth.exceptions import TransportError
 from google.oauth2 import service_account
@@ -27,6 +34,7 @@ from requests.exceptions import ChunkedEncodingError, ReadTimeout
 from requests.exceptions import ConnectionError as RequestsConnectionError
 from requests.exceptions import SSLError as RequestsSSLError
 
+from pydrive2.auth import GoogleAuth
 from pydrive2.files import ApiRequestError
 from pydrive2.fs import GDriveFileSystem
 from pydrive2.fs.spec import FOLDER_MIME_TYPE
@@ -3760,6 +3768,96 @@ def test_get_file_after_setting_a_ca_directory_checks_only_requests_with_it(
     filesystem(drive).get_file("root/note", tmp_path / "note")
     assert drive.auth.Get_Http_Object().http.ca_certs is None
     assert adapter.verified == [str(tmp_path)]
+
+
+class TokenHandler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers["content-length"]))
+        self.answer(b'{"access_token": "fresh", "expires_in": 3600}')
+
+    def do_GET(self):
+        self.answer(b"data")
+
+    def answer(self, body):
+        self.send_response(200)
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def tls_server(tmp_path):
+    """An HTTPS server on 127.0.0.1 and a PEM file with its certificate."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
+    now = datetime.now(UTC)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=5))
+        .not_valid_after(now + timedelta(hours=1))
+        .add_extension(
+            x509.SubjectAlternativeName(
+                [x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]
+            ),
+            critical=False,
+        )
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), True)
+        .add_extension(
+            x509.SubjectKeyIdentifier.from_public_key(key.public_key()), False
+        )
+        .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_public_key(
+                key.public_key()
+            ),
+            False,
+        )
+        .sign(key, hashes.SHA256())
+    )
+    pem = tmp_path / "server.pem"
+    pem.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+    key_file = tmp_path / "server.key"
+    key_file.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(pem, key_file)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), TokenHandler)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    Thread(target=server.serve_forever, daemon=True).start()
+    yield f"https://127.0.0.1:{server.server_port}", str(pem)
+    server.shutdown()
+    server.server_close()
+
+
+def test_token_refresh_after_setting_both_ca_bundles_checks_with_the_first(
+    ca_environment, tls_server, tmp_path
+):
+    url, pem = tls_server
+    shutil.copyfile(certifi.where(), tmp_path / "other.pem")
+    ca_environment.setenv("HTTPLIB2_CA_CERTS", pem)
+    ca_environment.setenv("REQUESTS_CA_BUNDLE", str(tmp_path / "other.pem"))
+    auth = GoogleAuth(settings_file=None)
+    auth.credentials = Credentials(
+        None,
+        refresh_token="refresh",
+        token_uri=f"{url}/token",
+        client_id="client",
+        client_secret="secret",
+    )
+    session = auth._download_session()
+    assert session.get(f"{url}/file", verify=pem).content == b"data"
+    assert auth.credentials.token == "fresh"
 
 
 def test_info_repeats_a_metadata_read_that_timed_out(mock_drive, mocker):
