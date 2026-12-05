@@ -158,6 +158,14 @@ class _Download:
     shortcut: bool = False
 
 
+@dataclass(slots=True)
+class _GetCall:
+    """One get() call, which names local files after remote ones."""
+
+    recursive: bool
+    written: set[str] = field(default_factory=set)
+
+
 def _download_of(path, item_id, mime_type, target_id=None, target_type=None):
     shortcut = mime_type == _SHORTCUT_MIME_TYPE
     if shortcut:
@@ -670,7 +678,7 @@ class GDriveFileSystem(AbstractFileSystem):
         self._dirs = DirectoryCache(self.root)
         self._mount_lock = threading.RLock()
         self._root_lock = threading.RLock()
-        # Set while get() runs, which names local files from remote ones.
+        # The get() call running in this thread, if any.
         self._get_call = threading.local()
         self._root_metadata: dict = {}
         self._creation_locks: WeakValueDictionary = WeakValueDictionary()
@@ -1481,43 +1489,45 @@ class GDriveFileSystem(AbstractFileSystem):
         .pptx and .svg files. When the local name comes from the remote
         name, it gets that extension. A recursive copy follows shortcuts to
         files and skips what Drive has no download for, such as a Google
-        Form or a shortcut to a folder.
+        Form or a shortcut to a folder. When two items get the same local
+        name, the first one is kept and the other is skipped with a warning.
         """
-        self._get_call.recursive = recursive
+        outer = getattr(self._get_call, "current", None)
+        self._get_call.current = _GetCall(recursive)
         try:
             return super().get(rpath, lpath, recursive=recursive, **kwargs)
         finally:
-            del self._get_call.recursive
+            self._get_call.current = outer
 
     def get_file(self, rpath, lpath, callback=None, block_size=None, **kwargs):
-        recursive = getattr(self._get_call, "recursive", None)
-        named_from_remote = recursive is not None
-        skip_unreadable = bool(recursive)
+        call = getattr(self._get_call, "current", None)
         try:
             with _translate_not_found(rpath):
                 self._get_readable_file(
-                    rpath,
-                    os.fspath(lpath),
-                    callback,
-                    block_size,
-                    named_from_remote,
+                    rpath, os.fspath(lpath), callback, block_size, call
                 )
         except FileNotDownloadableError as exc:
-            if not skip_unreadable:
+            if not (call and call.recursive):
                 raise
             logger.warning("Skipping %s: %s", rpath, exc)
 
-    def _get_readable_file(
-        self, rpath, lpath, callback, block_size, named_from_remote
-    ):
+    def _get_readable_file(self, rpath, lpath, callback, block_size, call):
         try:
             download = self._readable(rpath)
         except IsADirectoryError:
             os.makedirs(lpath, exist_ok=True)
             return
-        remote_name = posixpath.basename(rpath.rstrip("/"))
-        if named_from_remote and os.path.basename(lpath) == remote_name:
-            lpath += download.extension
+        if call is not None:
+            remote_name = posixpath.basename(rpath.rstrip("/"))
+            if os.path.basename(lpath) == remote_name:
+                lpath += download.extension
+            # A Doc named "a" and a file named "a.docx" share a local name.
+            if lpath in call.written:
+                logger.warning(
+                    "Skipping %s: another item was saved as %s", rpath, lpath
+                )
+                return
+            call.written.add(lpath)
         parent = os.path.dirname(lpath)
         if parent:
             os.makedirs(parent, exist_ok=True)

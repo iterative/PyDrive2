@@ -107,6 +107,10 @@ given:
 
     fs.get("root/reports/summary", "local/notes")  # writes local/notes
 
+If two items get the same local name, such as a Doc named ``summary`` and
+a file named ``summary.docx``, ``get()`` keeps the first and skips the
+other with a warning.
+
 Forms, Sites, Maps and other Google types have no export. A recursive
 ``get()`` skips them and logs a warning. Reading one by its path raises
 :class:`~pydrive2.files.FileNotDownloadableError`.
