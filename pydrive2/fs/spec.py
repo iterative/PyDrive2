@@ -355,7 +355,13 @@ def _is_connection_failure(exc):
     )
 
 
-def _gdrive_retry(func, *, connection_failures=False, server_errors=True):
+def _gdrive_retry(
+    func,
+    *,
+    connection_failures=False,
+    server_errors=True,
+    conflict_errors=False,
+):
     def should_retry(exc):
         if not isinstance(exc, ApiRequestError):
             return False
@@ -363,6 +369,13 @@ def _gdrive_retry(func, *, connection_failures=False, server_errors=True):
         error_code = exc.error.get("code", 0)
         result = False
         if error_code == 429 or (server_errors and 500 <= error_code < 600):
+            result = True
+
+        if (
+            conflict_errors
+            and error_code == 409
+            and exc.GetField("reason") == "conflict"
+        ):
             result = True
 
         if error_code == 403:
@@ -395,9 +408,13 @@ def _gdrive_retry(func, *, connection_failures=False, server_errors=True):
     return retrying
 
 
-def _gdrive_retry_repeatable(func):
+def _gdrive_retry_repeatable(func, *, conflict_errors=False):
     """Retry timeouts and lost connections for operations safe to repeat."""
-    return _gdrive_retry(func, connection_failures=True)
+    return _gdrive_retry(
+        func,
+        connection_failures=True,
+        conflict_errors=conflict_errors,
+    )
 
 
 def _made_by_an_earlier_attempt(exc):
@@ -1511,9 +1528,10 @@ class GDriveFileSystem(AbstractFileSystem):
     def _gdrive_delete_file(self, item_id, *, empty_directory=None):
         attempts = count()
         with _unwrap_not_retried():
-            _gdrive_retry_repeatable(self._gdrive_delete_once)(
-                item_id, empty_directory, attempts
-            )
+            _gdrive_retry_repeatable(
+                self._gdrive_delete_once,
+                conflict_errors=not self._trash_only,
+            )(item_id, empty_directory, attempts)
 
     def _gdrive_delete_once(self, item_id, empty_directory, attempts):
         # it does not create a file on the remote
