@@ -7,7 +7,8 @@ import secrets
 import tracemalloc
 import uuid
 from concurrent import futures
-from io import StringIO
+from io import BytesIO, StringIO
+from itertools import count
 from urllib.parse import parse_qsl, urlsplit
 
 import fsspec
@@ -1108,12 +1109,13 @@ class CutBody:
 def streamed(service_auth, monkeypatch):
     """Send this thread's streamed downloads to Drive and record their ranges.
 
-    With cut_after, the first body breaks off after that many bytes.
+    With cut_after, the first body breaks off after that many bytes, and
+    before_resume runs before the second request is sent.
     """
 
     sessions = []
 
-    def install(cut_after=None):
+    def install(cut_after=None, before_resume=None):
         session = AuthorizedSession(service_auth.credentials)
         sessions.append(session)
         adapter = session.get_adapter("https://")
@@ -1121,8 +1123,11 @@ def streamed(service_auth, monkeypatch):
         ranges = []
 
         def record(request, **kwargs):
+            media = "alt=media" in request.url
+            if media and len(ranges) == 1 and before_resume is not None:
+                before_resume()
             response = send(request, **kwargs)
-            if "alt=media" in request.url:
+            if media:
                 if cut_after is not None and not ranges:
                     response.raw = CutBody(response.raw, cut_after)
                 ranges.append(request.headers.get("range"))
@@ -1163,6 +1168,49 @@ def test_read_after_a_dropped_connection_resumes_at_the_next_byte(
     with fs.open(path, "rb", block_size=256 * 1024) as stream:
         assert stream.read() == data
     assert ranges == [None, f"bytes={300 * 1024}-"]
+
+
+def test_get_file_after_a_dropped_connection_resumes_and_matches_the_md5(
+    fs, two_mib_file, streamed, tmp_path
+):
+    path, data = two_mib_file
+    ranges = streamed(cut_after=300 * 1024)
+    fs.get_file(path, tmp_path / "copy", block_size=256 * 1024)
+    assert (tmp_path / "copy").read_bytes() == data
+    assert ranges == [None, f"bytes={300 * 1024}-"]
+
+
+def test_get_file_after_a_same_size_overwrite_in_a_break_raises_and_removes_it(
+    service_auth, fs_factory, base_remote_dir, streamed, tmp_path
+):
+    fs, base = fs_factory()
+    file = GoogleDrive(service_auth).CreateFile(
+        {"name": uuid.uuid4().hex, "parents": [base["id"]]}
+    )
+    file.content = BytesIO(os.urandom(1024 * 1024))
+    pydrive_retry(file.Upload)
+
+    def overwrite():
+        file.content = BytesIO(os.urandom(1024 * 1024))
+        pydrive_retry(file.Upload)
+
+    ranges = streamed(cut_after=300 * 1024, before_resume=overwrite)
+    target = tmp_path / "copy"
+    with pytest.raises(OSError, match="changed or was corrupted") as error:
+        fs.get_file(
+            f"{base_remote_dir}/{file['name']}", target, block_size=256 * 1024
+        )
+    assert error.value.errno == errno.EIO
+    assert ranges == [None, f"bytes={300 * 1024}-"]
+    assert not target.exists()
+
+
+def test_get_file_of_a_google_doc_writes_its_export_unchecked(
+    fs, workspace_files, tmp_path
+):
+    path = "root/" + workspace_files
+    fs.get_file(path, tmp_path / "doc")
+    assert (tmp_path / "doc").read_bytes() == fs.cat_file(path)
 
 
 def traced_peak(call):

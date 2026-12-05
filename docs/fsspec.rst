@@ -117,8 +117,18 @@ a rate limit. Every request is also repeated, up to three times, after a
 timeout or a lost connection. A download, or a read from a file opened with
 ``open()``, resumes at the first byte it has not returned yet. If the file
 now has another size, or Drive starts a Google Workspace export over, the
-read raises ``OSError``. Drive sends no version with a download, so a file
-overwritten with one of the same size during the break is not detected.
+read raises ``OSError``.
+
+Drive sends no version with a download, so a resumed read cannot tell that
+the file was overwritten with one of the same size. As rclone does,
+``fs.get_file()`` checks every download instead: it compares the size and
+MD5 of the bytes it wrote with the ones the path lookup returned, without
+another request. If they differ, the file changed or was corrupted during
+the download: ``get_file()`` removes the local file and raises ``OSError``
+with ``errno.EIO``. It does not download the file again. A Google
+Workspace file has no checksum, and a filesystem opened at a file ID makes
+no lookup, so neither download is checked. A file read with ``open()`` is
+not checked either, as in ``rclone mount``.
 
 A write may have reached Drive before the connection failed, so the
 filesystem makes it safe to send again:
