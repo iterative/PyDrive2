@@ -53,6 +53,11 @@ def tree_folder(number):
     return f"sub_{number:02d}"
 
 
+def tree_content(number):
+    """The folder's own name, so a file listed under another folder shows."""
+    return tree_folder(number).encode()
+
+
 def _children(drive, parent_id, name):
     query = f"'{parent_id}' in parents and name='{name}' and trashed=false"
     return pydrive_retry(drive.ListFile({"q": query}).GetList)
@@ -77,7 +82,7 @@ def ready_folder_id(auth):
     fs = GDriveFileSystem(folder_id, auth, skip_instance_cache=True)
     try:
         marker = json.loads(fs.cat_file(f"{folder_id}/{MARKER}"))
-    except FileNotFoundError:
+    except (FileNotFoundError, ValueError):
         return None
     return folder_id if marker == SHAPE else None
 
@@ -130,8 +135,8 @@ def build(auth):
     for number in range(TREE_FOLDERS):
         # The first file in a folder also creates the folder.
         throttle.wait(writes=2)
-        name = tree_folder(number)
-        fs.pipe_file(f"{folder_id}/tree/{name}/{TREE_FILE}", name.encode())
+        path = f"{folder_id}/tree/{tree_folder(number)}/{TREE_FILE}"
+        fs.pipe_file(path, tree_content(number))
 
     _wait_until_listed(fs, folder_id)
     fs.pipe_file(f"{folder_id}/{MARKER}", json.dumps(SHAPE).encode())

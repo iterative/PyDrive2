@@ -1,4 +1,5 @@
 import errno
+import hashlib
 import json
 import os
 import posixpath
@@ -1018,12 +1019,16 @@ def test_find_after_building_51_folders_lists_their_children_in_two_queries(
     fs = GDriveFileSystem(
         big_listing_root, service_auth, skip_instance_cache=True
     )
-    found = fs.find(big_listing_root + "/tree")
-    assert found == [
+    found = fs.find(big_listing_root + "/tree", detail=True)
+    # A file listed under the wrong folder keeps its own folder's checksum.
+    checksums = {path: entry["checksum"] for path, entry in found.items()}
+    assert checksums == {
         f"{big_listing_root}/tree/{big_listing.tree_folder(n)}/"
-        f"{big_listing.TREE_FILE}"
+        f"{big_listing.TREE_FILE}": hashlib.md5(
+            big_listing.tree_content(n)
+        ).hexdigest()
         for n in range(big_listing.TREE_FOLDERS)
-    ]
+    }
     # The tree folder is asked about alone, its 51 children 50 and 1 at a time.
     parents = [
         query.count(" in parents")
