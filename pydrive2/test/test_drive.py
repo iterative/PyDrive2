@@ -50,7 +50,7 @@ def test_sweep_after_a_two_day_old_run_folder_deletes_it_and_keeps_this_one(
         }
     )
     pydrive_retry(old.Upload)
-    pydrive_retry(old.FetchMetadata, fields="createdTime")
+    # Drive answers the upload with the createdTime it stored.
     assert old["createdTime"].startswith(f"{two_days_ago:%Y-%m-%d}")
 
     def sweep_until_gone():
