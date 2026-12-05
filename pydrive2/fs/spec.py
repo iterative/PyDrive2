@@ -1498,10 +1498,7 @@ class GDriveFileSystem(AbstractFileSystem):
             )
 
     def rm_file(self, path):
-        _, base = self._split_mounted_path(path)
-        match, _ = self._lookup_path(base)
-        item_id = _select_item_id(path, match.ids)
-        known_folder = item_id in match.folders
+        item_id, known_folder = self._lookup_item(path)
         self._gdrive_delete_file(item_id)
         self._invalidate_folder(item_id, path, known_folder=known_folder)
 
