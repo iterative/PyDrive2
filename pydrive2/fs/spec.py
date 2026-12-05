@@ -1394,24 +1394,33 @@ class GDriveFileSystem(AbstractFileSystem):
                 os.makedirs(parent, exist_ok=True)
             # Workspace files and files opened by ID come without a checksum.
             checked = listed is not None and listed.checksum is not None
-            written, digest = self._gdrive_get_file(
-                item_id,
-                lpath,
-                callback=callback,
-                block_size=block_size,
-                hash_content=checked,
-            )
-        # As rclone does, check the size and MD5 and remove a failed copy.
-        if checked and (written, digest) != (listed.size, listed.checksum):
-            with suppress(OSError):
-                os.remove(lpath)
-            raise OSError(
-                errno.EIO,
-                "The file changed or was corrupted during the download: "
-                f"Drive listed {listed.size} bytes with MD5 {listed.checksum}, "
-                f"and {written} bytes with MD5 {digest} arrived",
-                rpath,
-            )
+            try:
+                written, digest = self._gdrive_get_file(
+                    item_id,
+                    lpath,
+                    callback=callback,
+                    block_size=block_size,
+                    hash_content=checked,
+                )
+                # As rclone does, compare the size and MD5 with the listing.
+                if checked and (written, digest) != (
+                    listed.size,
+                    listed.checksum,
+                ):
+                    raise OSError(
+                        errno.EIO,
+                        "The file changed or was corrupted during the "
+                        f"download: Drive listed {listed.size} bytes with "
+                        f"MD5 {listed.checksum}, and {written} bytes with "
+                        f"MD5 {digest} arrived",
+                        rpath,
+                    )
+            except OSError as error:
+                # As rclone does, remove the copy of a file that changed.
+                if error.errno == errno.EIO:
+                    with suppress(OSError):
+                        os.remove(lpath)
+                raise
 
     def _gdrive_get_file(
         self,

@@ -1180,8 +1180,11 @@ def test_get_file_after_a_dropped_connection_resumes_and_matches_the_md5(
     assert ranges == [None, f"bytes={300 * 1024}-"]
 
 
-def test_get_file_after_a_same_size_overwrite_in_a_break_raises_and_removes_it(
-    service_auth, fs_factory, base_remote_dir, streamed, tmp_path
+@pytest.mark.parametrize(
+    "new_size", [1024 * 1024, 1024 * 1024 + 1], ids=["same-size", "new-size"]
+)
+def test_get_file_after_an_overwrite_in_a_break_raises_and_removes_the_copy(
+    service_auth, fs_factory, base_remote_dir, streamed, tmp_path, new_size
 ):
     fs, base = fs_factory()
     file = GoogleDrive(service_auth).CreateFile(
@@ -1191,12 +1194,12 @@ def test_get_file_after_a_same_size_overwrite_in_a_break_raises_and_removes_it(
     pydrive_retry(file.Upload)
 
     def overwrite():
-        file.content = BytesIO(os.urandom(1024 * 1024))
+        file.content = BytesIO(os.urandom(new_size))
         pydrive_retry(file.Upload)
 
     ranges = streamed(cut_after=300 * 1024, before_resume=overwrite)
     target = tmp_path / "copy"
-    with pytest.raises(OSError, match="changed or was corrupted") as error:
+    with pytest.raises(OSError, match="changed") as error:
         fs.get_file(
             f"{base_remote_dir}/{file['name']}", target, block_size=256 * 1024
         )
