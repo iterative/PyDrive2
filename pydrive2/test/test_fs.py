@@ -3,6 +3,7 @@ import gzip
 import os
 import posixpath
 import secrets
+import tracemalloc
 import uuid
 from concurrent import futures
 from io import StringIO
@@ -11,7 +12,9 @@ from urllib.parse import parse_qsl, urlsplit
 
 import fsspec
 import pytest
+from google.auth.transport.requests import AuthorizedSession
 from googleapiclient.http import HttpRequest
+from urllib3.exceptions import ProtocolError
 
 from pydrive2.drive import GoogleDrive
 from pydrive2.fs import GDriveFileSystem
@@ -869,19 +872,90 @@ def test_head_of_a_deleted_file_id_raises_file_not_found_error(
         GDriveFileSystem(file["id"], service_auth).head(file["id"], 1)
 
 
+class CutBody:
+    """A response body whose connection drops after some bytes."""
+
+    def __init__(self, raw, size):
+        self.raw = raw
+        self.left = size
+
+    def stream(self, amt, decode_content=None):
+        while self.left and (data := self.raw.read(min(amt, self.left))):
+            self.left -= len(data)
+            yield data
+        raise ProtocolError("Connection broken: the test cut it")
+
+    def __getattr__(self, name):
+        return getattr(self.raw, name)
+
+
+@pytest.fixture
+def streamed(service_auth, monkeypatch):
+    """Send this thread's streamed downloads to Drive and record their ranges.
+
+    With cut_after, the first body breaks off after that many bytes.
+    """
+
+    def install(cut_after=None):
+        session = AuthorizedSession(service_auth.credentials)
+        adapter = session.get_adapter("https://")
+        send = adapter.send
+        ranges = []
+
+        def record(request, **kwargs):
+            response = send(request, **kwargs)
+            if "alt=media" in request.url:
+                if cut_after is not None and not ranges:
+                    response.raw = CutBody(response.raw, cut_after)
+                ranges.append(request.headers.get("range"))
+            return response
+
+        monkeypatch.setattr(adapter, "send", record)
+        monkeypatch.setattr(
+            service_auth.thread_local, "session", session, raising=False
+        )
+        return ranges
+
+    return install
+
+
 @pytest.mark.parametrize(
-    ("block_size", "asked"),
-    [
-        (None, 4 * 1024 * 1024),
-        ("default", 4 * 1024 * 1024),
-        (512 * 1024, 512 * 1024),
-    ],
+    "block_size",
+    [None, "default", 512 * 1024],
     ids=["none", "default", "512KiB"],
 )
-def test_open_reads_one_block_per_request(
-    fs, two_mib_file, downloads, block_size, asked
+def test_reads_after_open_stream_the_file_in_one_request(
+    fs, two_mib_file, streamed, block_size
 ):
     path, data = two_mib_file
+    ranges = streamed()
     with fs.open(path, "rb", block_size=block_size) as stream:
-        assert stream.read(10) == data[:10]
-    assert downloads == [(f"bytes=0-{asked - 1}", min(asked, len(data)))]
+        pieces = iter(lambda: stream.read(100 * 1024), b"")
+        assert b"".join(pieces) == data
+    assert ranges == [None]
+
+
+def test_read_after_a_dropped_connection_resumes_at_the_next_byte(
+    fs, two_mib_file, streamed
+):
+    path, data = two_mib_file
+    ranges = streamed(cut_after=300 * 1024)
+    with fs.open(path, "rb", block_size=256 * 1024) as stream:
+        assert stream.read() == data
+    assert ranges == [None, f"bytes={300 * 1024}-"]
+
+
+def test_get_file_streams_one_request_holding_under_half_the_file(
+    fs, two_mib_file, streamed, tmp_path
+):
+    path, data = two_mib_file
+    ranges = streamed()
+    tracemalloc.start()
+    try:
+        fs.get_file(path, tmp_path / "copy", block_size=64 * 1024)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert (tmp_path / "copy").read_bytes() == data
+    assert ranges == [None]
+    assert peak < len(data) // 2, peak

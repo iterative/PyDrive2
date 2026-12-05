@@ -14,6 +14,7 @@ import httplib2
 from cryptography.hazmat.primitives.serialization import pkcs12
 from google.auth.crypt import RSASigner
 from google.auth.exceptions import RefreshError as GoogleRefreshError
+from google.auth.transport.requests import AuthorizedSession
 from google.oauth2 import credentials as user_credentials
 from google.oauth2 import service_account
 from google_auth_httplib2 import AuthorizedHttp, Request
@@ -827,3 +828,15 @@ class GoogleAuth(ApiAttributeMixin):
         :rtype: httplib2.Http
         """
         return AuthorizedHttp(self.credentials, http=self._build_http())
+
+    def _download_session(self):
+        """This thread's requests session, which can stream a download."""
+        session = getattr(self.thread_local, "session", None)
+        # As with the thread's HTTP object, a new login gets a new session.
+        if session is None or (
+            isinstance(session, AuthorizedSession)
+            and session.credentials is not self.credentials
+        ):
+            session = AuthorizedSession(self.credentials)
+            self.thread_local.session = session
+        return session

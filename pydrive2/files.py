@@ -3,7 +3,10 @@ import io
 import json
 import mimetypes
 import os
+import re
+from typing import TYPE_CHECKING
 
+import httplib2
 from googleapiclient import errors
 from googleapiclient.http import (
     DEFAULT_CHUNK_SIZE,
@@ -18,6 +21,9 @@ from .apiattr import (
     ApiResourceList,
 )
 from .auth import LoadAuth
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
 DEFAULT_FILE_FIELDS = (
@@ -281,6 +287,106 @@ class MediaIoReadable:
         return self.size
 
 
+def _http_error(response, uri):
+    """The error the Google client raises for this answer."""
+    with response:
+        content = response.content
+    resp = httplib2.Response(
+        {**response.headers, "status": str(response.status_code)}
+    )
+    resp.reason = response.reason
+    return errors.HttpError(resp, content, uri=uri)
+
+
+def _range_answer(response):
+    """The first byte and the total size in a 206 answer, else None."""
+    if response.status_code != 206:
+        return None
+    match = re.fullmatch(
+        r"bytes (\d+)-\d+/(\d+)", response.headers.get("content-range", "")
+    )
+    return (int(match[1]), int(match[2])) if match else None
+
+
+class _MediaStream:
+    """Media read in pieces from one streaming response.
+
+    After a failed read, the next read asks Drive for the rest, starting at
+    the first byte not returned yet.
+    """
+
+    def __init__(self, session, request, chunksize, timeout):
+        headers = {
+            key: value
+            for key, value in request.headers.items()
+            if key.lower() != "accept-encoding"
+        }
+        # Bytes as Drive stores them keep a resumed range at the right offset.
+        headers["accept-encoding"] = "identity"
+        self._session = session
+        self._uri = request.uri
+        self._headers = headers
+        self._chunksize = chunksize
+        self._timeout = timeout
+        self._response = None
+        self.size = None
+        self.progress = 0
+        self.done = False
+        self._pieces: Iterator[bytes] | None = self._open()
+
+    def _open(self):
+        headers = dict(self._headers)
+        if self.progress:
+            headers["range"] = f"bytes={self.progress}-"
+        response = self._session.get(
+            self._uri, headers=headers, stream=True, timeout=self._timeout
+        )
+        if response.status_code not in (200, 206):
+            raise ApiRequestError(_http_error(response, self._uri))
+        if self.progress:
+            if _range_answer(response) != (self.progress, self.size):
+                response.close()
+                raise OSError(
+                    "Drive cannot continue this download from byte "
+                    f"{self.progress}; it changed or must start over"
+                )
+        else:
+            length = response.headers.get("content-length")
+            self.size = int(length) if length else None
+        self._response = response
+        return response.iter_content(self._chunksize)
+
+    def read(self):
+        """Return the next piece of up to chunksize bytes, or None at the end."""
+        if self.done:
+            return None
+        if self._pieces is None:
+            self._pieces = self._open()
+        try:
+            piece = next(self._pieces, None)
+            if piece is None and self.progress < (self.size or 0):
+                raise ConnectionError(
+                    f"The download ended after {self.progress} of "
+                    f"{self.size} bytes"
+                )
+        except Exception:
+            # A broken response cannot go on, so the next read opens another.
+            self.close()
+            raise
+        if piece is None:
+            self.close()
+            self.done = True
+            return None
+        self.progress += len(piece)
+        return piece
+
+    def close(self):
+        """Release the connection."""
+        if self._response is not None:
+            self._response.close()
+        self._response = self._pieces = None
+
+
 class GoogleDriveFile(ApiAttributeMixin, ApiResource):
     """Google Drive File instance.
 
@@ -497,6 +603,28 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
                 chunksize=chunksize,
             )
 
+        return self._OpenMedia(open_stream, mimetype, acknowledge_abuse)
+
+    @LoadAuth
+    def _GetContentStream(self, chunksize, acknowledge_abuse=False):
+        """Stream the content, or a text export of a Workspace file.
+
+        Unlike GetContentIOBuffer, which sends a request per chunk, one
+        response carries the whole content and each read returns a piece.
+        """
+
+        def open_stream(request, content_type):
+            return _MediaStream(
+                self.auth._download_session(),
+                self._AddResourceKeyHeaders(request),
+                chunksize,
+                self.auth.http_timeout,
+            )
+
+        return self._OpenMedia(open_stream, None, acknowledge_abuse)
+
+    def _OpenMedia(self, open_stream, mimetype, acknowledge_abuse):
+        """Open the content, or an export if Drive cannot download it."""
         file_id = self._FileId()
         files = self.auth.service.files()
         source_type = self._SourceMimeType()
