@@ -229,6 +229,13 @@ def _select_item_id(path, ids):
     raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
 
 
+def _remember_id(ids, path, item_id, is_folder):
+    """Keep the lowest ID at a path, as a lookup of the path would."""
+    known = ids.get(path)
+    if known is None or item_id < known[0]:
+        ids[path] = (item_id, is_folder)
+
+
 class GDriveAuthError(AuthError):
     pass
 
@@ -608,6 +615,7 @@ class GDriveFileSystem(AbstractFileSystem):
         self._root_lock = threading.RLock()
         self._root_metadata: dict = {}
         self._creation_locks: WeakValueDictionary = WeakValueDictionary()
+        self._listed = threading.local()
         self._forget_new_ids()
 
         if not google_auth:
@@ -869,7 +877,12 @@ class GDriveFileSystem(AbstractFileSystem):
 
     def _lookup_item(self, path):
         """Return the ID at a path and whether it is a folder."""
-        _, base = self._split_mounted_path(path)
+        root, base = self._split_mounted_path(path)
+        listed = getattr(self._listed, "ids", None)
+        if listed and base:
+            known = listed.get(posixpath.join(root, base).rstrip("/"))
+            if known is not None:
+                return known
         match, _ = self._lookup_path(base)
         item_id = _select_item_id(path, match.ids)
         if base or self.root in _ROOT_ALIASES:
@@ -1165,6 +1178,10 @@ class GDriveFileSystem(AbstractFileSystem):
         resolver = self._resolver()
         match = resolver.resolve(base, folders_only=not (withdirs and detail))
         start = posixpath.join(root, base).rstrip("/")
+        listed = getattr(self._listed, "ids", None)
+        if listed is not None and base and match:
+            item_id = min(match.ids)
+            _remember_id(listed, start, item_id, item_id in match.folders)
         check_empty_root = False
         if not base and root not in _ROOT_ALIASES:
             if self._root_metadata.get("mimeType") == FOLDER_MIME_TYPE:
@@ -1196,11 +1213,13 @@ class GDriveFileSystem(AbstractFileSystem):
                 check_empty_root = False
             preferred = _preferred_ids(children, withdirs) if detail else {}
             for item in _drain(children):
+                name = posixpath.join(parent, item.name)
+                if listed is not None:
+                    _remember_id(listed, name, item.id, item.is_folder)
                 if item.is_folder and not withdirs:
                     continue
                 if preferred and item.id != preferred.get(item.name, item.id):
                     continue
-                name = posixpath.join(parent, item.name)
                 contents.append(item.entry(name, detail))
 
         if check_empty_root:
@@ -1214,6 +1233,26 @@ class GDriveFileSystem(AbstractFileSystem):
             return {entry["name"]: entry for entry in _drain(contents)}
         contents.sort()
         return contents
+
+    @contextmanager
+    def _remember_listed_ids(self):
+        """Keep the IDs that listings return on this thread until the end."""
+        outer = getattr(self._listed, "ids", None)
+        self._listed.ids = {} if outer is None else outer
+        try:
+            yield
+        finally:
+            self._listed.ids = outer
+
+    def get(self, *args, **kwargs):
+        # Each listed file is downloaded by its listed ID, without a lookup.
+        with self._remember_listed_ids():
+            return super().get(*args, **kwargs)
+
+    def copy(self, *args, **kwargs):
+        # Each listed file is copied by its listed ID, without a lookup.
+        with self._remember_listed_ids():
+            return super().copy(*args, **kwargs)
 
     def upload_fobj(self, stream, rpath, callback=None, **kwargs):
         parent, name = self._split_file_path(rpath)
@@ -1254,7 +1293,8 @@ class GDriveFileSystem(AbstractFileSystem):
             return
         parent, name = self._split_file_path(rpath)
         parent_id = self._get_item_id(parent, create=True)
-        self._gdrive_copy_file(source_id, parent_id, name)
+        with _translate_not_found(lpath):
+            self._gdrive_copy_file(source_id, parent_id, name)
         self._dirs.file_added(parent_id, name)
 
     def _gdrive_copy_file(self, source_id, parent_id, name):
