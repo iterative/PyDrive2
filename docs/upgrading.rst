@@ -74,6 +74,20 @@ Filesystem listings and path lookups read Drive metadata pages directly.
 If your application intercepts requests through ``GoogleDrive.ListFile()``,
 use the HTTP transport to observe those filesystem requests.
 
+Google files in the filesystem
+------------------------------
+
+The :doc:`fsspec filesystem <fsspec>` exports Docs, Sheets, Slides and
+Drawings as ``.docx``, ``.xlsx``, ``.pptx`` and ``.svg``, as Drive's web
+app and rclone do. PyDrive2 1.x exported them as plain text, which Drive
+offers only for Docs and Slides. ``get()`` adds the extension to local
+names that it takes from Drive. A recursive ``get()`` follows shortcuts
+to files and skips Forms and shortcuts to folders with a warning. See
+:ref:`fsspec-google-files`.
+
+The core API is unchanged. To read a Doc's text, call
+``GetContentString(mimetype="text/plain")`` on the file.
+
 Drive API fields and requests
 -----------------------------
 

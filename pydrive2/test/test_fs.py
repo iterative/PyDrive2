@@ -13,6 +13,7 @@ import pytest
 from googleapiclient.http import HttpRequest
 
 from pydrive2.drive import GoogleDrive
+from pydrive2.files import FileNotDownloadableError
 from pydrive2.fs import GDriveFileSystem
 from pydrive2.test.test_util import (
     GDRIVE_USER_CREDENTIALS_DATA,
@@ -747,3 +748,70 @@ def test_cp_file_of_a_shortcut_after_the_answer_was_lost_leaves_one_copy(
     fs.cp_file(f"root/{workspace_files}-link", remote_dir + "/copy")
     assert len(lost) == 1
     assert items_below(fs_factory()[0], remote_dir) == ["copy"]
+
+
+@pytest.fixture
+def google_files(fs, remote_dir):
+    """A folder of Google files, a plain file and two shortcuts."""
+    fs.pipe_file(remote_dir + "/data.txt", b"data")
+    name = posixpath.basename(remote_dir)
+    (folder,) = fs.client.ListFile({"q": f"name = '{name}'"}).GetList()
+
+    def create(name, kind, **metadata):
+        item = fs.client.CreateFile(
+            {
+                "name": name,
+                "mimeType": f"application/vnd.google-apps.{kind}",
+                "parents": [folder["id"]],
+                **metadata,
+            }
+        )
+        pydrive_retry(item.Upload)
+        return item
+
+    document = create("doc", "document")
+    create("sheet", "spreadsheet")
+    create("slides", "presentation")
+    create("drawing", "drawing")
+    create("form", "form")
+    create(
+        "doc-link", "shortcut", shortcutDetails={"targetId": document["id"]}
+    )
+    # The shortcut points at the folder it is in.
+    create(
+        "folder-link", "shortcut", shortcutDetails={"targetId": folder["id"]}
+    )
+    return remote_dir
+
+
+def test_recursive_get_after_google_files_writes_office_files_and_skips_the_rest(
+    fs, tmp_path, google_files, caplog
+):
+    target = tmp_path / "target"
+    fs.get(google_files, str(target), recursive=True)
+    office = ["doc-link.docx", "doc.docx", "sheet.xlsx", "slides.pptx"]
+    assert sorted(os.listdir(target)) == sorted(
+        [*office, "data.txt", "drawing.svg"]
+    )
+    assert {name: (target / name).read_bytes()[:2] for name in office} == (
+        dict.fromkeys(office, b"PK")
+    )
+    assert b"<svg" in (target / "drawing.svg").read_bytes()
+    assert (target / "data.txt").read_bytes() == b"data"
+    skipped = [m for m in caplog.messages if m.startswith("Skipping ")]
+    assert sorted(m.split(":")[0] for m in skipped) == [
+        f"Skipping {google_files}/folder-link",
+        f"Skipping {google_files}/form",
+    ]
+
+
+def test_cat_file_after_a_google_doc_returns_docx_bytes(fs, workspace_files):
+    assert fs.cat_file(f"root/{workspace_files}")[:2] == b"PK"
+
+
+@pytest.mark.parametrize("name", ["form", "folder-link"])
+def test_cat_file_after_an_item_with_no_download_raises(
+    fs, google_files, name
+):
+    with pytest.raises(FileNotDownloadableError):
+        fs.cat_file(f"{google_files}/{name}")
