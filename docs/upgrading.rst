@@ -133,6 +133,14 @@ request, like every other call. It used to let
 See :doc:`filemanagement` for a Workspace import example and Google's
 `Drive v2 to v3 reference`_ for the full API mapping.
 
+File objects
+------------
+
+A :class:`~pydrive2.files.GoogleDriveFile` no longer accepts attributes of
+your own: ``file.note = "x"`` raises ``AttributeError``. This keeps each
+listed file about 30% smaller. Keep such values in a dictionary keyed by the
+file ID. Metadata fields such as ``file["name"]`` work as before.
+
 Removed names
 -------------
 
