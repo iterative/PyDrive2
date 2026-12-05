@@ -2,6 +2,9 @@
 Equivalent to Files.list in Google Drive API.
 """
 
+import json
+from functools import partial
+
 import pytest
 
 from pydrive2.drive import GoogleDrive
@@ -127,3 +130,33 @@ def test_get_list_returns_a_folder_with_the_files(
     finally:
         # The other tests here expect only the files under this name.
         pydrive_retry(folder1.Delete)
+
+
+def test_upload_after_editing_a_listed_file_sends_only_the_edited_field(
+    request, service_auth, monkeypatch
+):
+    drive = GoogleDrive(service_auth)
+    name = test_util.CreateRandomFileName()
+    created = drive.CreateFile({"name": name, "description": "before"})
+    pydrive_retry(created.Upload)
+    request.addfinalizer(partial(pydrive_retry, created.Delete))
+    ids_once_listed(drive, name, [created["id"]])
+    query = f"name = '{name}' and trashed = false"
+    (listed,) = pydrive_retry(drive.ListFile({"q": query}).GetList)
+    listed["description"] = "after"
+    http = service_auth.thread_local.http
+    send = http.request
+    bodies = []
+
+    def record(uri, method="GET", body=None, headers=None, **kwargs):
+        if method == "PATCH":
+            bodies.append(json.loads(body))
+        return send(uri, method, body=body, headers=headers, **kwargs)
+
+    monkeypatch.setattr(http, "request", record)
+    pydrive_retry(listed.Upload)
+    monkeypatch.undo()
+    assert bodies[-1] == {"description": "after"}
+    fetched = drive.CreateFile({"id": created["id"]})
+    pydrive_retry(fetched.FetchMetadata)
+    assert (fetched["name"], fetched["description"]) == (name, "after")
