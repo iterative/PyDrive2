@@ -1111,8 +1111,11 @@ def streamed(service_auth, monkeypatch):
     With cut_after, the first body breaks off after that many bytes.
     """
 
+    sessions = []
+
     def install(cut_after=None):
         session = AuthorizedSession(service_auth.credentials)
+        sessions.append(session)
         adapter = session.get_adapter("https://")
         send = adapter.send
         ranges = []
@@ -1131,7 +1134,9 @@ def streamed(service_auth, monkeypatch):
         )
         return ranges
 
-    return install
+    yield install
+    for session in sessions:
+        session.close()
 
 
 @pytest.mark.parametrize(
@@ -1160,20 +1165,34 @@ def test_read_after_a_dropped_connection_resumes_at_the_next_byte(
     assert ranges == [None, f"bytes={300 * 1024}-"]
 
 
-def test_get_file_streams_one_request_holding_under_half_the_file(
-    fs, two_mib_file, streamed, tmp_path
-):
-    path, data = two_mib_file
-    ranges = streamed()
+def traced_peak(call):
+    """The most Python memory, in bytes, that the call held at once."""
     tracemalloc.start()
     try:
-        fs.get_file(path, tmp_path / "copy", block_size=64 * 1024)
-        _, peak = tracemalloc.get_traced_memory()
+        call()
+        return tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
+
+
+def test_get_file_of_2_mib_after_1_byte_holds_under_512_kib_more(
+    fs, two_mib_file, streamed, remote_dir, tmp_path
+):
+    path, data = two_mib_file
+    fs.pipe_file(remote_dir + "/byte", b"x")
+    ranges = streamed()
+    small = traced_peak(
+        lambda: fs.get_file(
+            remote_dir + "/byte", tmp_path / "byte", block_size=64 * 1024
+        )
+    )
+    large = traced_peak(
+        lambda: fs.get_file(path, tmp_path / "copy", block_size=64 * 1024)
+    )
     assert (tmp_path / "copy").read_bytes() == data
-    assert ranges == [None]
-    assert peak < len(data) // 2, peak
+    assert ranges == [None, None]
+    # The Google client builds about 1 MiB of method docs for any download.
+    assert large - small < 512 * 1024, (small, large)
 
 
 @pytest.mark.parametrize(
