@@ -114,7 +114,9 @@ Failed requests
 The filesystem repeats a request that Drive answers with a server error or
 a rate limit. Every request is also repeated, up to three times, after a
 timeout or a lost connection. A download, or a read from a file opened with
-``open()``, resumes at the chunk that failed.
+``open()``, resumes at the first byte it has not returned yet. If Drive
+cannot continue from there, because the file changed or because it
+restarts a Google Workspace export, the read raises ``OSError``.
 
 A write may have reached Drive before the connection failed, so the
 filesystem makes it safe to send again:
@@ -255,15 +257,18 @@ repeated lookups. After an external move or deletion, use
 When listing a single Drive folder, ``ls()`` returns entries in page order.
 A file renamed during pagination can appear under both names.
 
-A file opened for reading downloads ``fs.blocksize`` bytes (4 MiB by
-default) per request. Pass a positive ``block_size`` to ``fs.open()`` to
-set another request size in bytes. A program that reads large files from
-start to end makes fewer requests with a larger size, such as 64 MiB.
+A file opened for reading, and ``fs.get_file()``, download the whole file
+with one request, as rclone does, and take ``fs.blocksize`` bytes (4 MiB
+by default) from the connection at a time. Pass a positive ``block_size``
+to ``fs.open()`` or ``fs.get_file()`` to take another number of bytes at a
+time. A download holds about two blocks in memory, whatever the size of
+the file. Closing a file before its end closes the connection.
 ``fs.head()``, ``fs.tail()`` and ``fs.cat_file(path, start, end)``
-download only the bytes they return, with three exceptions. A negative
-``end`` downloads from ``start`` to the end of the file. A read with
-``compression`` downloads blocks from the beginning of the file. Drive
-exports a Google Workspace file whole. A writer buffers data locally, using a
+download only the bytes they return, with three exceptions. On a
+filesystem opened at a file ID, a negative ``end`` downloads from
+``start`` to the end of the file. A read with ``compression`` downloads
+blocks from the beginning of the file. Drive exports a Google Workspace
+file whole. A writer buffers data locally, using a
 temporary file for larger uploads. Calling ``flush()`` flushes the
 local buffer. Closing the writer uploads the file to Drive and reports any
 upload error.
