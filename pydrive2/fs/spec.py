@@ -1456,7 +1456,8 @@ class GDriveFileSystem(AbstractFileSystem):
             item_id, size = self._file_for_range(path, need_size)
             if need_size and size is None:
                 return super().cat_file(path, **kwargs)[start:end]
-            if need_size:
+            # The size from a path lookup makes any range exact.
+            if size is not None:
                 first, last, _ = slice(first, last).indices(size)
             # Bounds on the same side of the file are empty if out of order.
             same_side = last is not None and (first < 0) == (last < 0)
