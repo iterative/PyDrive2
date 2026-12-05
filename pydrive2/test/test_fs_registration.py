@@ -213,7 +213,10 @@ def test_file_id_errors(mock_drive, tmp_path, method, status, reason):
 def test_trashed_file_id_is_absent_from_metadata(mock_drive):
     trashed = {"mimeType": "text/plain", "trashed": True}
     drive, requests = mock_drive(
-        response({"trashed": True}), response(trashed), response(trashed)
+        response({"mimeType": "text/plain"}),
+        response({"trashed": True}),
+        response(trashed),
+        response(trashed),
     )
     fs, path = fsspec.core.url_to_fs("gdrive://FiLe", google_auth=drive.auth)
     fs.rm_file(path)
@@ -221,7 +224,7 @@ def test_trashed_file_id_is_absent_from_metadata(mock_drive):
     with pytest.raises(FileNotFoundError) as error:
         fs.info(path)
     assert error.value.filename == path
-    trash, *metadata = requests
+    _, trash, *metadata = requests
     assert trash[1] == "PATCH"
     assert json.loads(trash[2]) == {"trashed": True}
     assert all(
