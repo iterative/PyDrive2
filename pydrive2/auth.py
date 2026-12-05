@@ -5,7 +5,7 @@ import os
 import threading
 import webbrowser
 from contextlib import suppress
-from functools import wraps
+from functools import partial, wraps
 from inspect import signature
 from pathlib import Path
 from typing import ClassVar
@@ -861,11 +861,13 @@ class GoogleAuth(ApiAttributeMixin):
             if bundle is None:
                 session = AuthorizedSession(self.credentials)
             else:
-                # Token refreshes from this session check the bundle too.
-                refresh = requests.Session()
-                refresh.verify = bundle
+                # Named in each refresh, the bundle is not replaced by
+                # REQUESTS_CA_BUNDLE.
+                refresh = partial(
+                    SessionRequest(requests.Session()), verify=bundle
+                )
                 session = AuthorizedSession(
-                    self.credentials, auth_request=SessionRequest(refresh)
+                    self.credentials, auth_request=refresh
                 )
                 session.verify = bundle
             self.thread_local.session = session
