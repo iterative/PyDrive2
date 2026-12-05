@@ -13,6 +13,7 @@ import pytest
 from googleapiclient.http import HttpRequest
 
 from pydrive2.drive import GoogleDrive
+from pydrive2.files import FOLDER_MIME_TYPE
 from pydrive2.fs import GDriveFileSystem
 from pydrive2.test.test_util import (
     GDRIVE_USER_CREDENTIALS_DATA,
@@ -522,6 +523,151 @@ def test_recursive_get_downloads_a_folder_addressed_by_its_id(
     by_id.get(item["id"], str(target), recursive=True)
 
     assert (target / "a.txt").read_bytes() == b"a"
+
+
+def add_item(drive, name, parent, content=None):
+    """Create a file with this content, or a folder, as another client can."""
+    metadata = {"name": name, "parents": [parent]}
+    if content is None:
+        metadata["mimeType"] = FOLDER_MIME_TYPE
+    item = drive.CreateFile(metadata)
+    if content is not None:
+        item.SetContentString(content)
+    pydrive_retry(item.Upload)
+    return item["id"]
+
+
+@pytest.fixture(scope="module")
+def listed_tree(fs_factory, base_remote_dir):
+    """A folder with a file, a subfolder and two files of one name."""
+    fs, base_item = fs_factory()
+    name = uuid.uuid4().hex
+    folder = add_item(fs.client, name, base_item["id"])
+    add_item(fs.client, "a.txt", folder, "a")
+    add_item(fs.client, "b.txt", add_item(fs.client, "nested", folder), "b")
+    add_item(fs.client, "same.txt", folder, "first")
+    add_item(fs.client, "same.txt", folder, "second")
+    return f"{base_remote_dir}/{name}"
+
+
+@pytest.fixture
+def answered_requests(service_auth, monkeypatch):
+    """The method and URL of every request of this thread that Drive did.
+
+    A request that Drive refused, for example with a rate limit, and that
+    the filesystem then repeated, counts once.
+    """
+    http = service_auth.Get_Http_Object()
+    send = http.request
+    answered = []
+
+    def request(uri, method="GET", **kwargs):
+        response, content = send(uri, method, **kwargs)
+        if response.status < 400:
+            answered.append((method, uri))
+        return response, content
+
+    monkeypatch.setattr(http, "request", request)
+    monkeypatch.setattr(service_auth.thread_local, "http", http, raising=False)
+    return answered
+
+
+def downloads(requests):
+    return [
+        uri
+        for _, uri in requests
+        if dict(parse_qsl(urlsplit(uri).query)).get("alt") == "media"
+    ]
+
+
+def test_recursive_get_after_making_a_tree_sends_only_its_listing_and_downloads(
+    fs_factory, listed_tree, tmp_path, answered_requests
+):
+    target = tmp_path / "target"
+    lister, _ = fs_factory()
+    lister.find(listed_tree, withdirs=True)
+    listing = len(answered_requests)
+    answered_requests.clear()
+
+    getter, _ = fs_factory()
+    getter.get(listed_tree, str(target), recursive=True)
+
+    assert len(downloads(answered_requests)) == 3
+    assert len(answered_requests) == listing + 3
+    assert (target / "a.txt").read_bytes() == b"a"
+    assert (target / "nested" / "b.txt").read_bytes() == b"b"
+    same = getter.cat_file(listed_tree + "/same.txt")
+    assert (target / "same.txt").read_bytes() == same
+
+
+def test_recursive_copy_after_making_a_tree_searches_for_no_file_name(
+    fs, listed_tree, answered_requests
+):
+    target = listed_tree + "-copy"
+
+    fs.copy(listed_tree, target, recursive=True)
+
+    queries = [
+        dict(parse_qsl(urlsplit(uri).query)).get("q", "")
+        for _, uri in answered_requests
+    ]
+    names = ("'a.txt'", "'b.txt'", "'same.txt'")
+    assert [q for q in queries if any(name in q for name in names)] == []
+    paths = [urlsplit(uri).path for _, uri in answered_requests]
+    assert len([path for path in paths if path.endswith("/copy")]) == 3
+    assert fs.cat_file(target + "/a.txt") == b"a"
+    assert fs.cat_file(target + "/nested/b.txt") == b"b"
+    same = fs.cat_file(listed_tree + "/same.txt")
+    assert fs.cat_file(target + "/same.txt") == same
+
+
+def test_get_file_after_a_recursive_get_looks_the_path_up_again(
+    fs, listed_tree, tmp_path, answered_requests
+):
+    fs.get(listed_tree, str(tmp_path / "target"), recursive=True)
+    answered_requests.clear()
+
+    fs.get_file(listed_tree + "/a.txt", str(tmp_path / "again.txt"))
+
+    assert len(answered_requests) == 2
+    assert len(downloads(answered_requests)) == 1
+
+
+class RemoveBeforeTransfer(fsspec.Callback):
+    """Remove a file through another filesystem just before its transfer."""
+
+    def __init__(self, path, other):
+        super().__init__()
+        self.path = path
+        self.other = other
+
+    def branched(self, path_1, path_2, **kwargs):
+        if path_1 == self.path:
+            self.other.rm_file(path_1)
+        return fsspec.Callback()
+
+
+def test_recursive_get_after_another_client_deletes_a_listed_file_raises(
+    fs_factory, base_remote_dir, tmp_path
+):
+    fs, base_item = fs_factory()
+    name = uuid.uuid4().hex
+    add_item(
+        fs.client, "a.txt", add_item(fs.client, name, base_item["id"]), "a"
+    )
+    source = f"{base_remote_dir}/{name}"
+    other = GDriveFileSystem(
+        base_remote_dir,
+        fs.client.auth,
+        trash_only=False,
+        skip_instance_cache=True,
+    )
+    removal = RemoveBeforeTransfer(source + "/a.txt", other)
+
+    with pytest.raises(FileNotFoundError):
+        fs.get(
+            source, str(tmp_path / "target"), recursive=True, callback=removal
+        )
 
 
 def test_get_file_callback(fs, tmpdir, remote_dir):
