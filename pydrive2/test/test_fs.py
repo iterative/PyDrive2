@@ -779,7 +779,7 @@ def test_head_downloads_only_the_bytes_asked_for(fs, two_mib_file, downloads):
 def test_tail_downloads_only_the_bytes_asked_for(fs, two_mib_file, downloads):
     path, data = two_mib_file
     assert fs.tail(path, 10) == data[-10:]
-    assert downloads == [("bytes=-10", 10)]
+    assert downloads == [("bytes=2097142-2097151", 10)]
 
 
 @pytest.mark.parametrize("size", [0, -5])
@@ -959,3 +959,33 @@ def test_get_file_streams_one_request_holding_under_half_the_file(
     assert (tmp_path / "copy").read_bytes() == data
     assert ranges == [None]
     assert peak < len(data) // 2, peak
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "first", "last"),
+    [
+        (0, -10, 0, 2 * 1024 * 1024 - 11),
+        (-10, -5, 2 * 1024 * 1024 - 10, 2 * 1024 * 1024 - 6),
+    ],
+    ids=["start-to-before-the-end", "from-the-end"],
+)
+def test_cat_file_of_a_range_to_before_the_end_downloads_only_its_bytes(
+    fs, two_mib_file, downloads, start, end, first, last
+):
+    path, data = two_mib_file
+    assert fs.cat_file(path, start, end) == data[start:end]
+    assert downloads == [(f"bytes={first}-{last}", last - first + 1)]
+
+
+def test_cat_file_to_before_the_end_after_opening_a_file_id_reads_to_the_end(
+    service_auth, fs_factory, downloads
+):
+    _, base = fs_factory()
+    file = GoogleDrive(service_auth).CreateFile(
+        {"name": uuid.uuid4().hex, "parents": [base["id"]]}
+    )
+    file.SetContentString("0123456789abcdef")
+    pydrive_retry(file.Upload)
+    fs = GDriveFileSystem(file["id"], service_auth)
+    assert fs.cat_file(file["id"], 2, -3) == b"23456789abc"
+    assert downloads == [("bytes=2-", 14)]
