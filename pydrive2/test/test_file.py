@@ -16,7 +16,11 @@ from googleapiclient import errors
 
 from pydrive2.auth import GoogleAuth
 from pydrive2.drive import GoogleDrive
-from pydrive2.files import ApiRequestError
+from pydrive2.files import (
+    SHORTCUT_MIME_TYPE,
+    ApiRequestError,
+    FileNotDownloadableError,
+)
 from pydrive2.test import test_util
 from pydrive2.test.test_util import (
     create_file,
@@ -982,6 +986,61 @@ def test_Gfile_Conversion_Add_Remove_BOM(uploaded_document):
     )
     buffer_no_bom = "".join(iter(buffer_no_bom))
     assert content_no_bom == buffer_no_bom
+
+
+@pytest.fixture
+def uploaded_sheet(service_auth, delete_after_test):
+    file = GoogleDrive(service_auth).CreateFile(
+        {"mimeType": "application/vnd.google-apps.spreadsheet"}
+    )
+    file.SetContentString("a,b\n1,2\n")
+    pydrive_retry(file.Upload, media_mime_type="text/csv")
+    delete_after_test(file)
+    return file
+
+
+def test_content_string_by_id_of_a_sheet_as_text_raises_file_not_downloadable(
+    service_auth, uploaded_sheet
+):
+    file = GoogleDrive(service_auth).CreateFile({"id": uploaded_sheet["id"]})
+    with pytest.raises(FileNotDownloadableError, match="text/csv"):
+        file.GetContentString()
+
+
+def test_content_string_by_id_of_a_sheet_as_csv_is_its_table(
+    service_auth, uploaded_sheet
+):
+    file = GoogleDrive(service_auth).CreateFile({"id": uploaded_sheet["id"]})
+    content = file.GetContentString(mimetype="text/csv")
+    assert content.splitlines() == ["a,b", "1,2"]
+
+
+def test_content_string_by_id_of_a_shortcut_raises_file_not_downloadable(
+    service_auth, delete_after_test, uploaded_document
+):
+    document, _ = uploaded_document
+    drive = GoogleDrive(service_auth)
+    shortcut = drive.CreateFile(
+        {
+            "mimeType": SHORTCUT_MIME_TYPE,
+            "shortcutDetails": {"targetId": document["id"]},
+        }
+    )
+    pydrive_retry(shortcut.Upload)
+    delete_after_test(shortcut)
+    file = drive.CreateFile({"id": shortcut["id"]})
+    with pytest.raises(FileNotDownloadableError, match="shortcuts"):
+        file.GetContentString()
+
+
+def test_content_file_by_id_of_a_google_doc_exports_pdf(
+    service_auth, uploaded_document, tmp_path
+):
+    document, _ = uploaded_document
+    file = GoogleDrive(service_auth).CreateFile({"id": document["id"]})
+    path = tmp_path / "doc.pdf"
+    file.GetContentFile(str(path), mimetype="application/pdf")
+    assert path.read_bytes().startswith(b"%PDF")
 
 
 # Setup for concurrent upload testing.
