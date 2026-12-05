@@ -1773,13 +1773,21 @@ def test_mv_of_a_file_onto_its_own_path_changes_nothing(mock_drive):
     assert [r[1] for r in requests] == ["GET", "GET"]
 
 
-def test_cp_file_of_a_file_onto_its_own_known_path_changes_nothing(
-    mock_drive,
+@pytest.mark.parametrize(
+    "parents", [["root"], ["root", "other"]], ids=["one", "two"]
+)
+def test_cp_file_of_a_file_onto_its_own_path_changes_nothing(
+    mock_drive, parents
 ):
-    file = {"id": "A", "name": "file", "mimeType": "text/plain"}
-    drive, requests = mock_drive(listing(file), listing(file))
+    file = {
+        "id": "A",
+        "name": "file",
+        "mimeType": "text/plain",
+        "parents": parents,
+    }
+    drive, requests = mock_drive(listing(file))
     filesystem(drive).cp_file("root/file", "root/file")
-    assert [r[1] for r in requests] == ["GET", "GET"]
+    assert [r[1] for r in requests] == ["GET"]
 
 
 def test_move_directory_to_implicit_root(mock_drive):
