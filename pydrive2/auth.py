@@ -23,6 +23,7 @@ from google_auth_httplib2 import AuthorizedHttp, Request
 from google_auth_oauthlib.flow import InstalledAppFlow, WSGITimeoutError
 from googleapiclient.discovery import build
 from oauthlib.oauth2 import AccessDeniedError, OAuth2Error
+from requests.adapters import HTTPAdapter
 
 from ._credentials import (
     CredentialStore,
@@ -861,13 +862,16 @@ class GoogleAuth(ApiAttributeMixin):
             if bundle is None:
                 session = AuthorizedSession(self.credentials)
             else:
+                # As in google-auth's default, a refresh retries a connection.
+                refresh = requests.Session()
+                refresh.mount("https://", HTTPAdapter(max_retries=3))
                 # Named in each refresh, the bundle is not replaced by
                 # REQUESTS_CA_BUNDLE.
-                refresh = partial(
-                    SessionRequest(requests.Session()), verify=bundle
-                )
                 session = AuthorizedSession(
-                    self.credentials, auth_request=refresh
+                    self.credentials,
+                    auth_request=partial(
+                        SessionRequest(refresh), verify=bundle
+                    ),
                 )
                 session.verify = bundle
             self.thread_local.session = session
