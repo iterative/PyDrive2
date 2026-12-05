@@ -35,6 +35,25 @@ When set, the environment key takes precedence over the service key path.
 
     python -m pytest -m "drive and not manual"
 
+Big-listing folder
+^^^^^^^^^^^^^^^^^^
+
+Two filesystem tests read a permanent folder, ``root/pydrive2-ci-fixtures/big-v1``,
+which no test writes to. Its ``flat`` folder holds 1,001 files, more than one
+listing page, and its ``tree`` folder holds 51 subfolders, more than one query
+asks about. Building it takes about 1,100 writes, so it is built once per account
+rather than in every run.
+
+If the tests report it missing or incomplete, rebuild it with the same
+credentials. A complete folder is kept, and an incomplete one is replaced.
+
+.. code-block:: sh
+
+    python -m pydrive2.test.big_listing
+
+CI has no local copy of the key, so to rebuild the CI account's folder, run
+this command in a one-off job of the ``Tests`` workflow.
+
 Manual OAuth tests
 ------------------
 
