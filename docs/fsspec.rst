@@ -91,6 +91,23 @@ path. Threads that write one path through the same filesystem instance take
 turns. Other instances and other clients do not wait, so two of them can
 still create two files with the same name.
 
+``cp_file()`` and ``mv()`` onto an existing file replace it, as rclone
+does. Drive cannot copy or move onto a file, so the old file is moved to
+the trash afterwards, or deleted with ``trash_only=False``:
+
+- ``cp_file()`` replaces a file that the filesystem knows at the path, by
+  the same rule as writes, and looks the path up once more before removing
+  it. The copy is a new file with its own ID, so the old file's sharing and
+  links do not carry over.
+- ``mv()`` already looks the path up, so it replaces any file there. It
+  moves the source first, so a failed move leaves the target as it was. The
+  moved file keeps its ID. A folder at the path keeps its meaning: the
+  source moves into it.
+
+If several files share the target path, the one that reads return is
+replaced and the others stay. Copying or moving a file onto itself changes
+nothing.
+
 Listings
 --------
 

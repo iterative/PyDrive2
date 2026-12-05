@@ -74,7 +74,10 @@ client or an earlier process wrote. Invalidating a file or its parent folder
 forgets that file. Writing to it again can then create a duplicate.
 Writing to the path of a known folder
 raises ``IsADirectoryError``, and to the path of a known Google Docs file
-or shortcut ``PermissionError``. See :ref:`fsspec-writing-files`.
+or shortcut ``PermissionError``. ``cp_file()`` onto a known file and
+``mv()`` onto any file now replace it, moving the old file to the trash;
+``mv()`` used to raise ``NotADirectoryError``. See
+:ref:`fsspec-writing-files`.
 
 The :doc:`fsspec filesystem <fsspec>` now caches folders returned by
 ``ls()``. For a known named folder, ``exists()``, ``isdir()``, and ``info()``
