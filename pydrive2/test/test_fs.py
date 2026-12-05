@@ -734,3 +734,54 @@ def test_cp_file_of_a_shortcut_after_the_answer_was_lost_leaves_one_copy(
     fs.cp_file(f"root/{workspace_files}-link", remote_dir + "/copy")
     assert len(lost) == 1
     assert items_below(fs_factory()[0], remote_dir) == ["copy"]
+
+
+@pytest.fixture
+def folder_with_a_file(service_auth, fs_factory, request):
+    drive = GoogleDrive(service_auth)
+    base_id = fs_factory()[1]["id"]
+    folder = drive.CreateFile(
+        {
+            "name": uuid.uuid4().hex,
+            "mimeType": "application/vnd.google-apps.folder",
+            "parents": [base_id],
+        }
+    )
+    pydrive_retry(folder.Upload)
+    request.addfinalizer(lambda: pydrive_retry(folder.Delete))
+    file = drive.CreateFile({"name": "a.txt", "parents": [folder["id"]]})
+    file.SetContentString("a")
+    pydrive_retry(file.Upload)
+    return folder["id"]
+
+
+def assert_missing(fs, root):
+    child = f"{root}/a.txt"
+    for path in (root, child):
+        with pytest.raises(FileNotFoundError):
+            fs.ls(path)
+        with pytest.raises(FileNotFoundError):
+            fs.info(path)
+        assert not fs.exists(path)
+    with pytest.raises(FileNotFoundError):
+        fs.cat_file(child)
+    # As for any missing path, find() and walk() return nothing.
+    assert fs.find(root) == []
+    assert fs.find(child) == []
+    assert list(fs.walk(root)) == []
+
+
+def test_folder_id_root_trashed_by_another_client_is_missing_with_or_without_cache(
+    service_auth, folder_with_a_file
+):
+    root = folder_with_a_file
+    cached = GDriveFileSystem(root, service_auth, skip_instance_cache=True)
+    assert cached.ls(root) == [f"{root}/a.txt"]
+
+    pydrive_retry(GoogleDrive(service_auth).CreateFile({"id": root}).Trash)
+
+    # The filesystem learns of changes by other clients when told to.
+    cached.invalidate_cache()
+    assert_missing(cached, root)
+    new = GDriveFileSystem(root, service_auth, skip_instance_cache=True)
+    assert_missing(new, root)
