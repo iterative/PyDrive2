@@ -2978,18 +2978,123 @@ def test_upload_progress_goes_up_to_the_file_size(
     assert (progress.size, progress.value) == (size, size)
 
 
-def test_recursive_get_makes_one_lookup_and_one_download_per_file(
+def test_recursive_get_makes_one_download_per_file_and_no_lookup(
     mock_drive, tmp_path
 ):
     drive, requests = mock_drive(
         listing(folder("source", "S")),
         listing(TEXT_FILE),
-        listing(TEXT_FILE),
         DOWNLOAD,
     )
     filesystem(drive).get("root/source", str(tmp_path / "out"), recursive=True)
     assert (tmp_path / "out" / "a.txt").read_bytes() == b"data"
-    assert len(requests) == 4
+    assert len(requests) == 3
+
+
+def test_recursive_get_after_listing_a_name_with_a_slash_looks_it_up(
+    mock_drive, tmp_path
+):
+    slashed = dict(TEXT_FILE, name="a/b.txt", id="E")
+    drive, requests = mock_drive(
+        listing(folder("source", "S")),
+        listing(slashed),
+        listing(),
+    )
+    with pytest.raises(FileNotFoundError):
+        filesystem(drive).get(
+            "root/source", str(tmp_path / "out"), recursive=True
+        )
+    assert "name='a'" in query(requests[-1])["q"][0]
+
+
+def test_cp_file_after_the_source_is_deleted_raises_file_not_found(mock_drive):
+    drive, requests = mock_drive(
+        listing(TEXT_FILE),
+        error_response(404, "notFound"),
+        error_response(404, "notFound"),
+    )
+    with pytest.raises(FileNotFoundError):
+        filesystem(drive).cp_file("root/a.txt", "root/b.txt")
+    copy, check = (urlsplit(uri).path for uri, *_ in requests[-2:])
+    assert (copy, check) == ("/drive/v3/files/A/copy", "/drive/v3/files/A")
+
+
+def test_cp_file_after_the_destination_folder_is_deleted_raises_drive_error(
+    mock_drive,
+):
+    drive, requests = mock_drive(
+        listing(TEXT_FILE),
+        error_response(404, "notFound"),
+        response({"id": "A"}),
+    )
+    with pytest.raises(ApiRequestError) as error:
+        filesystem(drive).cp_file("root/a.txt", "root/b.txt")
+    assert not isinstance(error.value, FileNotFoundError)
+    assert error.value.error["code"] == 404
+    assert urlsplit(requests[-1][0]).path == "/drive/v3/files/A"
+
+
+def test_recursive_copy_after_a_listed_file_is_deleted_copies_the_rest(
+    mock_drive,
+):
+    second = dict(TEXT_FILE, name="b.txt", id="B")
+    drive, requests = mock_drive(
+        listing(folder("source", "S")),
+        listing(TEXT_FILE, second),
+        response({"mimeType": FOLDER_MIME_TYPE}),
+        error_response(404, "notFound"),
+        error_response(404, "notFound"),
+        response({"id": "copy"}),
+    )
+    filesystem(drive).copy("root/source/", "root", recursive=True)
+    paths = [urlsplit(uri).path for uri, *_ in requests[-3:]]
+    assert paths == [
+        "/drive/v3/files/A/copy",
+        "/drive/v3/files/A",
+        "/drive/v3/files/B/copy",
+    ]
+
+
+class GetAgainBeforeTransfer(Callback):
+    """Start another recursive get of the same folder before one file."""
+
+    def __init__(self, fs, path, source, target):
+        super().__init__()
+        self.fs = fs
+        self.path = path
+        self.source = source
+        self.target = target
+
+    def branched(self, path_1, path_2, **kwargs):
+        if path_1 == self.path:
+            self.fs.get(self.source, self.target, recursive=True)
+        return Callback()
+
+
+def test_nested_get_after_the_file_was_replaced_downloads_the_new_file(
+    mock_drive, tmp_path
+):
+    replaced = dict(TEXT_FILE, id="B")
+    drive, requests = mock_drive(
+        listing(folder("source", "S")),
+        listing(TEXT_FILE),
+        listing(replaced),
+        ({"status": "200"}, b"new"),
+        DOWNLOAD,
+    )
+    fs = filesystem(drive)
+    nested = GetAgainBeforeTransfer(
+        fs, "root/source/a.txt", "root/source", str(tmp_path / "nested")
+    )
+
+    fs.get(
+        "root/source", str(tmp_path / "out"), recursive=True, callback=nested
+    )
+
+    assert (tmp_path / "nested" / "a.txt").read_bytes() == b"new"
+    assert (tmp_path / "out" / "a.txt").read_bytes() == b"data"
+    downloads = [urlsplit(uri).path for uri, *_ in requests[-2:]]
+    assert downloads == ["/drive/v3/files/B", "/drive/v3/files/A"]
 
 
 def test_recursive_put_uploads_files_and_creates_empty_folders(
@@ -3020,10 +3125,10 @@ def test_recursive_copy_puts_the_contents_of_a_folder_into_the_root(
         listing(folder("source", "S")),
         listing(TEXT_FILE),
         response({"mimeType": FOLDER_MIME_TYPE}),
-        listing(TEXT_FILE),
         response({"id": "copy"}),
     )
     filesystem(drive).copy("root/source/", "root", recursive=True)
+    assert len(requests) == 4
     copy = requests[-1]
     assert urlsplit(copy[0]).path == "/drive/v3/files/A/copy"
     assert json.loads(copy[2]) == {
