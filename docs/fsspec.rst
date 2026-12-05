@@ -106,7 +106,9 @@ the file up again. The IDs take about 150 bytes per file and are dropped
 when the call returns. If another client trashes a listed file or puts a
 new file at its path during the call, the call still reads the listed
 file, because Drive serves a trashed file by its ID. A listed file deleted
-for good raises ``FileNotFoundError``.
+for good makes ``get()`` raise ``FileNotFoundError``. A recursive
+``copy()`` skips it, because fsspec ignores missing files there unless
+``on_error="raise"`` is passed.
 
 Trashed items
 -------------
