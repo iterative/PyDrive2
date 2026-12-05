@@ -17,6 +17,7 @@ from pydrive2.files import FOLDER_MIME_TYPE
 from pydrive2.fs import GDriveFileSystem
 from pydrive2.test.test_util import (
     GDRIVE_USER_CREDENTIALS_DATA,
+    pydrive_list_item,
     pydrive_retry,
     setup_credentials,
 )
@@ -110,6 +111,70 @@ def test_info(fs, remote_dir):
     details = fs.info(remote_dir + "/info/")
     assert details["type"] == "directory"
     assert details["name"] == remote_dir + "/info/"
+
+
+@pytest.fixture
+def drive_calls(monkeypatch):
+    """The Drive API methods called from now on, once each was answered."""
+    calls = []
+    execute = HttpRequest.execute
+
+    def record(request, *args, **kwargs):
+        result = execute(request, *args, **kwargs)
+        calls.append(request.methodId)
+        return result
+
+    monkeypatch.setattr(HttpRequest, "execute", record)
+    return calls
+
+
+WRITTEN_ITEMS = [
+    pytest.param(
+        lambda fs, path: fs.touch(path), ["drive.files.list"], id="file"
+    ),
+    pytest.param(lambda fs, path: fs.makedirs(path), [], id="folder"),
+]
+
+
+@pytest.mark.parametrize("stat", ["info", "size", "isfile", "isdir"])
+@pytest.mark.parametrize(("write", "expected_calls"), WRITTEN_ITEMS)
+def test_stat_after_a_write_sends_at_most_the_name_lookup(
+    fs, remote_dir, drive_calls, stat, write, expected_calls
+):
+    path = remote_dir + "/item"
+    write(fs, path)
+    drive_calls.clear()
+    getattr(fs, stat)(path)
+    assert drive_calls == expected_calls
+
+
+def metadata_entry(drive, path):
+    """The info() entry for a file in the root, from a read of its ID."""
+    name = path.removeprefix("root/")
+    query = f"name = '{name}' and 'root' in parents and trashed = false"
+    (listed,) = pydrive_list_item(drive, query)
+    item = drive.CreateFile({"id": listed["id"]})
+    pydrive_retry(item.FetchMetadata, fields="mimeType,size,md5Checksum")
+    size = item.get("size")
+    return {
+        "name": path,
+        "type": "file",
+        "size": None if size is None else int(size),
+        "checksum": item.get("md5Checksum"),
+    }
+
+
+def test_info_after_creating_files_in_the_root_matches_their_metadata(
+    fs, service_auth, workspace_files, request
+):
+    drive = GoogleDrive(service_auth)
+    plain = drive.CreateFile({"name": uuid.uuid4().hex + ".txt"})
+    plain.SetContentString("text")
+    pydrive_retry(plain.Upload)
+    request.addfinalizer(lambda: pydrive_retry(plain.Delete))
+    for name in (plain["name"], workspace_files, workspace_files + "-link"):
+        path = "root/" + name
+        assert fs.info(path) == metadata_entry(drive, path)
 
 
 def test_move(fs, remote_dir):
