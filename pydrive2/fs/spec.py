@@ -11,7 +11,6 @@ import sys
 import tempfile
 import threading
 import time
-import warnings
 from collections import deque
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
@@ -714,10 +713,7 @@ class GDriveFileSystem(AbstractFileSystem):
         if self.root == "appDataFolder":
             params["spaces"] = "appDataFolder"
         elif self.root != "root":
-            try:
-                metadata = self._get_root_metadata()
-            except FileNotFoundError as exc:
-                raise PermissionError from exc
+            metadata = self._get_root_metadata(missing_error=PermissionError)
             if "appDataFolder" in metadata.get("spaces", ()):
                 params["spaces"] = "appDataFolder"
             elif metadata.get("driveId"):
@@ -726,8 +722,18 @@ class GDriveFileSystem(AbstractFileSystem):
 
     @_gdrive_retry_repeatable
     def _get_root_metadata(
-        self, *, fresh=False, fields="driveId,mimeType,trashed"
+        self,
+        path=None,
+        *,
+        fresh=False,
+        fields="driveId,mimeType,trashed",
+        missing_error=FileNotFoundError,
     ):
+        """Return the root's metadata, treating a trashed root as missing.
+
+        Drive answers 404 for a root that is gone or not shared, which raises
+        missing_error.
+        """
         cached = self._root_metadata
         if cached and not fresh:
             return cached
@@ -739,11 +745,13 @@ class GDriveFileSystem(AbstractFileSystem):
             try:
                 with _translate_not_found(self.root):
                     item.FetchMetadata(f"{fields},spaces")
-            except FileNotFoundError:
+            except FileNotFoundError as exc:
                 with self._dirs.lock:
                     if self._root_metadata is cached:
                         self.invalidate_cache(self.root)
-                raise
+                if missing_error is FileNotFoundError:
+                    raise
+                raise missing_error from exc
             with self._dirs.lock:
                 if self._root_metadata is cached:
                     if item.get("trashed"):
@@ -754,6 +762,11 @@ class GDriveFileSystem(AbstractFileSystem):
                             "driveId": item.get("driveId"),
                             "mimeType": item.get("mimeType"),
                         }
+            # A trashed folder still lists its children for a while.
+            if item.get("trashed"):
+                raise FileNotFoundError(
+                    errno.ENOENT, os.strerror(errno.ENOENT), path or self.root
+                )
             return item.metadata
 
     def _query_children(self, parents, names=(), *, fields=_LIST_FIELDS):
@@ -864,6 +877,9 @@ class GDriveFileSystem(AbstractFileSystem):
         if create and base:
             match = self._resolver().directory(base, create=True)
             return _select_item_id(path, match.folders)
+        if create and self.root not in _ROOT_ALIASES:
+            # Drive accepts new files in a trashed folder.
+            self._get_root_metadata(missing_error=PermissionError)
         match, _ = self._lookup_path(base)
         return _select_item_id(path, match.ids)
 
@@ -874,11 +890,7 @@ class GDriveFileSystem(AbstractFileSystem):
         item_id = _select_item_id(path, match.ids)
         if base or self.root in _ROOT_ALIASES:
             return item_id, item_id in match.folders
-        metadata = self._get_root_metadata()
-        if metadata.get("trashed"):
-            raise FileNotFoundError(
-                errno.ENOENT, os.strerror(errno.ENOENT), path
-            )
+        metadata = self._get_root_metadata(path)
         return item_id, metadata.get("mimeType") == FOLDER_MIME_TYPE
 
     def _forget_new_ids(self):
@@ -969,11 +981,7 @@ class GDriveFileSystem(AbstractFileSystem):
         root, base = self._split_mounted_path(path)
         cached = base and self._dirs.has_directory(base, self.base)
         if not cached and root not in _ROOT_ALIASES:
-            metadata = self._get_root_metadata(fresh=True)
-            if metadata.get("trashed"):
-                raise FileNotFoundError(
-                    errno.ENOENT, os.strerror(errno.ENOENT), root
-                )
+            metadata = self._get_root_metadata(root, fresh=True)
             if metadata.get("mimeType") != FOLDER_MIME_TYPE:
                 if base:
                     raise NotADirectoryError(
@@ -1013,7 +1021,7 @@ class GDriveFileSystem(AbstractFileSystem):
         bucket, base = self._split_mounted_path(path)
         if not base and bucket not in _ROOT_ALIASES:
             gdrive_file = self._get_root_metadata(
-                fresh=True, fields=f"driveId,trashed,{_INFO_FIELDS}"
+                path, fresh=True, fields=f"driveId,trashed,{_INFO_FIELDS}"
             )
         elif base:
             # The name lookup already returns everything info() reports.
@@ -1030,12 +1038,8 @@ class GDriveFileSystem(AbstractFileSystem):
                 item_id = self._get_item_id(path)
                 gdrive_file = self.client.CreateFile({"id": item_id})
                 _gdrive_retry_repeatable(gdrive_file.FetchMetadata)(
-                    fields=f"{_INFO_FIELDS},trashed"
+                    fields=_INFO_FIELDS
                 )
-        if not base and gdrive_file.get("trashed"):
-            raise FileNotFoundError(
-                errno.ENOENT, os.strerror(errno.ENOENT), path
-            )
 
         return _file_entry(
             posixpath.join(bucket, base).rstrip("/"), gdrive_file
@@ -1048,17 +1052,13 @@ class GDriveFileSystem(AbstractFileSystem):
         if not base and bucket not in _ROOT_ALIASES:
             cached = self._root_metadata
             if not cached or cached.get("mimeType") != FOLDER_MIME_TYPE:
-                try:
-                    root = self._get_root_metadata(
-                        fresh=True, fields=f"driveId,trashed,{_INFO_FIELDS}"
-                    )
-                except FileNotFoundError as exc:
-                    raise PermissionError from exc
+                root = self._get_root_metadata(
+                    path,
+                    fresh=True,
+                    fields=f"driveId,trashed,{_INFO_FIELDS}",
+                    missing_error=PermissionError,
+                )
                 if root["mimeType"] != FOLDER_MIME_TYPE:
-                    if root.get("trashed"):
-                        raise FileNotFoundError(
-                            errno.ENOENT, os.strerror(errno.ENOENT), path
-                        )
                     return [_file_entry(bucket, root, detail)]
 
         match, generation = self._lookup_path(base, folders_only=True)
@@ -1159,20 +1159,23 @@ class GDriveFileSystem(AbstractFileSystem):
     def find(
         self, path, maxdepth=None, withdirs=False, detail=False, **kwargs
     ):
-        # PyDrive2 historically accepted a boolean detail as its second argument.
+        # PyDrive2 1.x took detail as the second argument, and True is 1.
         if isinstance(maxdepth, bool):
-            warnings.warn(
-                "Positional detail is deprecated. Pass detail=True or detail=False.",
-                DeprecationWarning,
-                stacklevel=2,
+            raise TypeError(
+                "find() takes maxdepth as its second argument. "
+                f"Pass detail by keyword: find(path, detail={maxdepth})."
             )
-            detail = detail or maxdepth
-            maxdepth = None
         root, base = self._split_mounted_path(path)
         if maxdepth is not None and maxdepth < 1:
             raise ValueError("maxdepth must be at least 1")
         resolver = self._resolver()
-        match = resolver.resolve(base, folders_only=not (withdirs and detail))
+        try:
+            match = resolver.resolve(
+                base, folders_only=not (withdirs and detail)
+            )
+        except FileNotFoundError:
+            # The root is in the trash, so nothing under it exists.
+            return {} if detail else []
         start = posixpath.join(root, base).rstrip("/")
         check_empty_root = False
         if not base and root not in _ROOT_ALIASES:
@@ -1441,11 +1444,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 raise PermissionError(
                     errno.EPERM, "Cannot remove a Drive root", path
                 )
-            item = self._get_root_metadata(fresh=True)
-            if item.get("trashed"):
-                raise FileNotFoundError(
-                    errno.ENOENT, os.strerror(errno.ENOENT), path
-                )
+            item = self._get_root_metadata(path, fresh=True)
             if item.get("mimeType") != FOLDER_MIME_TYPE:
                 raise NotADirectoryError(
                     errno.ENOTDIR, os.strerror(errno.ENOTDIR), path
@@ -1505,10 +1504,7 @@ class GDriveFileSystem(AbstractFileSystem):
             )
 
     def rm_file(self, path):
-        _, base = self._split_mounted_path(path)
-        match, _ = self._lookup_path(base)
-        item_id = _select_item_id(path, match.ids)
-        known_folder = item_id in match.folders
+        item_id, known_folder = self._lookup_item(path)
         self._gdrive_delete_file(item_id)
         self._invalidate_folder(item_id, path, known_folder=known_folder)
 

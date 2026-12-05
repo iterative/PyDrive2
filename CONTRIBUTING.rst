@@ -20,9 +20,11 @@ and the `documentation guide <docs/README.md>`_ to preview the site.
 Live Drive tests for external pull requests
 -------------------------------------------
 
-Each matrix job runs the offline suite, then the live suite. Fork and
+Every matrix job runs the offline suite. Three jobs, one per OS (Ubuntu on
+Python 3.11, macOS on 3.13, Windows on 3.15), then run the live suite. Fork and
 Dependabot PRs normally have no repository Drive credential, so the live
-step fails. Their offline results are visible in the same jobs.
+step fails in those three jobs. Their offline results are visible in every
+job.
 
 To land a reviewed external change, a maintainer can open a PR from a
 branch in this repository. The required ``Live Drive tests`` check passes
