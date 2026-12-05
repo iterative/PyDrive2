@@ -13,7 +13,7 @@ import pytest
 from googleapiclient.http import HttpRequest
 
 from pydrive2.drive import GoogleDrive
-from pydrive2.files import FOLDER_MIME_TYPE
+from pydrive2.files import FOLDER_MIME_TYPE, ApiRequestError
 from pydrive2.fs import GDriveFileSystem
 from pydrive2.test.test_util import (
     GDRIVE_USER_CREDENTIALS_DATA,
@@ -1028,6 +1028,96 @@ def test_write_after_mv_to_the_path_replaces_the_moved_file(
     other, _ = fs_factory()
     assert items_below(other, remote_dir) == ["target"]
     assert other.cat_file(remote_dir + "/target") == b"new"
+
+
+def left_on_drive(service_auth, file_id):
+    """Whether Drive keeps a file, has it in the trash, or deleted it."""
+    file = GoogleDrive(service_auth).CreateFile({"id": file_id})
+    try:
+        pydrive_retry(file.FetchMetadata, fields="trashed")
+    except ApiRequestError as error:
+        if error.error.get("code") == 404:
+            return "deleted"
+        raise
+    return "trashed" if file["trashed"] else "kept"
+
+
+def test_cp_file_after_a_write_to_the_target_replaces_it_and_trashes_the_old_file(
+    service_auth, fs, remote_dir, remote_dir_id, drive_methods
+):
+    fs.pipe_file(remote_dir + "/target", b"old")
+    fs.pipe_file(remote_dir + "/source", b"new")
+    [old_id] = ids_in(service_auth, remote_dir_id, "target")
+    drive_methods.clear()
+
+    fs.cp_file(remote_dir + "/source", remote_dir + "/target")
+
+    # The source and the target are looked up, then copied and trashed.
+    assert drive_methods == [
+        "drive.files.list",
+        "drive.files.list",
+        "drive.files.copy",
+        "drive.files.update",
+    ]
+    [new_id] = ids_in(service_auth, remote_dir_id, "target")
+    assert new_id != old_id
+    assert content_on_drive(service_auth, new_id) == b"new"
+    assert left_on_drive(service_auth, old_id) == "trashed"
+
+
+def test_cp_file_after_exists_found_the_target_deletes_it_without_trash(
+    base_remote_dir, service_auth, remote_dir, remote_dir_id
+):
+    old_id = create_on_drive(service_auth, remote_dir_id, "target", "old")
+    create_on_drive(service_auth, remote_dir_id, "source", "new")
+    fs = GDriveFileSystem(base_remote_dir, service_auth, trash_only=False)
+    assert fs.exists(remote_dir + "/target")
+
+    fs.cp_file(remote_dir + "/source", remote_dir + "/target")
+
+    [new_id] = ids_in(service_auth, remote_dir_id, "target")
+    assert new_id != old_id
+    assert content_on_drive(service_auth, new_id) == b"new"
+    assert left_on_drive(service_auth, old_id) == "deleted"
+
+
+def test_mv_after_another_client_made_the_target_replaces_it_and_keeps_the_moved_id(
+    service_auth, fs, remote_dir, remote_dir_id
+):
+    sub_id = create_on_drive(service_auth, remote_dir_id, "sub")
+    old_id = create_on_drive(service_auth, sub_id, "target", "old")
+    source_id = create_on_drive(service_auth, remote_dir_id, "source", "new")
+
+    fs.mv(remote_dir + "/source", remote_dir + "/sub/target")
+
+    assert ids_in(service_auth, sub_id) == [source_id]
+    assert ids_in(service_auth, remote_dir_id, "source") == []
+    assert content_on_drive(service_auth, source_id) == b"new"
+    assert left_on_drive(service_auth, old_id) == "trashed"
+
+
+def test_mv_after_a_write_to_the_target_in_the_same_folder_deletes_the_old_file(
+    base_remote_dir, service_auth, remote_dir, remote_dir_id, drive_methods
+):
+    fs = GDriveFileSystem(base_remote_dir, service_auth, trash_only=False)
+    fs.pipe_file(remote_dir + "/target", b"old")
+    fs.pipe_file(remote_dir + "/source", b"new")
+    [old_id] = ids_in(service_auth, remote_dir_id, "target")
+    [source_id] = ids_in(service_auth, remote_dir_id, "source")
+    drive_methods.clear()
+
+    fs.mv(remote_dir + "/source", remote_dir + "/target")
+
+    # The target and the source are looked up, then renamed and deleted.
+    assert drive_methods == [
+        "drive.files.list",
+        "drive.files.list",
+        "drive.files.update",
+        "drive.files.delete",
+    ]
+    assert ids_in(service_auth, remote_dir_id) == [source_id]
+    assert content_on_drive(service_auth, source_id) == b"new"
+    assert left_on_drive(service_auth, old_id) == "deleted"
 
 
 def test_write_after_makedirs_of_the_path_raises_and_creates_no_file(

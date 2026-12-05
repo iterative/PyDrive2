@@ -1705,13 +1705,59 @@ def test_move_into_a_folder_that_shares_its_name_with_a_file(mock_drive):
     assert len(requests) == 4
 
 
-def test_move_rejects_a_file_as_the_destination_parent(mock_drive):
+def test_mv_after_a_file_at_the_target_renames_the_source_then_trashes_it(
+    mock_drive,
+):
     file = {"id": "A", "name": "dest", "mimeType": "text/plain"}
     source = dict(file, id="source", name="source")
-    drive, requests = mock_drive(listing(file), listing(source), listing(file))
+    drive, requests = mock_drive(
+        listing(file),
+        listing(source),
+        response(dict(source, name="dest")),
+        response(dict(file, trashed=True)),
+    )
+    filesystem(drive).mv("root/source", "root/dest")
+    assert [
+        (method, urlsplit(uri).path.rsplit("/", 1)[-1], body)
+        for uri, method, body, _ in requests[2:]
+    ] == [
+        ("PATCH", "source", json.dumps({"name": "dest"})),
+        ("PATCH", "A", json.dumps({"trashed": True})),
+    ]
+
+
+def test_mv_of_a_folder_after_a_file_at_the_target_raises_and_changes_nothing(
+    mock_drive,
+):
+    file = {"id": "A", "name": "dest", "mimeType": "text/plain"}
+    drive, requests = mock_drive(listing(file), listing(folder("dir", "D")))
     with pytest.raises(NotADirectoryError):
-        filesystem(drive).mv("root/source", "root/dest")
-    assert all(r[1] == "GET" for r in requests)
+        filesystem(drive).mv("root/dir", "root/dest")
+    assert [r[1] for r in requests] == ["GET", "GET"]
+
+
+def test_mv_of_a_file_onto_its_own_path_changes_nothing(mock_drive):
+    file = {"id": "A", "name": "file", "mimeType": "text/plain"}
+    drive, requests = mock_drive(listing(file), listing(file))
+    filesystem(drive).mv("root/file", "root/file")
+    assert [r[1] for r in requests] == ["GET", "GET"]
+
+
+@pytest.mark.parametrize(
+    "parents", [["root"], ["root", "other"]], ids=["one", "two"]
+)
+def test_cp_file_of_a_file_onto_its_own_path_changes_nothing(
+    mock_drive, parents
+):
+    file = {
+        "id": "A",
+        "name": "file",
+        "mimeType": "text/plain",
+        "parents": parents,
+    }
+    drive, requests = mock_drive(listing(file))
+    filesystem(drive).cp_file("root/file", "root/file")
+    assert [r[1] for r in requests] == ["GET"]
 
 
 def test_move_directory_to_implicit_root(mock_drive):
@@ -2335,15 +2381,17 @@ def test_write_after_exists_no_longer_finds_a_known_file_replaces_the_other(
     assert urlsplit(requests[-1][0]).path.endswith("/files/B")
 
 
-def test_write_after_cp_file_onto_a_found_file_replaces_the_one_reads_return(
+def test_write_after_cp_file_onto_a_found_file_replaces_the_copy(
     mock_drive,
 ):
     found = {"id": "A", "name": "item", "mimeType": "text/plain"}
     drive, requests = mock_drive(
         listing(found),
         listing(dict(found, id="S", name="source")),
+        listing(found),
         response(dict(found, id="B")),
-        response(dict(found, parents=["RealRoot"])),
+        response(dict(found, trashed=True)),
+        response(dict(found, id="B", parents=["RealRoot"])),
         response({"id": "RealRoot"}),
     )
     fs = filesystem(drive)
@@ -2352,10 +2400,97 @@ def test_write_after_cp_file_onto_a_found_file_replaces_the_one_reads_return(
 
     fs.pipe_file("root/item", b"new")
 
+    # The copy, the trash of the old file, then the write to the copy.
     assert [
         (method, urlsplit(uri).path.rsplit("/", 1)[-1])
         for uri, method, *_ in requests[3:]
-    ] == [("PATCH", "A"), ("GET", "root")]
+    ] == [
+        ("POST", "copy"),
+        ("PATCH", "A"),
+        ("PATCH", "B"),
+        ("GET", "root"),
+    ]
+
+
+def sent(requests):
+    return [
+        (method, urlsplit(uri).path.rsplit("/", 1)[-1])
+        for uri, method, *_ in requests
+    ]
+
+
+def test_write_after_cp_file_replaced_the_lower_of_two_files_updates_the_other(
+    mock_drive,
+):
+    first = {"id": "A", "name": "item", "mimeType": "text/plain"}
+    second = dict(first, id="B")
+    drive, requests = mock_drive(
+        listing(first, second),
+        listing(dict(first, id="S", name="source")),
+        listing(first, second),
+        response(dict(first, id="C")),
+        response(dict(first, trashed=True)),
+        response(dict(second, parents=["RealRoot"])),
+        response({"id": "RealRoot"}),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/item")
+    fs.cp_file("root/source", "root/item")
+
+    fs.pipe_file("root/item", b"new")
+
+    # Reads return B, the lowest ID left at the path, so the write goes there.
+    assert sent(requests[3:]) == [
+        ("POST", "copy"),
+        ("PATCH", "A"),
+        ("PATCH", "B"),
+        ("GET", "root"),
+    ]
+
+
+def test_write_after_cp_file_failed_to_trash_the_old_file_updates_the_lower_copy(
+    mock_drive,
+):
+    found = {"id": "B", "name": "item", "mimeType": "text/plain"}
+    drive, requests = mock_drive(
+        listing(found),
+        listing(dict(found, id="S", name="source")),
+        listing(found),
+        response(dict(found, id="A")),
+        error_response(403, "insufficientFilePermissions"),
+        response(dict(found, id="A", parents=["RealRoot"])),
+        response({"id": "RealRoot"}),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/item")
+    with pytest.raises(ApiRequestError):
+        fs.cp_file("root/source", "root/item")
+
+    fs.pipe_file("root/item", b"new")
+
+    assert sent(requests[5:]) == [("PATCH", "A"), ("GET", "root")]
+
+
+def test_write_after_mv_failed_to_trash_the_old_target_creates_a_file_at_the_source(
+    mock_drive,
+):
+    target = {"id": "A", "name": "dest", "mimeType": "text/plain"}
+    source = dict(target, id="S", name="source")
+    drive, requests = mock_drive(
+        listing(target),
+        listing(source),
+        response(dict(source, name="dest")),
+        error_response(403, "insufficientFilePermissions"),
+        response(dict(source, id="N")),
+    )
+    fs = filesystem(drive)
+    with pytest.raises(ApiRequestError):
+        fs.mv("root/source", "root/dest")
+
+    fs.pipe_file("root/source", b"new")
+
+    # The moved file is no longer known at its old path.
+    assert sent(requests[4:]) == [("POST", "files")]
 
 
 def test_write_after_10000_writes_to_other_paths_creates_a_second_file(
