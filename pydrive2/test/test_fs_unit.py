@@ -3,6 +3,7 @@ import gc
 import io
 import json
 import multiprocessing
+import os
 import re
 import ssl
 import sys
@@ -22,7 +23,7 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.http import DEFAULT_CHUNK_SIZE
 from httplib2 import Response, ServerNotFoundError
 
-from pydrive2.files import ApiRequestError
+from pydrive2.files import ApiRequestError, FileNotDownloadableError
 from pydrive2.fs import GDriveFileSystem
 from pydrive2.fs.spec import FOLDER_MIME_TYPE
 from pydrive2.fs.utils import IterStream
@@ -791,7 +792,10 @@ def test_ls_stops_before_the_next_batch_if_a_page_is_incomplete(mock_drive):
         ),
         (
             True,
-            "id,name,parents,mimeType,size,md5Checksum",
+            (
+                "id,name,parents,mimeType,size,md5Checksum,"
+                "shortcutDetails(targetId,targetMimeType)"
+            ),
             [
                 {
                     "name": "root/initial",
@@ -2494,10 +2498,13 @@ def test_newer_listing_determines_which_id_a_warm_read_uses(
         )
         try:
             first[0].set()
-            assert first[1].result(timeout=5) == b"x"
+            first[1].exception(timeout=5)
         finally:
             second[0].set()
-        assert second[1].result(timeout=5) == b"x"
+        assert newer[1].result(timeout=5) == b"x"
+        # The older listing saw only a folder at the path.
+        with pytest.raises(IsADirectoryError):
+            older[1].result(timeout=5)
     with fs.open(path, "rb") as stream:
         assert stream.read() == b"x"
     assert urlsplit(requests[-1][0]).path.endswith("/files/A")
@@ -2912,7 +2919,10 @@ def test_info_and_listing_request_only_required_fields(mock_drive):
     }
     (lookup,) = requests
     assert query(lookup)["fields"] == [
-        "nextPageToken,incompleteSearch,files(id,name,parents,mimeType,size,md5Checksum)"
+        (
+            "nextPageToken,incompleteSearch,files(id,name,parents,mimeType,"
+            "size,md5Checksum,shortcutDetails(targetId,targetMimeType))"
+        )
     ]
 
 
@@ -3183,21 +3193,25 @@ def test_readinto_releases_destination_on_download_error():
 
 def test_open_uses_requested_download_block_size(mock_drive):
     drive, requests = mock_drive(
+        response({"mimeType": "text/plain"}),
         ({"status": "206", "content-range": "bytes 0-1/3"}, b"xy"),
         ({"status": "206", "content-range": "bytes 2-2/3"}, b"z"),
     )
     with filesystem(drive, "FileID").open("FileID", block_size=2) as stream:
         assert stream.read() == b"xyz"
-    assert [r[3]["range"] for r in requests] == ["bytes=0-1", "bytes=2-3"]
+    downloads = requests[1:]
+    assert [r[3]["range"] for r in downloads] == ["bytes=0-1", "bytes=2-3"]
 
 
 @pytest.mark.parametrize("block_size", [None, "default"])
 def test_open_uses_default_download_block_size(mock_drive, block_size):
-    drive, requests = mock_drive(({"status": "200"}, b"data"))
+    drive, requests = mock_drive(
+        response({"mimeType": "text/plain"}), ({"status": "200"}, b"data")
+    )
     fs = filesystem(drive, "FileID")
     with fs.open("FileID", block_size=block_size) as stream:
         assert stream.read() == b"data"
-    (request,) = requests
+    _, request = requests
     assert request[3]["range"] == f"bytes=0-{DEFAULT_CHUNK_SIZE - 1}"
 
 
@@ -4049,3 +4063,61 @@ def test_one_request_for_ids_covers_many_new_folders(mock_drive):
     fs.mkdir("root/b")
     fs.mkdir("root/c")
     assert asked.count(True) == 1
+
+
+GOOGLE_DOC = {
+    "id": "doc-ID",
+    "name": "doc",
+    "mimeType": "application/vnd.google-apps.document",
+}
+DOCX = (
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+)
+
+
+@pytest.mark.parametrize(
+    ("local", "expected"),
+    [("/", "doc.docx"), ("/doc", "doc.docx"), ("/notes", "notes")],
+)
+def test_get_after_a_google_doc_writes_docx_under_the_local_name(
+    mock_drive, tmp_path, local, expected
+):
+    drive, requests = mock_drive(
+        listing(GOOGLE_DOC),
+        response(GOOGLE_DOC),
+        listing(GOOGLE_DOC),
+        ({"status": "200"}, b"PK"),
+    )
+    filesystem(drive).get("root/doc", f"{tmp_path}{local}")
+    assert os.listdir(tmp_path) == [expected]
+    assert (tmp_path / expected).read_bytes() == b"PK"
+    export = requests[-1]
+    assert urlsplit(export[0]).path.endswith("/files/doc-ID/export")
+    assert query(export)["mimeType"] == [DOCX]
+
+
+def test_open_after_the_root_is_a_google_doc_exports_docx(mock_drive):
+    drive, requests = mock_drive(
+        response({"mimeType": GOOGLE_DOC["mimeType"]}),
+        ({"status": "200"}, b"PK"),
+    )
+    with filesystem(drive, "doc-ID").open("doc-ID") as stream:
+        assert stream.read() == b"PK"
+    _, export = requests
+    assert urlsplit(export[0]).path.endswith("/files/doc-ID/export")
+    assert query(export)["mimeType"] == [DOCX]
+
+
+def test_cat_file_after_the_shortcut_target_is_gone_raises(mock_drive):
+    shortcut = {
+        "id": "link-ID",
+        "name": "link",
+        "mimeType": "application/vnd.google-apps.shortcut",
+        "shortcutDetails": {
+            "targetId": "gone",
+            "targetMimeType": "text/plain",
+        },
+    }
+    drive, _ = mock_drive(listing(shortcut), error_response(404, "notFound"))
+    with pytest.raises(FileNotDownloadableError, match="gone or not shared"):
+        filesystem(drive).cat_file("root/link")
