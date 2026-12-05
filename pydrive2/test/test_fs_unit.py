@@ -2991,6 +2991,48 @@ def test_recursive_get_makes_one_download_per_file_and_no_lookup(
     assert len(requests) == 3
 
 
+class GetAgainBeforeTransfer(Callback):
+    """Start another recursive get of the same folder before one file."""
+
+    def __init__(self, fs, path, source, target):
+        super().__init__()
+        self.fs = fs
+        self.path = path
+        self.source = source
+        self.target = target
+
+    def branched(self, path_1, path_2, **kwargs):
+        if path_1 == self.path:
+            self.fs.get(self.source, self.target, recursive=True)
+        return Callback()
+
+
+def test_nested_get_after_the_file_was_replaced_downloads_the_new_file(
+    mock_drive, tmp_path
+):
+    replaced = dict(TEXT_FILE, id="B")
+    drive, requests = mock_drive(
+        listing(folder("source", "S")),
+        listing(TEXT_FILE),
+        listing(replaced),
+        ({"status": "200"}, b"new"),
+        DOWNLOAD,
+    )
+    fs = filesystem(drive)
+    nested = GetAgainBeforeTransfer(
+        fs, "root/source/a.txt", "root/source", str(tmp_path / "nested")
+    )
+
+    fs.get(
+        "root/source", str(tmp_path / "out"), recursive=True, callback=nested
+    )
+
+    assert (tmp_path / "nested" / "a.txt").read_bytes() == b"new"
+    assert (tmp_path / "out" / "a.txt").read_bytes() == b"data"
+    downloads = [urlsplit(uri).path for uri, *_ in requests[-2:]]
+    assert downloads == ["/drive/v3/files/B", "/drive/v3/files/A"]
+
+
 def test_recursive_put_uploads_files_and_creates_empty_folders(
     mock_drive, tmp_path
 ):

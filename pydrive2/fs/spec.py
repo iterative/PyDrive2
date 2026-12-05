@@ -1179,9 +1179,6 @@ class GDriveFileSystem(AbstractFileSystem):
         match = resolver.resolve(base, folders_only=not (withdirs and detail))
         start = posixpath.join(root, base).rstrip("/")
         listed = getattr(self._listed, "ids", None)
-        if listed is not None and base and match:
-            item_id = min(match.ids)
-            _remember_id(listed, start, item_id, item_id in match.folders)
         check_empty_root = False
         if not base and root not in _ROOT_ALIASES:
             if self._root_metadata.get("mimeType") == FOLDER_MIME_TYPE:
@@ -1238,7 +1235,7 @@ class GDriveFileSystem(AbstractFileSystem):
     def _remember_listed_ids(self):
         """Keep the IDs that listings return on this thread until the end."""
         outer = getattr(self._listed, "ids", None)
-        self._listed.ids = {} if outer is None else outer
+        self._listed.ids = {}
         try:
             yield
         finally:
