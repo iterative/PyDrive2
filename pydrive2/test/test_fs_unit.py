@@ -2688,6 +2688,87 @@ def test_write_after_cp_file_onto_a_found_file_replaces_the_copy(
     ]
 
 
+def sent(requests):
+    return [
+        (method, urlsplit(uri).path.rsplit("/", 1)[-1])
+        for uri, method, *_ in requests
+    ]
+
+
+def test_write_after_cp_file_replaced_the_lower_of_two_files_updates_the_other(
+    mock_drive,
+):
+    first = {"id": "A", "name": "item", "mimeType": "text/plain"}
+    second = dict(first, id="B")
+    drive, requests = mock_drive(
+        listing(first, second),
+        listing(dict(first, id="S", name="source")),
+        listing(first, second),
+        response(dict(first, id="C")),
+        response(dict(first, trashed=True)),
+        response(dict(second, parents=["RealRoot"])),
+        response({"id": "RealRoot"}),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/item")
+    fs.cp_file("root/source", "root/item")
+
+    fs.pipe_file("root/item", b"new")
+
+    # Reads return B, the lowest ID left at the path, so the write goes there.
+    assert sent(requests[3:]) == [
+        ("POST", "copy"),
+        ("PATCH", "A"),
+        ("PATCH", "B"),
+        ("GET", "root"),
+    ]
+
+
+def test_write_after_cp_file_failed_to_trash_the_old_file_updates_the_lower_copy(
+    mock_drive,
+):
+    found = {"id": "B", "name": "item", "mimeType": "text/plain"}
+    drive, requests = mock_drive(
+        listing(found),
+        listing(dict(found, id="S", name="source")),
+        listing(found),
+        response(dict(found, id="A")),
+        error_response(403, "insufficientFilePermissions"),
+        response(dict(found, id="A", parents=["RealRoot"])),
+        response({"id": "RealRoot"}),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/item")
+    with pytest.raises(ApiRequestError):
+        fs.cp_file("root/source", "root/item")
+
+    fs.pipe_file("root/item", b"new")
+
+    assert sent(requests[5:]) == [("PATCH", "A"), ("GET", "root")]
+
+
+def test_write_after_mv_failed_to_trash_the_old_target_creates_a_file_at_the_source(
+    mock_drive,
+):
+    target = {"id": "A", "name": "dest", "mimeType": "text/plain"}
+    source = dict(target, id="S", name="source")
+    drive, requests = mock_drive(
+        listing(target),
+        listing(source),
+        response(dict(source, name="dest")),
+        error_response(403, "insufficientFilePermissions"),
+        response(dict(source, id="N")),
+    )
+    fs = filesystem(drive)
+    with pytest.raises(ApiRequestError):
+        fs.mv("root/source", "root/dest")
+
+    fs.pipe_file("root/source", b"new")
+
+    # The moved file is no longer known at its old path.
+    assert sent(requests[4:]) == [("POST", "files")]
+
+
 def test_write_replaces_the_lower_id_file_despite_a_same_name_folder(
     mock_drive,
 ):
