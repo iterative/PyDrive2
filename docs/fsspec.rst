@@ -108,9 +108,9 @@ file or puts a new file at its path during the call, the call still reads
 the listed file, because Drive serves a trashed file by its ID. A listed
 file deleted for good makes ``get()`` raise ``FileNotFoundError``. A
 recursive ``copy()`` skips it, because fsspec ignores missing files there
-unless ``on_error="raise"`` is passed. If the listing finds an item with
-more than one parent folder, which older Drive files can have, the call
-looks each file up by its path instead.
+unless ``on_error="raise"`` is passed. If the listing cannot place an
+item, for example one with more than one parent folder, which older Drive
+files can have, the call looks each file up by its path instead.
 
 Trashed items
 -------------

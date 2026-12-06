@@ -3277,6 +3277,85 @@ def test_get_after_replacing_get_file_on_the_instance_calls_it(
     assert called == ["root/source", "root/source/a.txt"]
 
 
+def test_recursive_get_after_a_cached_folder_moved_out_looks_a_shared_file_up(
+    mock_drive, tmp_path
+):
+    shared = dict(TEXT_FILE, parents=["Q", "P"])
+    other = dict(TEXT_FILE, id="Z", parents=["P"])
+    drive, requests = mock_drive(
+        listing(folder("source", "S")),
+        listing(folder("p", "P"), folder("q", "Q")),
+        # Another client has moved q out of source since the first listing.
+        listing(dict(folder("p", "P"), parents=["S"]), shared, other),
+        listing(shared, other),
+        DOWNLOAD,
+    )
+    fs = filesystem(drive)
+    fs.ls("root/source")
+
+    fs.get("root/source", str(tmp_path / "out"), recursive=True)
+
+    assert urlsplit(requests[-1][0]).path == "/drive/v3/files/A"
+
+
+def test_recursive_get_after_listing_a_nameless_folder_keeps_the_sibling_id(
+    mock_drive, tmp_path
+):
+    drive, requests = mock_drive(
+        listing(folder("source", "S")),
+        listing(dict(TEXT_FILE, id="Z"), folder("", "F")),
+        listing(TEXT_FILE),
+        DOWNLOAD,
+    )
+
+    filesystem(drive).get("root/source", str(tmp_path / "out"), recursive=True)
+
+    assert urlsplit(requests[-1][0]).path == "/drive/v3/files/Z"
+
+
+def test_recursive_get_of_a_glob_after_a_match_is_trashed_reads_the_listed_file(
+    mock_drive, tmp_path
+):
+    drive, requests = mock_drive(
+        listing(folder("source", "S")),
+        listing(TEXT_FILE, folder("d", "D")),
+        # a.txt is trashed after the glob lists it, so later lookups miss it.
+        listing(),
+        listing(),
+        listing(),
+        DOWNLOAD,
+    )
+
+    filesystem(drive).get(
+        "root/source/*", str(tmp_path / "out"), recursive=True
+    )
+
+    assert (tmp_path / "out" / "a.txt").read_bytes() == b"data"
+    assert urlsplit(requests[-1][0]).path == "/drive/v3/files/A"
+
+
+@pytest.mark.parametrize(
+    "destination", ["root/source/out", "gdrive://root/source/out"]
+)
+def test_copy_of_a_glob_after_a_listed_destination_became_a_folder_copies_into_it(
+    mock_drive, destination
+):
+    listed = {"name": "out", "id": "O", "mimeType": "text/plain"}
+    drive, requests = mock_drive(
+        listing(folder("source", "S")),
+        listing(TEXT_FILE, listed),
+        listing(folder("out", "D")),
+        response(folder("out", "D")),
+        response(folder("out", "D")),
+        response({"id": "new-1"}),
+    )
+
+    filesystem(drive).copy("root/source/*", destination)
+
+    assert urlsplit(requests[-1][0]).path == "/drive/v3/files/A/copy"
+    assert json.loads(requests[-1][2])["parents"] == ["D"]
+
+
 def test_recursive_put_uploads_files_and_creates_empty_folders(
     mock_drive, tmp_path
 ):

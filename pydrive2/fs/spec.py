@@ -236,7 +236,7 @@ class _ListedTransfer:
 
     def __init__(self, fs, destination=None):
         self._fs = fs
-        self._destination = destination
+        self._destination = destination and fs._strip_protocol(destination)
         self._ids: dict[str, tuple[str, bool]] | None = {}
         self._unreachable: set[str] = set()
 
@@ -245,14 +245,14 @@ class _ListedTransfer:
 
     # fsspec expands paths with these, and they must call find() on this object.
     def expand_path(self, *args, **kwargs):
-        paths = AbstractFileSystem.expand_path(self, *args, **kwargs)
-        if self._ids:
-            # Only the paths that fsspec will transfer keep their listed IDs.
-            self._ids = {p: self._ids[p] for p in paths if p in self._ids}
-        return paths
+        return AbstractFileSystem.expand_path(self, *args, **kwargs)
 
     def glob(self, *args, **kwargs):
-        return AbstractFileSystem.glob(self, *args, **kwargs)
+        matches = AbstractFileSystem.glob(self, *args, **kwargs)
+        if self._ids:
+            # Only the paths that the pattern selects keep their listed IDs.
+            self._ids = {p: self._ids[p] for p in matches if p in self._ids}
+        return matches
 
     def find(
         self, path, maxdepth=None, withdirs=False, detail=False, **kwargs
@@ -263,11 +263,7 @@ class _ListedTransfer:
         """Keep the lowest ID at a path, as a lookup of the path would."""
         if self._ids is None:
             return
-        if item.ambiguous:
-            # A listing of several folders places such an item under only one.
-            self._ids = None
-            return
-        if parent in self._unreachable or "/" in item.name:
+        if parent in self._unreachable or not item.name or "/" in item.name:
             # A lookup splits paths at slashes and cannot reach it.
             if item.is_folder:
                 self._unreachable.add(path)
@@ -275,6 +271,10 @@ class _ListedTransfer:
         known = self._ids.get(path)
         if known is None or item.id < known[0]:
             self._ids[path] = (item.id, item.is_folder)
+
+    def forget(self):
+        """Look every path up, because a listing could not place an item."""
+        self._ids = None
 
     def _known(self, path):
         return self._ids.get(path) if self._ids else None
@@ -1184,7 +1184,9 @@ class GDriveFileSystem(AbstractFileSystem):
                     listing.files.add((parent, names[file_path]))
         return entries
 
-    def _walk_folders(self, start, start_ids, generation, maxdepth, fields):
+    def _walk_folders(
+        self, start, start_ids, generation, maxdepth, fields, transfer=None
+    ):
         frontier = dict.fromkeys(start_ids, start)
         to_list = self._dirs.warm_parents(frontier, maxdepth, generation)
         depth = 0
@@ -1200,6 +1202,9 @@ class GDriveFileSystem(AbstractFileSystem):
                     ):
                         children[item.parent].append(item)
                 generation = listing.generation
+                if transfer is not None and not listing.complete:
+                    # The cache distrusts this listing, so lookups decide.
+                    transfer.forget()
 
             # Several physical folders can have the same display path.
             by_path: dict[str, list[_ListedChild]] = {}
@@ -1277,7 +1282,12 @@ class GDriveFileSystem(AbstractFileSystem):
             contents.append(entry)
         fields = _LIST_FIELDS if detail else _NAME_FIELDS
         for parent, children in self._walk_folders(
-            start, match.folders, resolver.generation, maxdepth, fields
+            start,
+            match.folders,
+            resolver.generation,
+            maxdepth,
+            fields,
+            transfer,
         ):
             if children:
                 check_empty_root = False
