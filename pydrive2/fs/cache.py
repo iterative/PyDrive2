@@ -447,11 +447,13 @@ class KnownFiles:
     def __init__(self, limit: int):
         self.limit = limit
         self._lock = Lock()
-        # Counts stored entries, so a lookup can tell which ones are newer.
+        # Counts changes, so a lookup can tell which ones came after it began.
         self.revision = 0
         self._files: OrderedDict[
             tuple[str, str], tuple[str, str | None, int]
         ] = OrderedDict()
+        # The revision of the latest removal under each name.
+        self._removed: OrderedDict[tuple[str, str], int] = OrderedDict()
 
     def add(self, parent, name, file_id, mime_type):
         """Remember a file; it does not displace a lower ID, as reads pick."""
@@ -462,7 +464,8 @@ class KnownFiles:
         """Record a lookup's answer in one step, so readers see all or none.
 
         It replaces what was known under each parent it read, except files
-        stored after the lookup started at this revision.
+        stored after the lookup started at this revision. A file removed
+        since then stays forgotten.
         """
         with self._lock:
             for parent in parents:
@@ -470,7 +473,8 @@ class KnownFiles:
                 if known is not None and known[2] <= revision:
                     del self._files[parent, name]
             for parent, file_id, mime_type in files:
-                self._add((parent, name), file_id, mime_type)
+                if self._removed.get((parent, name), 0) <= revision:
+                    self._add((parent, name), file_id, mime_type)
 
     def _add(self, key, file_id, mime_type):
         known = self._files.get(key)
@@ -494,9 +498,17 @@ class KnownFiles:
         return min(found, default=None)
 
     def discard(self, parent, name):
+        """Forget a file, and when, so an older lookup cannot bring it back."""
+        key = (parent, name)
         with self._lock:
-            self._files.pop((parent, name), None)
+            self._files.pop(key, None)
+            self.revision += 1
+            self._removed[key] = self.revision
+            self._removed.move_to_end(key)
+            if len(self._removed) > self.limit:
+                self._removed.popitem(last=False)
 
     def clear(self):
         with self._lock:
             self._files.clear()
+            self._removed.clear()

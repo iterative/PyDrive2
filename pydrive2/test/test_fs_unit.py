@@ -2343,6 +2343,50 @@ def test_write_after_invalidate_cache_during_a_lookup_creates_a_file(
     assert [r[1] for r in writer_requests] == ["POST"]
 
 
+def test_write_after_rm_file_during_a_lookup_of_the_path_creates_a_file(
+    mock_drive,
+):
+    found = {"id": "A", "name": "item", "mimeType": "text/plain"}
+    finder, _ = mock_drive(listing(found))
+    remover, remover_requests = mock_drive(listing(found), response({}))
+    writer, writer_requests = mock_drive(response(dict(found, id="B")))
+    fs = filesystem(finder)
+    threads = finder.auth.thread_local
+    finder_http = finder.auth.thread_local.http
+    remover_http = remover.auth.thread_local.http
+    writer_http = writer.auth.thread_local.http
+    started, release = Event(), Event()
+    lookups = []
+
+    def pause(request):
+        started.set()
+        assert release.wait(5)
+
+    def look_up():
+        threads.http = reporting(finder_http, pause)
+        return fs.exists("root/item")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+
+        def look_up_before_the_trash(request):
+            if request[1] == "PATCH":
+                lookups.append(pool.submit(look_up))
+                assert started.wait(5)
+
+        threads.http = reporting(remover_http, look_up_before_the_trash)
+        try:
+            fs.rm_file("root/item")
+        finally:
+            release.set()
+        assert lookups[0].result(timeout=5)
+    threads.http = writer_http
+
+    fs.pipe_file("root/item", b"new")
+
+    assert [r[1] for r in remover_requests] == ["GET", "PATCH"]
+    assert [r[1] for r in writer_requests] == ["POST"]
+
+
 def test_write_after_exists_no_longer_finds_a_known_file_replaces_the_other(
     mock_drive,
 ):
@@ -2384,6 +2428,32 @@ def test_write_after_exists_found_a_lower_id_file_with_two_parents_replaces_it(
     assert fs.exists("root/dir/file")
 
     fs.pipe_file("root/dir/file", b"new")
+
+    assert requests[-1][1] == "PATCH"
+    assert urlsplit(requests[-1][0]).path.endswith("/files/A")
+
+
+def test_write_after_mv_renamed_a_file_with_two_parents_replaces_it(
+    mock_drive,
+):
+    old = {
+        "id": "A",
+        "name": "old",
+        "mimeType": "text/plain",
+        "parents": ["P", "X"],
+    }
+    new = dict(old, name="new")
+    drive, requests = mock_drive(
+        listing(folder("dir", "P")),
+        listing(),
+        listing(old),
+        response(new),
+        response(new),
+    )
+    fs = filesystem(drive)
+    fs.mv("root/dir/old", "root/dir/new")
+
+    fs.pipe_file("root/dir/new", b"data")
 
     assert requests[-1][1] == "PATCH"
     assert urlsplit(requests[-1][0]).path.endswith("/files/A")
