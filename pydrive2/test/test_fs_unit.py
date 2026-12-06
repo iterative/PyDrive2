@@ -3084,8 +3084,8 @@ def test_recursive_copy_after_a_listed_file_is_deleted_copies_the_rest(
     ]
 
 
-class GetAgainBeforeTransfer(Callback):
-    """Start another recursive get of the same folder before one file."""
+class ListAndGetBeforeTransfer(Callback):
+    """List the folder and download one file through the filesystem first."""
 
     def __init__(self, fs, path, source, target):
         super().__init__()
@@ -3096,34 +3096,81 @@ class GetAgainBeforeTransfer(Callback):
 
     def branched(self, path_1, path_2, **kwargs):
         if path_1 == self.path:
-            self.fs.get(self.source, self.target, recursive=True)
+            self.fs.find(self.source)
+            self.fs.get_file(self.path, self.target)
         return Callback()
 
 
-def test_nested_get_after_the_file_was_replaced_downloads_the_new_file(
+def test_recursive_get_after_a_callback_lists_a_replaced_file_keeps_the_listed_id(
+    mock_drive, tmp_path
+):
+    listed = dict(TEXT_FILE, id="Z")
+    replaced = dict(TEXT_FILE, id="B")
+    drive, requests = mock_drive(
+        listing(folder("source", "S")),
+        listing(listed),
+        listing(replaced),
+        listing(replaced),
+        ({"status": "200"}, b"new"),
+        DOWNLOAD,
+    )
+    fs = filesystem(drive)
+    callback = ListAndGetBeforeTransfer(
+        fs, "root/source/a.txt", "root/source", str(tmp_path / "new.txt")
+    )
+
+    fs.get(
+        "root/source", str(tmp_path / "out"), recursive=True, callback=callback
+    )
+
+    assert (tmp_path / "new.txt").read_bytes() == b"new"
+    assert (tmp_path / "out" / "a.txt").read_bytes() == b"data"
+    assert "name='a.txt'" in query(requests[3])["q"][0]
+    downloads = [urlsplit(uri).path for uri, *_ in requests[-2:]]
+    assert downloads == ["/drive/v3/files/B", "/drive/v3/files/Z"]
+
+
+def test_get_file_after_a_recursive_get_looks_the_path_up_again(
     mock_drive, tmp_path
 ):
     replaced = dict(TEXT_FILE, id="B")
     drive, requests = mock_drive(
         listing(folder("source", "S")),
         listing(TEXT_FILE),
+        DOWNLOAD,
         listing(replaced),
         ({"status": "200"}, b"new"),
-        DOWNLOAD,
     )
     fs = filesystem(drive)
-    nested = GetAgainBeforeTransfer(
-        fs, "root/source/a.txt", "root/source", str(tmp_path / "nested")
+    fs.get("root/source", str(tmp_path / "out"), recursive=True)
+
+    fs.get_file("root/source/a.txt", str(tmp_path / "again.txt"))
+
+    assert (tmp_path / "again.txt").read_bytes() == b"new"
+    assert "name='a.txt'" in query(requests[-2])["q"][0]
+    assert urlsplit(requests[-1][0]).path == "/drive/v3/files/B"
+
+
+def test_recursive_get_after_listing_a_file_with_two_parents_looks_it_up(
+    mock_drive, tmp_path
+):
+    shared = dict(TEXT_FILE, parents=["P", "Q"])
+    other = dict(TEXT_FILE, id="Z", parents=["Q"])
+    drive, requests = mock_drive(
+        listing(folder("source", "S")),
+        listing(folder("p", "P"), folder("q", "Q")),
+        listing(shared, other),
+        listing(shared),
+        DOWNLOAD,
+        listing(shared, other),
+        DOWNLOAD,
     )
 
-    fs.get(
-        "root/source", str(tmp_path / "out"), recursive=True, callback=nested
-    )
+    filesystem(drive).get("root/source", str(tmp_path / "out"), recursive=True)
 
-    assert (tmp_path / "nested" / "a.txt").read_bytes() == b"new"
-    assert (tmp_path / "out" / "a.txt").read_bytes() == b"data"
-    downloads = [urlsplit(uri).path for uri, *_ in requests[-2:]]
-    assert downloads == ["/drive/v3/files/B", "/drive/v3/files/A"]
+    assert (tmp_path / "out" / "q" / "a.txt").read_bytes() == b"data"
+    paths = [urlsplit(uri).path for uri, *_ in requests]
+    assert paths[4] == paths[6] == "/drive/v3/files/A"
 
 
 def test_recursive_put_uploads_files_and_creates_empty_folders(

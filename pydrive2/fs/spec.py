@@ -228,11 +228,62 @@ def _select_item_id(path, ids):
     raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
 
 
-def _remember_id(ids, path, item_id, is_folder):
-    """Keep the lowest ID at a path, as a lookup of the path would."""
-    known = ids.get(path)
-    if known is None or item_id < known[0]:
-        ids[path] = (item_id, is_folder)
+class _ListedTransfer:
+    """Run one fsspec get() or copy() by the IDs that its own listings return.
+
+    Callbacks still get the filesystem, so their calls look paths up again.
+    """
+
+    def __init__(self, fs):
+        self._fs = fs
+        self._ids: dict[str, tuple[str, bool]] | None = {}
+        self._unreachable: set[str] = set()
+
+    def __getattr__(self, name):
+        return getattr(self._fs, name)
+
+    # fsspec expands paths with these, and they must call find() on this object.
+    def expand_path(self, *args, **kwargs):
+        return AbstractFileSystem.expand_path(self, *args, **kwargs)
+
+    def glob(self, *args, **kwargs):
+        return AbstractFileSystem.glob(self, *args, **kwargs)
+
+    def find(self, *args, **kwargs):
+        return self._fs.find(*args, _transfer=self, **kwargs)
+
+    def listed(self, parent, item):
+        """Keep the lowest ID at a path, as a lookup of the path would."""
+        if self._ids is None:
+            return
+        if item.ambiguous:
+            # A listing of several folders places such an item under only one.
+            self._ids = None
+            return
+        path = posixpath.join(parent, item.name)
+        if parent in self._unreachable or "/" in item.name:
+            # A lookup splits paths at slashes and cannot reach it.
+            if item.is_folder:
+                self._unreachable.add(path)
+            return
+        known = self._ids.get(path)
+        if known is None or item.id < known[0]:
+            self._ids[path] = (item.id, item.is_folder)
+
+    def _known(self, path):
+        return self._ids.get(path) if self._ids else None
+
+    def isdir(self, path):
+        known = self._known(path)
+        return self._fs.isdir(path) if known is None else known[1]
+
+    def get_file(self, rpath, lpath, **kwargs):
+        listed = self._known(rpath)
+        return self._fs.get_file(rpath, lpath, _listed=listed, **kwargs)
+
+    def cp_file(self, path1, path2, **kwargs):
+        listed = self._known(path1)
+        return self._fs.cp_file(path1, path2, _listed=listed, **kwargs)
 
 
 class GDriveAuthError(AuthError):
@@ -614,7 +665,6 @@ class GDriveFileSystem(AbstractFileSystem):
         self._root_lock = threading.RLock()
         self._root_metadata: dict = {}
         self._creation_locks: WeakValueDictionary = WeakValueDictionary()
-        self._listed = threading.local()
         self._forget_new_ids()
 
         if not google_auth:
@@ -891,14 +941,11 @@ class GDriveFileSystem(AbstractFileSystem):
         match, _ = self._lookup_path(base)
         return _select_item_id(path, match.ids)
 
-    def _lookup_item(self, path):
+    def _lookup_item(self, path, listed=None):
         """Return the ID at a path and whether it is a folder."""
-        root, base = self._split_mounted_path(path)
-        listed = getattr(self._listed, "ids", None)
-        if listed and base:
-            known = listed.get(posixpath.join(root, base).rstrip("/"))
-            if known is not None:
-                return known
+        if listed is not None:
+            return listed
+        _, base = self._split_mounted_path(path)
         match, _ = self._lookup_path(base)
         item_id = _select_item_id(path, match.ids)
         if base or self.root in _ROOT_ALIASES:
@@ -1190,7 +1237,7 @@ class GDriveFileSystem(AbstractFileSystem):
             # The root is in the trash, so nothing under it exists.
             return {} if detail else []
         start = posixpath.join(root, base).rstrip("/")
-        listed = getattr(self._listed, "ids", None)
+        transfer = kwargs.get("_transfer")
         check_empty_root = False
         if not base and root not in _ROOT_ALIASES:
             if self._root_metadata.get("mimeType") == FOLDER_MIME_TYPE:
@@ -1215,7 +1262,6 @@ class GDriveFileSystem(AbstractFileSystem):
                 entry = file.entry(start)
             contents.append(entry)
         fields = _LIST_FIELDS if detail else _NAME_FIELDS
-        unreachable: set[str] = set()
         for parent, children in self._walk_folders(
             start, match.folders, resolver.generation, maxdepth, fields
         ):
@@ -1223,19 +1269,13 @@ class GDriveFileSystem(AbstractFileSystem):
                 check_empty_root = False
             preferred = _preferred_ids(children, withdirs) if detail else {}
             for item in _drain(children):
-                name = posixpath.join(parent, item.name)
-                if listed is None:
-                    pass
-                elif parent in unreachable or "/" in item.name:
-                    # A lookup splits paths at slashes and cannot reach it.
-                    if item.is_folder:
-                        unreachable.add(name)
-                else:
-                    _remember_id(listed, name, item.id, item.is_folder)
+                if transfer is not None:
+                    transfer.listed(parent, item)
                 if item.is_folder and not withdirs:
                     continue
                 if preferred and item.id != preferred.get(item.name, item.id):
                     continue
+                name = posixpath.join(parent, item.name)
                 contents.append(item.entry(name, detail))
 
         if check_empty_root:
@@ -1250,25 +1290,15 @@ class GDriveFileSystem(AbstractFileSystem):
         contents.sort()
         return contents
 
-    @contextmanager
-    def _remember_listed_ids(self):
-        """Keep the IDs that listings return on this thread until the end."""
-        outer = getattr(self._listed, "ids", None)
-        self._listed.ids = {}
-        try:
-            yield
-        finally:
-            self._listed.ids = outer
-
+    @wraps(AbstractFileSystem.get)
     def get(self, *args, **kwargs):
         # Each listed file is downloaded by its listed ID, without a lookup.
-        with self._remember_listed_ids():
-            return super().get(*args, **kwargs)
+        return AbstractFileSystem.get(_ListedTransfer(self), *args, **kwargs)
 
+    @wraps(AbstractFileSystem.copy)
     def copy(self, *args, **kwargs):
         # Each listed file is copied by its listed ID, without a lookup.
-        with self._remember_listed_ids():
-            return super().copy(*args, **kwargs)
+        return AbstractFileSystem.copy(_ListedTransfer(self), *args, **kwargs)
 
     def upload_fobj(self, stream, rpath, callback=None, **kwargs):
         parent, name = self._split_file_path(rpath)
@@ -1303,7 +1333,7 @@ class GDriveFileSystem(AbstractFileSystem):
     def cp_file(self, lpath, rpath, **kwargs):
         """Ask Drive to copy the file directly into the destination folder."""
         self._split_mounted_path(rpath)
-        source_id, is_folder = self._lookup_item(lpath)
+        source_id, is_folder = self._lookup_item(lpath, kwargs.get("_listed"))
         if is_folder:
             self.makedirs(rpath, exist_ok=True)
             return
@@ -1420,7 +1450,9 @@ class GDriveFileSystem(AbstractFileSystem):
 
     def get_file(self, rpath, lpath, callback=None, block_size=None, **kwargs):
         with _translate_not_found(rpath):
-            item_id, is_folder = self._lookup_item(rpath)
+            item_id, is_folder = self._lookup_item(
+                rpath, kwargs.get("_listed")
+            )
             if is_folder:
                 os.makedirs(lpath, exist_ok=True)
                 return None

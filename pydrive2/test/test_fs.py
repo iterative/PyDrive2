@@ -769,16 +769,23 @@ def test_recursive_copy_after_making_a_tree_searches_for_no_file_name(
     assert fs.cat_file(target + "/same.txt") == same
 
 
-def test_get_file_after_a_recursive_get_looks_the_path_up_again(
-    fs, listed_tree, tmp_path, answered_requests
+def test_get_of_a_glob_after_making_a_tree_sends_only_its_listing_and_downloads(
+    fs_factory, listed_tree, tmp_path, answered_requests
 ):
-    fs.get(listed_tree, str(tmp_path / "target"), recursive=True)
+    target = tmp_path / "target"
+    lister, _ = fs_factory()
+    lister.glob(listed_tree + "/*.txt")
+    listing = len(answered_requests)
     answered_requests.clear()
 
-    fs.get_file(listed_tree + "/a.txt", str(tmp_path / "again.txt"))
+    getter, _ = fs_factory()
+    getter.get(listed_tree + "/*.txt", str(target))
 
-    assert len(answered_requests) == 2
-    assert len(downloads(answered_requests)) == 1
+    assert len(downloads(answered_requests)) == 2
+    assert len(answered_requests) == listing + 2
+    assert (target / "a.txt").read_bytes() == b"a"
+    same = getter.cat_file(listed_tree + "/same.txt")
+    assert (target / "same.txt").read_bytes() == same
 
 
 def test_recursive_copy_after_making_names_with_slashes_copies_what_a_lookup_finds(
