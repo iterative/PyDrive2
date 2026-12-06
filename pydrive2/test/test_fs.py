@@ -3,6 +3,7 @@ import json
 import os
 import posixpath
 import secrets
+import time
 import uuid
 from concurrent import futures
 from io import StringIO
@@ -13,7 +14,7 @@ import pytest
 from googleapiclient.http import HttpRequest
 
 from pydrive2.drive import GoogleDrive
-from pydrive2.files import FOLDER_MIME_TYPE
+from pydrive2.files import FOLDER_MIME_TYPE, ApiRequestError
 from pydrive2.fs import GDriveFileSystem
 from pydrive2.test.test_util import (
     GDRIVE_USER_CREDENTIALS_DATA,
@@ -54,8 +55,9 @@ def fs_factory(base_remote_dir, service_auth):
     yield _create_fs
 
     GDriveFileSystem.cachable = True
-    fs = GDriveFileSystem(base_remote_dir, service_auth)
-    fs.rm_file(base_remote_dir)
+    # Delete for good, so test runs do not fill the trash.
+    base_folder = GoogleDrive(service_auth).CreateFile({"id": base_item["id"]})
+    pydrive_retry(base_folder.Delete)
 
 
 @pytest.fixture
@@ -822,6 +824,172 @@ def test_cp_file_of_a_shortcut_after_the_answer_was_lost_leaves_one_copy(
     fs.cp_file(f"root/{workspace_files}-link", remote_dir + "/copy")
     assert len(lost) == 1
     assert items_below(fs_factory()[0], remote_dir) == ["copy"]
+
+
+@pytest.fixture
+def sent_requests(service_auth, monkeypatch):
+    """The method and path of every request of this thread that Drive did.
+
+    A request that Drive refused, for example with a rate limit, and that
+    the filesystem then repeated, counts once.
+    """
+    http = service_auth.Get_Http_Object()
+    send = http.request
+    sent = []
+
+    def request(uri, method="GET", **kwargs):
+        response, content = send(uri, method, **kwargs)
+        if response.status < 400:
+            sent.append((method, urlsplit(uri).path))
+        return response, content
+
+    monkeypatch.setattr(http, "request", request)
+    monkeypatch.setattr(service_auth.thread_local, "http", http, raising=False)
+    return sent
+
+
+def make_tree(fs, path):
+    fs.pipe_file(path + "/a.txt", b"a")
+    fs.pipe_file(path + "/b.txt", b"b")
+    fs.pipe_file(path + "/sub/c.txt", b"c")
+
+
+def create_item(drive, name, parent, folder=False):
+    """Create a folder, or a file whose content is its name."""
+    metadata = {"name": name, "parents": [parent]}
+    if folder:
+        metadata["mimeType"] = "application/vnd.google-apps.folder"
+    item = drive.CreateFile(metadata)
+    if not folder:
+        item.SetContentString(name)
+    pydrive_retry(item.Upload)
+    return item
+
+
+@pytest.fixture
+def tree(service_auth, fs_factory):
+    """A folder with a.txt, sub/c.txt and a file in the trash.
+
+    Returns the module folder's ID, the folder's path under that ID, and
+    the IDs of everything in the folder.
+    """
+    _, base_item = fs_factory()
+    drive = GoogleDrive(service_auth)
+    ids = {}
+
+    def create(name, parent, folder=False):
+        item = create_item(drive, name, parent, folder)
+        ids[name] = item["id"]
+        return item
+
+    name = uuid.uuid4().hex
+    top = create(name, base_item["id"], folder=True)["id"]
+    create("a.txt", top)
+    create("c.txt", create("sub", top, folder=True)["id"])
+    pydrive_retry(create("trashed.txt", top).Trash)
+    return base_item["id"], f"{base_item['id']}/{name}", ids
+
+
+@pytest.mark.parametrize(
+    ("trash_only", "removed_file"),
+    [(True, "is in the trash"), (False, "is gone")],
+    ids=["trash", "delete"],
+)
+def test_rm_recursive_removes_a_folder_tree_with_one_write(
+    service_auth, tree, sent_requests, trash_only, removed_file
+):
+    root, path, ids = tree
+    fs = GDriveFileSystem(root, service_auth, trash_only=trash_only)
+
+    fs.rm(path, recursive=True)
+
+    reads = [request for request in sent_requests if request[0] == "GET"]
+    assert len(sent_requests) - len(reads) == 1
+    assert len(reads) <= 5
+    assert not GDriveFileSystem(root, service_auth).exists(path)
+    # Drive removes what is in a folder in the background.
+    states = states_after_waiting(service_auth, ids.values(), removed_file)
+    assert states == dict.fromkeys(ids.values(), removed_file)
+
+
+def states_after_waiting(service_auth, file_ids, expected, timeout=180):
+    """The state of each file once all are as expected, or at the deadline."""
+    deadline = time.monotonic() + timeout
+    pause = 1
+    states = {}
+    while True:
+        for file_id in file_ids:
+            if states.get(file_id) != expected:
+                states[file_id] = state_on_drive(service_auth, file_id)
+        if set(states.values()) == {expected}:
+            return states
+        if time.monotonic() > deadline:
+            return states
+        time.sleep(pause)
+        pause = min(2 * pause, 10)
+
+
+def state_on_drive(service_auth, file_id):
+    item = GoogleDrive(service_auth).CreateFile({"id": file_id})
+    try:
+        pydrive_retry(item.FetchMetadata, fields="trashed")
+    except ApiRequestError as error:
+        if error.error["code"] == 404:
+            return "is gone"
+        raise
+    return "is in the trash" if item["trashed"] else "is in place"
+
+
+def test_rm_recursive_of_a_path_two_folders_share_raises_and_keeps_both(
+    service_auth, fs_factory
+):
+    _, base_item = fs_factory()
+    drive = GoogleDrive(service_auth)
+    name = uuid.uuid4().hex
+    top = create_item(drive, name, base_item["id"], folder=True)["id"]
+    for file_name in ("a.txt", "b.txt"):
+        folder = create_item(drive, "dup", top, folder=True)
+        create_item(drive, file_name, folder["id"])
+    fs = GDriveFileSystem(base_item["id"], service_auth)
+    path = f"{base_item['id']}/{name}"
+
+    with pytest.raises(FileExistsError):
+        fs.rm([path + "/dup", path + "/dup/b.txt"], recursive=True)
+
+    kept = GDriveFileSystem(base_item["id"], service_auth).find(path)
+    assert kept == [path + "/dup/a.txt", path + "/dup/b.txt"]
+
+
+def test_rm_without_recursive_of_a_folder_with_files_raises_and_keeps_them(
+    fs, fs_factory, remote_dir
+):
+    make_tree(fs, remote_dir + "/tree")
+    with pytest.raises(OSError) as error:
+        fs.rm(remote_dir + "/tree")
+    assert error.value.errno == errno.ENOTEMPTY
+    kept = fs_factory()[0].find(remote_dir + "/tree")
+    assert [path.removeprefix(remote_dir) for path in kept] == [
+        "/tree/a.txt",
+        "/tree/b.txt",
+        "/tree/sub/c.txt",
+    ]
+
+
+def test_rm_without_recursive_of_an_empty_folder_removes_it(
+    fs, fs_factory, remote_dir
+):
+    fs.makedirs(remote_dir + "/empty")
+    fs.rm(remote_dir + "/empty")
+    assert not fs_factory()[0].exists(remote_dir + "/empty")
+
+
+@pytest.mark.parametrize("recursive", [False, True])
+def test_rm_of_a_path_iterator_removes_the_file(
+    fs, fs_factory, remote_dir, recursive
+):
+    fs.touch(remote_dir + "/a.txt")
+    fs.rm(iter([remote_dir + "/a.txt"]), recursive=recursive)
+    assert not fs_factory()[0].exists(remote_dir + "/a.txt")
 
 
 @pytest.fixture
