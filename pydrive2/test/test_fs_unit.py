@@ -3173,6 +3173,55 @@ def test_recursive_get_after_listing_a_file_with_two_parents_looks_it_up(
     assert paths[4] == paths[6] == "/drive/v3/files/A"
 
 
+def test_recursive_copy_after_a_listed_destination_file_became_a_folder_copies_into_it(
+    mock_drive,
+):
+    listed = {"name": "out", "id": "O", "mimeType": "text/plain"}
+    drive, requests = mock_drive(
+        listing(folder("source", "S")),
+        listing(listed),
+        listing(folder("out", "D")),
+        response(folder("out", "D")),
+        listing(),
+        response({"id": "new-1"}),
+        response({"id": "new-2"}),
+    )
+
+    filesystem(drive).copy("root/source", "root/source/out", recursive=True)
+
+    created, copied = (json.loads(body) for _, _, body, *_ in requests[-2:])
+    assert (created["name"], created["parents"]) == ("source", ["D"])
+    assert urlsplit(requests[-1][0]).path == "/drive/v3/files/O/copy"
+    assert copied["parents"] == [created["id"]]
+
+
+class CsvOnlyFileSystem(GDriveFileSystem):
+    def glob(self, path, **kwargs):
+        matches = super().glob(path, **kwargs)
+        return [match for match in matches if match.endswith(".csv")]
+
+
+def test_get_after_a_subclass_changes_glob_downloads_only_its_matches(
+    mock_drive, tmp_path
+):
+    csv = {"name": "a.csv", "id": "A", "mimeType": "text/csv"}
+    text = {"name": "b.txt", "id": "B", "mimeType": "text/plain"}
+    drive, _ = mock_drive(
+        listing(csv, text),
+        listing(csv),
+        response(dict(csv, size="4")),
+        listing(csv),
+        DOWNLOAD,
+    )
+    fs = CsvOnlyFileSystem(
+        "root", google_auth=drive.auth, skip_instance_cache=True
+    )
+
+    fs.get("root/*", str(tmp_path / "out"))
+
+    assert [path.name for path in (tmp_path / "out").iterdir()] == ["a.csv"]
+
+
 def test_recursive_put_uploads_files_and_creates_empty_folders(
     mock_drive, tmp_path
 ):
