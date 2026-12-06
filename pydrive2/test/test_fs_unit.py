@@ -3195,15 +3195,35 @@ def test_recursive_copy_after_a_listed_destination_file_became_a_folder_copies_i
         response(folder("out", "D")),
         listing(),
         response({"id": "new-1"}),
+        listing(),
         response({"id": "new-2"}),
     )
 
     filesystem(drive).copy("root/source", "root/source/out", recursive=True)
 
-    created, copied = (json.loads(body) for _, _, body, *_ in requests[-2:])
-    assert (created["name"], created["parents"]) == ("source", ["D"])
-    assert urlsplit(requests[-1][0]).path == "/drive/v3/files/O/copy"
-    assert copied["parents"] == [created["id"]]
+    created = [
+        json.loads(body) for _, verb, body, *_ in requests if verb == "POST"
+    ]
+    folders = [
+        (item["name"], item["parents"], item["mimeType"]) for item in created
+    ]
+    assert folders == [
+        ("source", ["D"], FOLDER_MIME_TYPE),
+        ("out", ["new-1"], FOLDER_MIME_TYPE),
+    ]
+
+
+def test_copy_of_a_glob_to_a_tuple_of_paths_copies_the_match(mock_drive):
+    drive, requests = mock_drive(
+        listing(folder("source", "S")),
+        listing(TEXT_FILE),
+        response({"id": "new-1"}),
+    )
+
+    filesystem(drive).copy("root/source/*.txt", ("root/b.txt",))
+
+    assert urlsplit(requests[-1][0]).path == "/drive/v3/files/A/copy"
+    assert json.loads(requests[-1][2])["name"] == "b.txt"
 
 
 class CsvOnlyFileSystem(GDriveFileSystem):
@@ -3313,29 +3333,33 @@ def test_recursive_get_after_listing_a_nameless_folder_keeps_the_sibling_id(
     assert urlsplit(requests[-1][0]).path == "/drive/v3/files/Z"
 
 
-def test_recursive_get_of_a_glob_after_a_match_is_trashed_reads_the_listed_file(
+def test_recursive_get_of_a_glob_after_its_match_was_replaced_downloads_the_new_file(
     mock_drive, tmp_path
 ):
+    replaced = dict(TEXT_FILE, id="B")
     drive, requests = mock_drive(
         listing(folder("source", "S")),
-        listing(TEXT_FILE, folder("d", "D")),
-        # a.txt is trashed after the glob lists it, so later lookups miss it.
-        listing(),
-        listing(),
-        listing(),
-        DOWNLOAD,
+        listing(TEXT_FILE),
+        listing(replaced),
+        listing(replaced),
+        ({"status": "200"}, b"new"),
     )
 
     filesystem(drive).get(
-        "root/source/*", str(tmp_path / "out"), recursive=True
+        "root/source/*.txt", str(tmp_path / "out"), recursive=True
     )
 
-    assert (tmp_path / "out" / "a.txt").read_bytes() == b"data"
-    assert urlsplit(requests[-1][0]).path == "/drive/v3/files/A"
+    assert urlsplit(requests[-1][0]).path == "/drive/v3/files/B"
 
 
 @pytest.mark.parametrize(
-    "destination", ["root/source/out", "gdrive://root/source/out"]
+    "destination",
+    [
+        "root/source/out",
+        "gdrive://root/source/out",
+        "root//source/out",
+        "gdrive:///source/out",
+    ],
 )
 def test_copy_of_a_glob_after_a_listed_destination_became_a_folder_copies_into_it(
     mock_drive, destination

@@ -15,6 +15,7 @@ from collections import deque
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from functools import wraps
+from glob import has_magic
 from http.client import IncompleteRead
 from itertools import count, islice, pairwise
 from operator import attrgetter
@@ -236,7 +237,11 @@ class _ListedTransfer:
 
     def __init__(self, fs, destination=None):
         self._fs = fs
-        self._destination = destination and fs._strip_protocol(destination)
+        self._destination = (
+            posixpath.join(*fs.split_path(destination)).rstrip("/")
+            if isinstance(destination, str)
+            else None
+        )
         self._ids: dict[str, tuple[str, bool]] | None = {}
         self._unreachable: set[str] = set()
 
@@ -277,11 +282,13 @@ class _ListedTransfer:
         self._ids = None
 
     def _known(self, path):
-        return self._ids.get(path) if self._ids else None
+        # fsspec places a copy by the destination's current type.
+        if not self._ids or path == self._destination:
+            return None
+        return self._ids.get(path)
 
     def isdir(self, path):
-        # fsspec places a copy by the destination's current type.
-        known = None if path == self._destination else self._known(path)
+        known = self._known(path)
         return self._fs.isdir(path) if known is None else known[1]
 
     def get_file(self, rpath, lpath, callback=None, block_size=None, **kwargs):
@@ -1314,28 +1321,34 @@ class GDriveFileSystem(AbstractFileSystem):
         contents.sort()
         return contents
 
-    def _transfer(self, source, destination=None):
+    def _transfer(self, source, recursive, destination=None):
         """Return the object that fsspec's get() or copy() should run on."""
         # Listed IDs need PyDrive2's own methods and one source path or glob.
+        # fsspec looks up each match of a recursive glob by name anyway.
         if (
             type(self) is GDriveFileSystem
             and isinstance(source, str)
+            and not (recursive and has_magic(source))
             and _TRANSFER_HOOKS.isdisjoint(vars(self))
         ):
             return _ListedTransfer(self, destination)
         return self
 
     @wraps(AbstractFileSystem.get)
-    def get(self, rpath, *args, **kwargs):
+    def get(self, rpath, lpath, recursive=False, *args, **kwargs):
         # Each listed file is downloaded by its listed ID, without a lookup.
-        transfer = self._transfer(rpath)
-        return AbstractFileSystem.get(transfer, rpath, *args, **kwargs)
+        transfer = self._transfer(rpath, recursive)
+        return AbstractFileSystem.get(
+            transfer, rpath, lpath, recursive, *args, **kwargs
+        )
 
     @wraps(AbstractFileSystem.copy)
-    def copy(self, path1, path2, *args, **kwargs):
+    def copy(self, path1, path2, recursive=False, *args, **kwargs):
         # Each listed file is copied by its listed ID, without a lookup.
-        transfer = self._transfer(path1, destination=path2)
-        return AbstractFileSystem.copy(transfer, path1, path2, *args, **kwargs)
+        transfer = self._transfer(path1, recursive, path2)
+        return AbstractFileSystem.copy(
+            transfer, path1, path2, recursive, *args, **kwargs
+        )
 
     def upload_fobj(self, stream, rpath, callback=None, **kwargs):
         parent, name = self._split_file_path(rpath)

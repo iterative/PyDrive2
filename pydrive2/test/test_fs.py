@@ -673,28 +673,16 @@ def test_recursive_get_downloads_a_folder_addressed_by_its_id(
     assert (target / "a.txt").read_bytes() == b"a"
 
 
-def add_item(drive, name, parent, content=None):
-    """Create a file with this content, or a folder, as another client can."""
-    metadata = {"name": name, "parents": [parent]}
-    if content is None:
-        metadata["mimeType"] = FOLDER_MIME_TYPE
-    item = drive.CreateFile(metadata)
-    if content is not None:
-        item.SetContentString(content)
-    pydrive_retry(item.Upload)
-    return item["id"]
-
-
 @pytest.fixture(scope="module")
-def listed_tree(fs_factory, base_remote_dir):
+def listed_tree(service_auth, fs_factory, base_remote_dir):
     """A folder with a file, a subfolder and two files of one name."""
-    fs, base_item = fs_factory()
     name = uuid.uuid4().hex
-    folder = add_item(fs.client, name, base_item["id"])
-    add_item(fs.client, "a.txt", folder, "a")
-    add_item(fs.client, "b.txt", add_item(fs.client, "nested", folder), "b")
-    add_item(fs.client, "same.txt", folder, "first")
-    add_item(fs.client, "same.txt", folder, "second")
+    folder = create_on_drive(service_auth, fs_factory()[1]["id"], name)["id"]
+    create_on_drive(service_auth, folder, "a.txt", "a")
+    nested = create_on_drive(service_auth, folder, "nested")["id"]
+    create_on_drive(service_auth, nested, "b.txt", "b")
+    create_on_drive(service_auth, folder, "same.txt", "first")
+    create_on_drive(service_auth, folder, "same.txt", "second")
     return f"{base_remote_dir}/{name}"
 
 
@@ -789,18 +777,15 @@ def test_get_of_a_glob_after_making_a_tree_sends_only_its_listing_and_downloads(
 
 
 def test_recursive_copy_after_making_names_with_slashes_copies_what_a_lookup_finds(
-    fs_factory, base_remote_dir
+    service_auth, fs, remote_dir, remote_dir_id
 ):
-    fs, base_item = fs_factory()
-    name = uuid.uuid4().hex
-    folder = add_item(fs.client, name, base_item["id"])
-    add_item(fs.client, "a.txt", folder, "a")
-    add_item(fs.client, "../escaped.txt", folder, "escaped")
-    add_item(fs.client, "c.txt", add_item(fs.client, "x/y", folder), "c")
-    source = f"{base_remote_dir}/{name}"
-    target = source + "-copy"
+    create_on_drive(service_auth, remote_dir_id, "a.txt", "a")
+    create_on_drive(service_auth, remote_dir_id, "../escaped.txt", "escaped")
+    slashed = create_on_drive(service_auth, remote_dir_id, "x/y")["id"]
+    create_on_drive(service_auth, slashed, "c.txt", "c")
+    target = remote_dir + "-copy"
 
-    fs.copy(source, target, recursive=True)
+    fs.copy(remote_dir, target, recursive=True)
 
     assert fs.find(target) == [target + "/a.txt"]
 
@@ -820,25 +805,23 @@ class RemoveBeforeTransfer(fsspec.Callback):
 
 
 def test_recursive_get_after_another_client_deletes_a_listed_file_raises(
-    fs_factory, base_remote_dir, tmp_path
+    service_auth, fs, base_remote_dir, remote_dir, remote_dir_id, tmp_path
 ):
-    fs, base_item = fs_factory()
-    name = uuid.uuid4().hex
-    add_item(
-        fs.client, "a.txt", add_item(fs.client, name, base_item["id"]), "a"
-    )
-    source = f"{base_remote_dir}/{name}"
+    create_on_drive(service_auth, remote_dir_id, "a.txt", "a")
     other = GDriveFileSystem(
         base_remote_dir,
         fs.client.auth,
         trash_only=False,
         skip_instance_cache=True,
     )
-    removal = RemoveBeforeTransfer(source + "/a.txt", other)
+    removal = RemoveBeforeTransfer(remote_dir + "/a.txt", other)
 
     with pytest.raises(FileNotFoundError):
         fs.get(
-            source, str(tmp_path / "target"), recursive=True, callback=removal
+            remote_dir,
+            str(tmp_path / "target"),
+            recursive=True,
+            callback=removal,
         )
 
 
