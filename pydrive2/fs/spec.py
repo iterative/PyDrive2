@@ -882,28 +882,24 @@ class GDriveFileSystem(AbstractFileSystem):
     def _lookup_path(self, path, *, folders_only=False):
         if not path:
             return _PathMatch([self.root]), self._dirs.generation
-        found_at = self._known_files.revision
+        revision = self._known_files.revision
         resolver = self._resolver()
         match = resolver.resolve(path, folders_only=folders_only)
-        name = posixpath.basename(path)
-        # Add the lowest ID under each parent last, so it is the one kept.
-        items = sorted(match.files, key=attrgetter("id"), reverse=True)
+        files = [
+            (item.parent, item.id, item.mime_type)
+            for item in match.files
+            if item.parent is not None
+        ]
         with self._dirs.lock:
             # A lookup that a change overtook must not bring back old files.
-            if resolver.generation != self._dirs.generation:
-                return match, resolver.generation
-            # What the listing found replaces what was known under each parent.
-            for parent in match.searched:
-                self._known_files.discard(parent, name, found_at=found_at)
-            for item in items:
-                if item.parent is not None:
-                    self._known_files.add(
-                        item.parent,
-                        item.name,
-                        item.id,
-                        item.mime_type,
-                        found_at=found_at,
-                    )
+            # A folder lookup, as ls() makes, does not make files replaceable.
+            if (
+                resolver.generation == self._dirs.generation
+                and not folders_only
+            ):
+                self._known_files.found(
+                    match.searched, posixpath.basename(path), files, revision
+                )
         return match, resolver.generation
 
     def _canonical_id(self, folder_id):

@@ -453,25 +453,33 @@ class KnownFiles:
             tuple[str, str], tuple[str, str | None, int]
         ] = OrderedDict()
 
-    def add(self, parent, name, file_id, mime_type, *, found_at=None):
-        """Remember a file; a created one does not displace a lower ID.
-
-        A file found by a lookup that started at revision found_at also
-        replaces an entry stored before that lookup.
-        """
-        key = (parent, name)
+    def add(self, parent, name, file_id, mime_type):
+        """Remember a file; it does not displace a lower ID, as reads pick."""
         with self._lock:
-            known = self._files.get(key)
-            if (
-                known is None
-                or file_id < known[0]
-                or (found_at is not None and known[2] <= found_at)
-            ):
-                self.revision += 1
-                self._files[key] = (file_id, mime_type, self.revision)
-            self._files.move_to_end(key)
-            if len(self._files) > self.limit:
-                self._files.popitem(last=False)
+            self._add((parent, name), file_id, mime_type)
+
+    def found(self, parents, name, files, revision):
+        """Record a lookup's answer in one step, so readers see all or none.
+
+        It replaces what was known under each parent it read, except files
+        stored after the lookup started at this revision.
+        """
+        with self._lock:
+            for parent in parents:
+                known = self._files.get((parent, name))
+                if known is not None and known[2] <= revision:
+                    del self._files[parent, name]
+            for parent, file_id, mime_type in files:
+                self._add((parent, name), file_id, mime_type)
+
+    def _add(self, key, file_id, mime_type):
+        known = self._files.get(key)
+        if known is None or file_id < known[0]:
+            self.revision += 1
+            self._files[key] = (file_id, mime_type, self.revision)
+        self._files.move_to_end(key)
+        if len(self._files) > self.limit:
+            self._files.popitem(last=False)
 
     def get(self, parents, name):
         """Return (ID, type, parent) of the lowest known ID, as reads pick."""
@@ -485,15 +493,9 @@ class KnownFiles:
                     found.append((file_id, mime_type, parent))
         return min(found, default=None)
 
-    def discard(self, parent, name, *, found_at=None):
-        """Forget a file, or with found_at only one stored before that lookup."""
-        key = (parent, name)
+    def discard(self, parent, name):
         with self._lock:
-            known = self._files.get(key)
-            if known is not None and (
-                found_at is None or known[2] <= found_at
-            ):
-                del self._files[key]
+            self._files.pop((parent, name), None)
 
     def clear(self):
         with self._lock:
