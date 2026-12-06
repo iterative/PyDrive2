@@ -1052,3 +1052,70 @@ def test_rm_without_recursive_of_an_empty_folder_removes_it(
     fs.makedirs(remote_dir + "/empty")
     fs.rm(remote_dir + "/empty")
     assert not fs_factory()[0].exists(remote_dir + "/empty")
+
+
+@pytest.mark.parametrize("recursive", [False, True])
+def test_rm_of_a_path_iterator_removes_the_file(
+    fs, fs_factory, remote_dir, recursive
+):
+    fs.touch(remote_dir + "/a.txt")
+    fs.rm(iter([remote_dir + "/a.txt"]), recursive=recursive)
+    assert not fs_factory()[0].exists(remote_dir + "/a.txt")
+
+
+@pytest.fixture
+def folder_with_a_file(service_auth, fs_factory, request):
+    drive = GoogleDrive(service_auth)
+    base_id = fs_factory()[1]["id"]
+    folder = drive.CreateFile(
+        {
+            "name": uuid.uuid4().hex,
+            "mimeType": "application/vnd.google-apps.folder",
+            "parents": [base_id],
+        }
+    )
+    pydrive_retry(folder.Upload)
+    request.addfinalizer(lambda: pydrive_retry(folder.Delete))
+    file = drive.CreateFile({"name": "a.txt", "parents": [folder["id"]]})
+    file.SetContentString("a")
+    pydrive_retry(file.Upload)
+    return folder["id"]
+
+
+def assert_missing(fs, root):
+    child = f"{root}/a.txt"
+    for path in (root, child):
+        with pytest.raises(FileNotFoundError):
+            fs.ls(path)
+        with pytest.raises(FileNotFoundError):
+            fs.info(path)
+        assert not fs.exists(path)
+    with pytest.raises(FileNotFoundError):
+        fs.cat_file(child)
+    # As for any missing path, find() and walk() return nothing.
+    assert fs.find(root) == []
+    assert fs.find(child) == []
+    assert list(fs.walk(root)) == []
+    # Drive accepts new files in a trashed folder.
+    with pytest.raises(FileNotFoundError):
+        fs.pipe_file(f"{root}/c.txt", b"c")
+    with pytest.raises(FileNotFoundError):
+        fs.rm_file(root)
+
+
+def test_folder_id_root_trashed_by_another_client_is_missing_with_or_without_cache(
+    service_auth, folder_with_a_file
+):
+    root = folder_with_a_file
+    cached = GDriveFileSystem(root, service_auth, skip_instance_cache=True)
+    assert cached.ls(root) == [f"{root}/a.txt"]
+    # After a write the filesystem holds IDs that Drive generated for later ones.
+    cached.pipe_file(f"{root}/b.txt", b"b")
+
+    pydrive_retry(GoogleDrive(service_auth).CreateFile({"id": root}).Trash)
+
+    # The filesystem learns of changes by other clients when told to.
+    cached.invalidate_cache()
+    assert_missing(cached, root)
+    new = GDriveFileSystem(root, service_auth, skip_instance_cache=True)
+    assert_missing(new, root)
