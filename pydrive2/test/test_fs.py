@@ -1112,6 +1112,16 @@ def test_write_after_makedirs_of_the_path_raises_and_creates_no_file(
     assert fs_factory()[0].ls(remote_dir) == [remote_dir + "/dir/"]
 
 
+def test_write_after_mv_of_a_folder_to_the_path_raises_and_creates_no_file(
+    fs, fs_factory, remote_dir
+):
+    fs.makedirs(remote_dir + "/old")
+    fs.mv(remote_dir + "/old", remote_dir + "/dir")
+    with pytest.raises(IsADirectoryError):
+        fs.pipe_file(remote_dir + "/dir", b"data")
+    assert fs_factory()[0].ls(remote_dir) == [remote_dir + "/dir/"]
+
+
 @pytest.mark.parametrize("suffix", ["", "-link"], ids=["doc", "shortcut"])
 def test_write_after_exists_found_a_doc_or_shortcut_raises_permission_error(
     fs, workspace_files, suffix

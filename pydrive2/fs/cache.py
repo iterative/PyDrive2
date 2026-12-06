@@ -208,6 +208,13 @@ class DirectoryCache:
                 for parent in parents
             )
 
+    def has_child_folder(self, parents, name):
+        """Whether a folder of this name is known under one of these parents."""
+        with self.lock:
+            return any(
+                self.children.get(parent, {}).get(name) for parent in parents
+            )
+
     def _parents_of_path(self, path):
         parent, _, name = path.rpartition("/")
         return self._known_folder_ids(parent), name
@@ -440,17 +447,28 @@ class KnownFiles:
     def __init__(self, limit: int):
         self.limit = limit
         self._lock = Lock()
-        self._files: OrderedDict[tuple[str, str], tuple[str, str | None]] = (
-            OrderedDict()
-        )
+        # Counts stored entries, so a lookup can tell which ones are newer.
+        self.revision = 0
+        self._files: OrderedDict[
+            tuple[str, str], tuple[str, str | None, int]
+        ] = OrderedDict()
 
-    def add(self, parent, name, file_id, mime_type, *, looked_up=False):
-        """Remember a file; a created one does not displace a lower ID."""
+    def add(self, parent, name, file_id, mime_type, *, found_at=None):
+        """Remember a file; a created one does not displace a lower ID.
+
+        A file found by a lookup that started at revision found_at also
+        replaces an entry stored before that lookup.
+        """
         key = (parent, name)
         with self._lock:
             known = self._files.get(key)
-            if looked_up or known is None or file_id < known[0]:
-                self._files[key] = (file_id, mime_type)
+            if (
+                known is None
+                or file_id < known[0]
+                or (found_at is not None and known[2] <= found_at)
+            ):
+                self.revision += 1
+                self._files[key] = (file_id, mime_type, self.revision)
             self._files.move_to_end(key)
             if len(self._files) > self.limit:
                 self._files.popitem(last=False)
@@ -463,13 +481,19 @@ class KnownFiles:
                 key = (parent, name)
                 if key in self._files:
                     self._files.move_to_end(key)
-                    file_id, mime_type = self._files[key]
+                    file_id, mime_type, _ = self._files[key]
                     found.append((file_id, mime_type, parent))
         return min(found, default=None)
 
-    def discard(self, parent, name):
+    def discard(self, parent, name, *, found_at=None):
+        """Forget a file, or with found_at only one stored before that lookup."""
+        key = (parent, name)
         with self._lock:
-            self._files.pop((parent, name), None)
+            known = self._files.get(key)
+            if known is not None and (
+                found_at is None or known[2] <= found_at
+            ):
+                del self._files[key]
 
     def clear(self):
         with self._lock:
