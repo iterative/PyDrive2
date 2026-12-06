@@ -1,4 +1,5 @@
 import codecs
+import copy
 import io
 import json
 import mimetypes
@@ -54,6 +55,34 @@ _V2_PERMISSION_FIELDS = {
     "additionalRoles": "a 'role' such as 'commenter'",
     "expirationDate": "'expirationTime'",
 }
+
+# Fields that an upload can change and that hold a list of strings or a
+# dict of strings.
+_EDITABLE_FLAT_FIELDS = ("appProperties", "parents", "properties")
+# Fields that an upload can change and that hold dicts inside.
+_EDITABLE_NESTED_FIELDS = (
+    "contentHints",
+    "contentRestrictions",
+    "downloadRestrictions",
+)
+
+
+def _saved_copy(values):
+    """Copy of the values to find edits by when uploading.
+
+    Values that an upload can change get their own copy, so that an edit
+    made in place, such as file["appProperties"]["stage"] = "done", shows
+    up as a change.
+    """
+    saved = dict(values)
+    for key in _EDITABLE_FLAT_FIELDS:
+        if key in saved:
+            saved[key] = copy.copy(saved[key])
+    for key in _EDITABLE_NESTED_FIELDS:
+        if key in saved:
+            saved[key] = copy.deepcopy(saved[key])
+    return saved
+
 
 # One request must send its whole body within http_timeout, so keep it small.
 _SINGLE_REQUEST_UPLOAD_SIZE = 1024 * 1024
@@ -316,6 +345,12 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
         self.has_bom = True
         self._export_mimetype = None
 
+    def UpdateMetadata(self, metadata=None):
+        """Update metadata and mark all of them to be clean."""
+        if metadata:
+            self.update(metadata)
+        self.metadata = _saved_copy(self)
+
     def __getitem__(self, key):
         """Overwrites manner of accessing Files resource.
 
@@ -549,7 +584,9 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
         pending.pop("id", None)
         self.uploaded = True
         # What Drive is known to hold: earlier answers, then this one.
-        self.metadata = {**self.metadata, "id": file_id, **metadata}
+        self.metadata = _saved_copy(
+            {**self.metadata, "id": file_id, **metadata}
+        )
         self.update(metadata)
         self.update(pending)
         self["id"] = self.metadata["id"]
