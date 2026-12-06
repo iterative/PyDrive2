@@ -614,6 +614,17 @@ def test_find_with_a_depth_that_is_not_a_positive_number_raises_before_listing(
     assert requests == []
 
 
+def test_recursive_get_with_a_boolean_depth_raises_before_listing(
+    mock_drive, tmp_path
+):
+    drive, requests = mock_drive()
+    with pytest.raises(TypeError, match="detail=True"):
+        filesystem(drive).get(
+            "root", str(tmp_path / "out"), recursive=True, maxdepth=True
+        )
+    assert requests == []
+
+
 @pytest.mark.parametrize("bare", [True, False])
 def test_find_missing_path_uses_one_lookup(mock_drive, bare):
     drive, requests = mock_drive(
@@ -3220,6 +3231,50 @@ def test_get_after_a_subclass_changes_glob_downloads_only_its_matches(
     fs.get("root/*", str(tmp_path / "out"))
 
     assert [path.name for path in (tmp_path / "out").iterdir()] == ["a.csv"]
+
+
+def test_get_of_a_glob_and_a_path_after_the_path_was_replaced_downloads_the_new_file(
+    mock_drive, tmp_path
+):
+    csv = {"name": "a.csv", "id": "A", "mimeType": "text/csv"}
+    old = {"name": "manual.txt", "id": "OLD", "mimeType": "text/plain"}
+    new = dict(old, id="NEW")
+    drive, requests = mock_drive(
+        listing(csv, old),
+        listing(csv),
+        DOWNLOAD,
+        listing(new),
+        DOWNLOAD,
+    )
+
+    filesystem(drive).get(
+        ["root/*.csv", "root/manual.txt"], str(tmp_path / "out") + "/"
+    )
+
+    assert urlsplit(requests[-1][0]).path == "/drive/v3/files/NEW"
+
+
+def test_get_after_replacing_get_file_on_the_instance_calls_it(
+    mock_drive, tmp_path
+):
+    drive, _ = mock_drive(
+        listing(folder("source", "S")),
+        listing(TEXT_FILE),
+        listing(TEXT_FILE),
+        DOWNLOAD,
+    )
+    fs = filesystem(drive)
+    get_file = fs.get_file
+    called = []
+
+    def recording_get_file(rpath, lpath, **kwargs):
+        called.append(rpath)
+        return get_file(rpath, lpath, **kwargs)
+
+    fs.get_file = recording_get_file
+    fs.get("root/source", str(tmp_path / "out"), recursive=True)
+
+    assert called == ["root/source", "root/source/a.txt"]
 
 
 def test_recursive_put_uploads_files_and_creates_empty_folders(

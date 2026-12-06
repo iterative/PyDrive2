@@ -245,7 +245,11 @@ class _ListedTransfer:
 
     # fsspec expands paths with these, and they must call find() on this object.
     def expand_path(self, *args, **kwargs):
-        return AbstractFileSystem.expand_path(self, *args, **kwargs)
+        paths = AbstractFileSystem.expand_path(self, *args, **kwargs)
+        if self._ids:
+            # Only the paths that fsspec will transfer keep their listed IDs.
+            self._ids = {p: self._ids[p] for p in paths if p in self._ids}
+        return paths
 
     def glob(self, *args, **kwargs):
         return AbstractFileSystem.glob(self, *args, **kwargs)
@@ -288,14 +292,9 @@ class _ListedTransfer:
         return self._fs._cp_file(path1, path2, self._known(path1))
 
 
-# A subclass that changes one of these keeps fsspec's own transfer.
-_TRANSFER_HOOKS = (
-    "expand_path",
-    "glob",
-    "find",
-    "isdir",
-    "get_file",
-    "cp_file",
+# A filesystem that sets one of these on itself keeps fsspec's own transfer.
+_TRANSFER_HOOKS = frozenset(
+    ("expand_path", "glob", "find", "isdir", "info", "get_file", "cp_file")
 )
 
 
@@ -1232,17 +1231,15 @@ class GDriveFileSystem(AbstractFileSystem):
     def find(
         self, path, maxdepth=None, withdirs=False, detail=False, **kwargs
     ):
+        return self._find(path, maxdepth, withdirs, detail)
+
+    def _find(self, path, maxdepth, withdirs, detail, transfer=None):
         # PyDrive2 1.x took detail as the second argument, and True is 1.
         if isinstance(maxdepth, bool):
             raise TypeError(
                 "find() takes maxdepth as its second argument. "
                 f"Pass detail by keyword: find(path, detail={maxdepth})."
             )
-            detail = detail or maxdepth
-            maxdepth = None
-        return self._find(path, maxdepth, withdirs, detail)
-
-    def _find(self, path, maxdepth, withdirs, detail, transfer=None):
         root, base = self._split_mounted_path(path)
         if maxdepth is not None and maxdepth < 1:
             raise ValueError("maxdepth must be at least 1")
@@ -1307,23 +1304,27 @@ class GDriveFileSystem(AbstractFileSystem):
         contents.sort()
         return contents
 
-    def _transfer(self, destination=None):
+    def _transfer(self, source, destination=None):
         """Return the object that fsspec's get() or copy() should run on."""
-        cls = type(self)
-        for name in _TRANSFER_HOOKS:
-            if getattr(cls, name) is not getattr(GDriveFileSystem, name):
-                return self
-        return _ListedTransfer(self, destination)
+        # Listed IDs need PyDrive2's own methods and one source path or glob.
+        if (
+            type(self) is GDriveFileSystem
+            and isinstance(source, str)
+            and _TRANSFER_HOOKS.isdisjoint(vars(self))
+        ):
+            return _ListedTransfer(self, destination)
+        return self
 
     @wraps(AbstractFileSystem.get)
-    def get(self, *args, **kwargs):
+    def get(self, rpath, *args, **kwargs):
         # Each listed file is downloaded by its listed ID, without a lookup.
-        return AbstractFileSystem.get(self._transfer(), *args, **kwargs)
+        transfer = self._transfer(rpath)
+        return AbstractFileSystem.get(transfer, rpath, *args, **kwargs)
 
     @wraps(AbstractFileSystem.copy)
     def copy(self, path1, path2, *args, **kwargs):
         # Each listed file is copied by its listed ID, without a lookup.
-        transfer = self._transfer(destination=path2)
+        transfer = self._transfer(path1, destination=path2)
         return AbstractFileSystem.copy(transfer, path1, path2, *args, **kwargs)
 
     def upload_fobj(self, stream, rpath, callback=None, **kwargs):
