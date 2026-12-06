@@ -898,10 +898,16 @@ def test_write_after_a_write_to_the_path_replaces_the_file_in_one_request(
     assert other.cat_file(path) == b"new"
 
 
+@pytest.mark.parametrize(
+    "look",
+    [lambda fs, path: None, lambda fs, path: fs.ls(path)],
+    ids=["unseen", "ls"],
+)
 def test_write_after_another_client_made_the_file_adds_a_second_file(
-    service_auth, fs, remote_dir, remote_dir_id
+    service_auth, fs, remote_dir, remote_dir_id, look
 ):
     file_id = create_on_drive(service_auth, remote_dir_id, "file", "old")["id"]
+    look(fs, remote_dir + "/file")
 
     fs.pipe_file(remote_dir + "/file", b"new")
 
