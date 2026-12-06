@@ -1094,6 +1094,20 @@ def test_write_after_rm_file_of_the_path_creates_a_file_in_one_request(
     assert fs_factory()[0].cat_file(path) == b"new"
 
 
+def test_write_after_rmdir_of_a_missing_folder_replaces_the_known_file(
+    fs, remote_dir, drive_methods
+):
+    path = remote_dir + "/file"
+    fs.pipe_file(path, b"old")
+    with pytest.raises(FileNotFoundError):
+        fs.rmdir(remote_dir + "/missing")
+    drive_methods.clear()
+
+    fs.pipe_file(path, b"new")
+
+    assert drive_methods == ["drive.files.update"]
+
+
 def test_write_after_mv_to_the_path_replaces_the_moved_file(
     fs, fs_factory, remote_dir, drive_methods
 ):

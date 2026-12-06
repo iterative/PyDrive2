@@ -204,7 +204,7 @@ class _PathResolver:
             return match
         blocked = posixpath.join(self.fs.root, last)
         if self.fresh:
-            self.fs.invalidate_cache(blocked)
+            self.fs._dirs.invalidate(last)
         if match:
             raise NotADirectoryError(
                 errno.ENOTDIR, os.strerror(errno.ENOTDIR), blocked
@@ -1456,9 +1456,10 @@ class GDriveFileSystem(AbstractFileSystem):
             )
             moved = next(item for item in match.files if item.id == file1_id)
             self._known_files.discard(moved.parent, moved.name)
-            if destination_parent is not None:
+            # A rename keeps every parent, including the one it was found in.
+            if (parent := destination_parent or moved.parent) is not None:
                 self._known_files.add(
-                    destination_parent, dst_name, file1_id, moved.mime_type
+                    parent, dst_name, file1_id, moved.mime_type
                 )
 
     def get_file(self, rpath, lpath, callback=None, block_size=None, **kwargs):
