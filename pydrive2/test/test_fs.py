@@ -983,6 +983,15 @@ def test_rm_without_recursive_of_an_empty_folder_removes_it(
     assert not fs_factory()[0].exists(remote_dir + "/empty")
 
 
+@pytest.mark.parametrize("recursive", [False, True])
+def test_rm_of_a_path_iterator_removes_the_file(
+    fs, fs_factory, remote_dir, recursive
+):
+    fs.touch(remote_dir + "/a.txt")
+    fs.rm(iter([remote_dir + "/a.txt"]), recursive=recursive)
+    assert not fs_factory()[0].exists(remote_dir + "/a.txt")
+
+
 @pytest.fixture
 def folder_with_a_file(service_auth, fs_factory, request):
     drive = GoogleDrive(service_auth)

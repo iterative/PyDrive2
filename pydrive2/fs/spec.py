@@ -1504,13 +1504,15 @@ class GDriveFileSystem(AbstractFileSystem):
         A folder is removed with one request, after a listing checks that
         this account can remove everything in it.
         """
-        operands = [path] if isinstance(path, (str, os.PathLike)) else path
+        operands = (
+            [path] if isinstance(path, (str, os.PathLike)) else list(path)
+        )
         # A root named outright is refused before any request.
         for operand in operands:
             self._refuse_drive_root(self._strip_protocol(os.fspath(operand)))
         if not recursive or maxdepth is not None:
             items = self.expand_path(
-                path, recursive=recursive, maxdepth=maxdepth
+                operands, recursive=recursive, maxdepth=maxdepth
             )
             # A glob can match a root too, so check them all before removing.
             for item in items:
@@ -1521,7 +1523,7 @@ class GDriveFileSystem(AbstractFileSystem):
         targets = []
         folders: set[str] = set()
         # A folder sorts before what is in it, which goes with the folder.
-        for item in sorted(self.expand_path(path)):
+        for item in sorted(self.expand_path(operands)):
             if not folders.isdisjoint(_ancestors(item)):
                 continue
             self._refuse_drive_root(item)
