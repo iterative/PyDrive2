@@ -882,6 +882,7 @@ class GDriveFileSystem(AbstractFileSystem):
     def _lookup_path(self, path, *, folders_only=False):
         if not path:
             return _PathMatch([self.root]), self._dirs.generation
+        found_at = self._known_files.revision
         resolver = self._resolver()
         match = resolver.resolve(path, folders_only=folders_only)
         name = posixpath.basename(path)
@@ -893,15 +894,15 @@ class GDriveFileSystem(AbstractFileSystem):
                 return match, resolver.generation
             # What the listing found replaces what was known under each parent.
             for parent in match.searched:
-                self._known_files.discard(parent, name)
+                self._known_files.discard(parent, name, found_at=found_at)
             for item in items:
-                if item.parent is not None and not item.ambiguous:
+                if item.parent is not None:
                     self._known_files.add(
                         item.parent,
                         item.name,
                         item.id,
                         item.mime_type,
-                        looked_up=True,
+                        found_at=found_at,
                     )
         return match, resolver.generation
 
@@ -1272,7 +1273,6 @@ class GDriveFileSystem(AbstractFileSystem):
 
     def upload_fobj(self, stream, rpath, callback=None, **kwargs):
         """Write a file, replacing one this filesystem knows at the path."""
-        _, base = self._split_mounted_path(rpath)
         parent, name = self._split_file_path(rpath)
         _, parent_base = self._split_mounted_path(parent)
         parents = (
@@ -1285,7 +1285,7 @@ class GDriveFileSystem(AbstractFileSystem):
             stream = _ReadProgress(stream, callback.relative_update)
         # Threads of this filesystem that write the same path take turns.
         with self._creation_lock(parent_id, name):
-            if self._dirs.has_directory(base, self.base):
+            if self._dirs.has_child_folder(parents, name):
                 raise IsADirectoryError(
                     errno.EISDIR, os.strerror(errno.EISDIR), rpath
                 )

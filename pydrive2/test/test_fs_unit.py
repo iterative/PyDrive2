@@ -2365,6 +2365,30 @@ def test_write_after_exists_no_longer_finds_a_known_file_replaces_the_other(
     assert urlsplit(requests[-1][0]).path.endswith("/files/B")
 
 
+def test_write_after_exists_found_a_lower_id_file_with_two_parents_replaces_it(
+    mock_drive,
+):
+    first = {
+        "id": "A",
+        "name": "file",
+        "mimeType": "text/plain",
+        "parents": ["P", "X"],
+    }
+    second = dict(first, id="B", parents=["P"])
+    drive, requests = mock_drive(
+        listing(folder("dir", "P")),
+        listing(first, second),
+        response(first),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/dir/file")
+
+    fs.pipe_file("root/dir/file", b"new")
+
+    assert requests[-1][1] == "PATCH"
+    assert urlsplit(requests[-1][0]).path.endswith("/files/A")
+
+
 def test_write_after_cp_file_onto_a_found_file_replaces_the_one_reads_return(
     mock_drive,
 ):
