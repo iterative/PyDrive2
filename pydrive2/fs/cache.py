@@ -1,9 +1,9 @@
 """Directory edges learned from Drive queries, scoped to one filesystem."""
 
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from contextlib import contextmanager
 from itertools import count
-from threading import RLock
+from threading import Lock, RLock
 from typing import NamedTuple
 
 
@@ -206,6 +206,13 @@ class DirectoryCache:
                 (parent, name) not in self.incomplete
                 and self.children.get(parent, {}).get(name)
                 for parent in parents
+            )
+
+    def has_child_folder(self, parents, name):
+        """Whether a folder of this name is known under one of these parents."""
+        with self.lock:
+            return any(
+                self.children.get(parent, {}).get(name) for parent in parents
             )
 
     def _parents_of_path(self, path):
@@ -432,3 +439,76 @@ class DirectoryCache:
         for (parent, name), leaving in moved.items():
             self._unlink(parent, name, leaving)
         return True
+
+
+class KnownFiles:
+    """The latest files written or found by path, by parent ID and name."""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self._lock = Lock()
+        # Counts changes, so a lookup can tell which ones came after it began.
+        self.revision = 0
+        self._files: OrderedDict[
+            tuple[str, str], tuple[str, str | None, int]
+        ] = OrderedDict()
+        # The revision of the latest removal under each name.
+        self._removed: OrderedDict[tuple[str, str], int] = OrderedDict()
+
+    def add(self, parent, name, file_id, mime_type):
+        """Remember a file; it does not displace a lower ID, as reads pick."""
+        with self._lock:
+            self._add((parent, name), file_id, mime_type)
+
+    def found(self, parents, name, files, revision):
+        """Record a lookup's answer in one step, so readers see all or none.
+
+        It replaces what was known under each parent it read, except files
+        stored after the lookup started at this revision. A file removed
+        since then stays forgotten.
+        """
+        with self._lock:
+            for parent in parents:
+                known = self._files.get((parent, name))
+                if known is not None and known[2] <= revision:
+                    del self._files[parent, name]
+            for parent, file_id, mime_type in files:
+                if self._removed.get((parent, name), 0) <= revision:
+                    self._add((parent, name), file_id, mime_type)
+
+    def _add(self, key, file_id, mime_type):
+        known = self._files.get(key)
+        if known is None or file_id < known[0]:
+            self.revision += 1
+            self._files[key] = (file_id, mime_type, self.revision)
+        self._files.move_to_end(key)
+        if len(self._files) > self.limit:
+            self._files.popitem(last=False)
+
+    def get(self, parents, name):
+        """Return (ID, type, parent) of the lowest known ID, as reads pick."""
+        found: list[tuple[str, str | None, str]] = []
+        with self._lock:
+            for parent in parents:
+                key = (parent, name)
+                if key in self._files:
+                    self._files.move_to_end(key)
+                    file_id, mime_type, _ = self._files[key]
+                    found.append((file_id, mime_type, parent))
+        return min(found, default=None)
+
+    def discard(self, parent, name):
+        """Forget a file, and when, so an older lookup cannot bring it back."""
+        key = (parent, name)
+        with self._lock:
+            self._files.pop(key, None)
+            self.revision += 1
+            self._removed[key] = self.revision
+            self._removed.move_to_end(key)
+            if len(self._removed) > self.limit:
+                self._removed.popitem(last=False)
+
+    def clear(self):
+        with self._lock:
+            self._files.clear()
+            self._removed.clear()

@@ -7,6 +7,7 @@ import re
 import ssl
 import sys
 import tempfile
+import time
 import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
 from http.client import IncompleteRead
@@ -1163,11 +1164,6 @@ WRITTEN_FILE = {"name": "item", "id": "A", "mimeType": "text/plain"}
     ("write", "responses"),
     [
         pytest.param(
-            lambda fs: fs.touch("root/dest/item"),
-            [response(WRITTEN_FILE)],
-            id="touch",
-        ),
-        pytest.param(
             lambda fs: fs.cp_file("root/source", "root/dest/item"),
             [
                 listing(dict(WRITTEN_FILE, name="source")),
@@ -2240,45 +2236,277 @@ def test_rmdir_checks_emptiness_again_after_transient_failure(mock_drive):
     assert [r[1] for r in requests] == ["GET", "GET", "DELETE", "GET"]
 
 
-def test_upload_while_mkdir_is_waiting_for_drive_keeps_both_matches(
-    mock_drive,
-):
-    started, release = Event(), Event()
+def reporting(http, on_request):
+    """A mock connection that reports each request before answering it."""
+    http.on_request = on_request
+    return http
 
-    def pause_create(request):
-        if request[1] == "POST":
+
+def run_while_paused(first, second, pause_method):
+    """Start second while first waits for Drive's answer to pause_method.
+
+    Return the methods second sent before first was answered.
+    """
+    started, release = Event(), Event()
+    early = []
+
+    def pause(request):
+        if request[1] == pause_method:
             started.set()
             assert release.wait(5)
 
-    directory = folder("item", "Z")
-    file = {"id": "A", "name": "item", "mimeType": "text/plain"}
-    creator, _ = mock_drive(
-        listing(), response(directory), on_request=pause_create
-    )
-    drive, requests = mock_drive(
-        response(file),
-        listing(file, directory),
-        ({"status": "200", "content-length": "1"}, b"x"),
-    )
-    fs = filesystem(drive)
-    http = creator.auth.thread_local.http
+    def record(request):
+        if not release.is_set():
+            early.append(request[1])
 
-    def create():
-        drive.auth.thread_local.http = http
-        fs.mkdir("root/item")
-
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        pending = pool.submit(create)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = pool.submit(first, pause)
         try:
             assert started.wait(5)
-            fs.touch("root/item")
+            later = pool.submit(second, record)
+            # Give the second thread time to send a request if it can.
+            time.sleep(0.2)
         finally:
             release.set()
         pending.result(timeout=5)
+        return early, later
 
-    with fs.open("root/item", "rb") as stream:
-        assert stream.read() == b"x"
+
+def test_write_waits_for_mkdir_of_the_same_name_and_raises_is_a_directory_error(
+    mock_drive,
+):
+    creator, _ = mock_drive(listing(), response(folder("item", "Z")))
+    writer, _ = mock_drive()
+    fs = filesystem(creator)
+    threads = creator.auth.thread_local
+    creator_http = creator.auth.thread_local.http
+    writer_http = writer.auth.thread_local.http
+
+    def make_folder(on_request):
+        threads.http = reporting(creator_http, on_request)
+        fs.mkdir("root/item")
+
+    def write(on_request):
+        threads.http = reporting(writer_http, on_request)
+        fs.touch("root/item")
+
+    early, later = run_while_paused(make_folder, write, "POST")
+    assert early == []
+    with pytest.raises(IsADirectoryError):
+        later.result(timeout=5)
+
+
+def test_two_threads_writing_one_new_path_create_one_file(mock_drive):
+    file = {
+        "id": "A",
+        "name": "new",
+        "mimeType": "text/plain",
+        "parents": ["RealRoot"],
+    }
+    first, _ = mock_drive(response(file))
+    second, second_requests = mock_drive(response(file))
+    fs = filesystem(first)
+    threads = first.auth.thread_local
+    first_http = first.auth.thread_local.http
+    second_http = second.auth.thread_local.http
+
+    def write_first(on_request):
+        threads.http = reporting(first_http, on_request)
+        fs.pipe_file("root/new", b"one")
+
+    def write_second(on_request):
+        threads.http = reporting(second_http, on_request)
+        fs.pipe_file("root/new", b"two")
+
+    early, later = run_while_paused(write_first, write_second, "POST")
+    later.result(timeout=5)
+    assert early == []
+    assert [r[1] for r in second_requests] == ["PATCH"]
+
+
+def test_write_after_invalidate_cache_during_a_lookup_creates_a_file(
+    mock_drive,
+):
+    found = {"id": "A", "name": "item", "mimeType": "text/plain"}
+    finder, _ = mock_drive(listing(found))
+    writer, writer_requests = mock_drive(response(dict(found, id="B")))
+    fs = filesystem(finder)
+    threads = finder.auth.thread_local
+    finder_http = finder.auth.thread_local.http
+    writer_http = writer.auth.thread_local.http
+
+    def look_up(on_request):
+        threads.http = reporting(finder_http, on_request)
+        assert fs.exists("root/item")
+
+    def invalidate(on_request):
+        fs.invalidate_cache()
+
+    _, later = run_while_paused(look_up, invalidate, "GET")
+    later.result(timeout=5)
+    threads.http = writer_http
+
+    fs.pipe_file("root/item", b"new")
+
+    assert [r[1] for r in writer_requests] == ["POST"]
+
+
+def test_write_after_rm_file_during_a_lookup_of_the_path_creates_a_file(
+    mock_drive,
+):
+    found = {"id": "A", "name": "item", "mimeType": "text/plain"}
+    finder, _ = mock_drive(listing(found))
+    remover, remover_requests = mock_drive(listing(found), response({}))
+    writer, writer_requests = mock_drive(response(dict(found, id="B")))
+    fs = filesystem(finder)
+    threads = finder.auth.thread_local
+    finder_http = finder.auth.thread_local.http
+    remover_http = remover.auth.thread_local.http
+    writer_http = writer.auth.thread_local.http
+    started, release = Event(), Event()
+    lookups = []
+
+    def pause(request):
+        started.set()
+        assert release.wait(5)
+
+    def look_up():
+        threads.http = reporting(finder_http, pause)
+        return fs.exists("root/item")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+
+        def look_up_before_the_trash(request):
+            if request[1] == "PATCH":
+                lookups.append(pool.submit(look_up))
+                assert started.wait(5)
+
+        threads.http = reporting(remover_http, look_up_before_the_trash)
+        try:
+            fs.rm_file("root/item")
+        finally:
+            release.set()
+        assert lookups[0].result(timeout=5)
+    threads.http = writer_http
+
+    fs.pipe_file("root/item", b"new")
+
+    assert [r[1] for r in remover_requests] == ["GET", "PATCH"]
+    assert [r[1] for r in writer_requests] == ["POST"]
+
+
+def test_write_after_exists_no_longer_finds_a_known_file_replaces_the_other(
+    mock_drive,
+):
+    first = {"id": "A", "name": "file", "mimeType": "text/plain"}
+    second = dict(first, id="B")
+    drive, requests = mock_drive(
+        listing(folder("dup", "P"), folder("dup", "Q")),
+        listing(dict(first, parents=["P"]), dict(second, parents=["Q"])),
+        listing(dict(second, parents=["Q"])),
+        response(dict(second, parents=["Q"])),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/dup/file")
+    # Another client has removed A since.
+    assert fs.exists("root/dup/file")
+
+    fs.pipe_file("root/dup/file", b"new")
+
+    assert requests[-1][1] == "PATCH"
+    assert urlsplit(requests[-1][0]).path.endswith("/files/B")
+
+
+def test_write_after_exists_found_a_lower_id_file_with_two_parents_replaces_it(
+    mock_drive,
+):
+    first = {
+        "id": "A",
+        "name": "file",
+        "mimeType": "text/plain",
+        "parents": ["P", "X"],
+    }
+    second = dict(first, id="B", parents=["P"])
+    drive, requests = mock_drive(
+        listing(folder("dir", "P")),
+        listing(first, second),
+        response(first),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/dir/file")
+
+    fs.pipe_file("root/dir/file", b"new")
+
+    assert requests[-1][1] == "PATCH"
     assert urlsplit(requests[-1][0]).path.endswith("/files/A")
+
+
+def test_write_after_mv_renamed_a_file_with_two_parents_replaces_it(
+    mock_drive,
+):
+    old = {
+        "id": "A",
+        "name": "old",
+        "mimeType": "text/plain",
+        "parents": ["P", "X"],
+    }
+    new = dict(old, name="new")
+    drive, requests = mock_drive(
+        listing(folder("dir", "P")),
+        listing(),
+        listing(old),
+        response(new),
+        response(new),
+    )
+    fs = filesystem(drive)
+    fs.mv("root/dir/old", "root/dir/new")
+
+    fs.pipe_file("root/dir/new", b"data")
+
+    assert requests[-1][1] == "PATCH"
+    assert urlsplit(requests[-1][0]).path.endswith("/files/A")
+
+
+def test_write_after_cp_file_onto_a_found_file_replaces_the_one_reads_return(
+    mock_drive,
+):
+    found = {"id": "A", "name": "item", "mimeType": "text/plain"}
+    drive, requests = mock_drive(
+        listing(found),
+        listing(dict(found, id="S", name="source")),
+        response(dict(found, id="B")),
+        response(dict(found, parents=["RealRoot"])),
+        response({"id": "RealRoot"}),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/item")
+    fs.cp_file("root/source", "root/item")
+
+    fs.pipe_file("root/item", b"new")
+
+    assert [
+        (method, urlsplit(uri).path.rsplit("/", 1)[-1])
+        for uri, method, *_ in requests[3:]
+    ] == [("PATCH", "A"), ("GET", "root")]
+
+
+def test_write_after_10000_writes_to_other_paths_creates_a_second_file(
+    mock_drive,
+):
+    others = 10_000
+    drive, requests = mock_drive(
+        *(
+            response({"id": f"F{i}", "name": f"f{i}"})
+            for i in range(others + 2)
+        )
+    )
+    fs = filesystem(drive)
+    for i in range(others + 1):
+        fs.pipe_file(f"root/f{i}", b"")
+
+    fs.pipe_file("root/f0", b"")
+
+    assert requests[-1][1] == "POST"
 
 
 def overlap_requests(
