@@ -739,13 +739,11 @@ def test_write_whose_answers_keep_getting_lost_stops_with_one_result(
     fs_factory,
     remote_dir,
     lose_answers,
-    mocker,
     method,
     path_end,
     write,
     left,
 ):
-    mocker.patch("time.sleep")
     fs.pipe_file(remote_dir + "/source", b"data")
     lost = lose_answers(method, path_end, times=10)
     with pytest.raises(ConnectionResetError):
