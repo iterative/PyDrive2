@@ -749,8 +749,14 @@ def test_recursive_copy_after_making_a_tree_searches_for_no_file_name(
     ]
     names = ("'a.txt'", "'b.txt'", "'same.txt'")
     assert [q for q in queries if any(name in q for name in names)] == []
-    paths = [urlsplit(uri).path for _, uri in answered_requests]
-    assert len([path for path in paths if path.endswith("/copy")]) == 3
+    paths = [(method, urlsplit(uri).path) for method, uri in answered_requests]
+    copied = [
+        path.removesuffix("/copy")
+        for method, path in paths
+        if method == "POST" and path.endswith("/copy")
+    ]
+    assert len(copied) == 3
+    assert all(("GET", source) not in paths for source in copied)
     assert fs.cat_file(target + "/a.txt") == b"a"
     assert fs.cat_file(target + "/nested/b.txt") == b"b"
     same = fs.cat_file(listed_tree + "/same.txt")

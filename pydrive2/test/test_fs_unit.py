@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 import pytest
 from fsspec.callbacks import Callback
+from fsspec.spec import AbstractFileSystem
 from google.auth.exceptions import TransportError
 from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials
@@ -3029,6 +3030,78 @@ def test_recursive_get_makes_one_download_per_file_and_no_lookup(
     filesystem(drive).get("root/source", str(tmp_path / "out"), recursive=True)
     assert (tmp_path / "out" / "a.txt").read_bytes() == b"data"
     assert len(requests) == 3
+
+
+@pytest.mark.parametrize("operation", ["get", "copy"])
+def test_recursive_transfer_of_one_file_keeps_the_first_id(
+    mock_drive, mocker, tmp_path, operation
+):
+    drive, requests = mock_drive(
+        DOWNLOAD if operation == "get" else response({"id": "copy"})
+    )
+    fs = filesystem(drive)
+    # A second source lookup would return a different file at the same path.
+    lookup = mocker.patch.object(
+        fs,
+        "_query_children",
+        side_effect=[[TEXT_FILE], [dict(TEXT_FILE, id="B")]],
+    )
+    if operation == "get":
+        fs.get("root/a.txt", str(tmp_path / "out"), recursive=True)
+        assert (tmp_path / "out").read_bytes() == b"data"
+        expected = "/drive/v3/files/A"
+    else:
+        fs.copy("root/a.txt", ["root/b.txt"], recursive=True)
+        expected = "/drive/v3/files/A/copy"
+
+    assert urlsplit(requests[-1][0]).path == expected
+    lookup.assert_called_once()
+
+
+def test_transfer_calls_the_next_filesystem_in_the_mro(mock_drive):
+    calls = []
+
+    class MeteredFileSystem(AbstractFileSystem):
+        def get(self, *args, **kwargs):
+            calls.append("get")
+            return super().get(*args, **kwargs)
+
+        def copy(self, *args, **kwargs):
+            calls.append("copy")
+            return super().copy(*args, **kwargs)
+
+    class CombinedFileSystem(GDriveFileSystem, MeteredFileSystem):
+        pass
+
+    drive, _ = mock_drive()
+    fs = CombinedFileSystem(
+        "root", google_auth=drive.auth, skip_instance_cache=True
+    )
+    fs.get([], [])
+    fs.copy([], [])
+    assert calls == ["get", "copy"]
+
+
+@pytest.mark.parametrize(
+    ("operation", "hook"), [("get", "get_file"), ("copy", "cp_file")]
+)
+def test_non_recursive_literal_transfer_uses_the_public_file_method(
+    mock_drive, mocker, tmp_path, operation, hook
+):
+    drive, _ = mock_drive(
+        listing(TEXT_FILE),
+        response(TEXT_FILE),
+        listing(TEXT_FILE),
+        DOWNLOAD if operation == "get" else response({"id": "copy"}),
+    )
+    fs = filesystem(drive)
+    method = mocker.spy(GDriveFileSystem, hook)
+    if operation == "get":
+        fs.get("root/a.txt", str(tmp_path / "out"))
+    else:
+        fs.copy("root/a.txt", ["root/b.txt"])
+    method.assert_called_once()
+    assert method.call_args.args[:2] == (fs, "root/a.txt")
 
 
 def test_recursive_get_after_listing_a_name_with_a_slash_looks_it_up(
