@@ -1403,15 +1403,17 @@ class GDriveFileSystem(AbstractFileSystem):
 
     def _remove_replaced(self, replaced, target_files):
         """Remove the file a copy or move replaced, as rm_file would."""
-        self._gdrive_delete_file(replaced.id)
+        try:
+            self._gdrive_delete_file(replaced.id)
+        except ApiRequestError as error:
+            if not _is_not_found(error):
+                raise
         self._known_files.discard(replaced.parent, replaced.name)
         # Reads now return the lowest ID left at the path, so writes must too.
         left = [
             item
             for item in target_files
-            if item.id != replaced.id
-            and item.parent == replaced.parent
-            and not item.ambiguous
+            if item.id != replaced.id and item.parent == replaced.parent
         ]
         if left:
             first = min(left, key=attrgetter("id"))
@@ -1420,7 +1422,6 @@ class GDriveFileSystem(AbstractFileSystem):
                 first.name,
                 first.id,
                 first.mime_type,
-                looked_up=True,
             )
 
     def _gdrive_copy_file(self, source_id, parent_id, name):

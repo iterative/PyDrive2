@@ -2703,8 +2703,10 @@ def sent(requests):
     ]
 
 
+@pytest.mark.parametrize("old_is_gone", [False, True])
 def test_write_after_cp_file_replaced_the_lower_of_two_files_updates_the_other(
     mock_drive,
+    old_is_gone,
 ):
     first = {"id": "A", "name": "item", "mimeType": "text/plain"}
     second = dict(first, id="B")
@@ -2713,7 +2715,9 @@ def test_write_after_cp_file_replaced_the_lower_of_two_files_updates_the_other(
         listing(dict(first, id="S", name="source")),
         listing(first, second),
         response(dict(first, id="C")),
-        response(dict(first, trashed=True)),
+        error_response(404, "notFound")
+        if old_is_gone
+        else response(dict(first, trashed=True)),
         response(dict(second, parents=["RealRoot"])),
         response({"id": "RealRoot"}),
     )

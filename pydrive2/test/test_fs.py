@@ -1231,7 +1231,9 @@ def test_cp_file_after_a_write_to_the_target_replaces_it_and_trashes_the_old_fil
 def test_cp_file_after_exists_found_the_target_deletes_it_without_trash(
     base_remote_dir, service_auth, remote_dir, remote_dir_id
 ):
-    old_id = create_on_drive(service_auth, remote_dir_id, "target", "old")
+    old_id = create_on_drive(service_auth, remote_dir_id, "target", "old")[
+        "id"
+    ]
     create_on_drive(service_auth, remote_dir_id, "source", "new")
     fs = GDriveFileSystem(base_remote_dir, service_auth, trash_only=False)
     assert fs.exists(remote_dir + "/target")
@@ -1247,9 +1249,11 @@ def test_cp_file_after_exists_found_the_target_deletes_it_without_trash(
 def test_mv_after_another_client_made_the_target_replaces_it_and_keeps_the_moved_id(
     service_auth, fs, remote_dir, remote_dir_id
 ):
-    sub_id = create_on_drive(service_auth, remote_dir_id, "sub")
-    old_id = create_on_drive(service_auth, sub_id, "target", "old")
-    source_id = create_on_drive(service_auth, remote_dir_id, "source", "new")
+    sub_id = create_on_drive(service_auth, remote_dir_id, "sub")["id"]
+    old_id = create_on_drive(service_auth, sub_id, "target", "old")["id"]
+    source_id = create_on_drive(service_auth, remote_dir_id, "source", "new")[
+        "id"
+    ]
 
     fs.mv(remote_dir + "/source", remote_dir + "/sub/target")
 
