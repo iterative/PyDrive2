@@ -2482,10 +2482,33 @@ def test_write_after_cp_file_onto_a_found_file_replaces_the_one_reads_return(
     ] == [("PATCH", "A"), ("GET", "root")]
 
 
-def test_write_after_10000_writes_to_other_paths_creates_a_second_file(
+def test_write_replaces_the_lower_id_file_despite_a_same_name_folder(
     mock_drive,
 ):
-    others = 10_000
+    file = {
+        "id": "A",
+        "name": "item",
+        "mimeType": "text/plain",
+        "parents": ["real-root"],
+    }
+    drive, requests = mock_drive(
+        listing(file, folder("item", "Z")),
+        response(file),
+        response({"id": "real-root"}),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/item")
+    fs.pipe_file("root/item", b"new content")
+    assert requests[1][1] == "PATCH"
+    assert urlsplit(requests[1][0]).path.endswith("/files/A")
+
+
+def test_write_after_known_file_eviction_creates_a_second_file(
+    mock_drive,
+    monkeypatch,
+):
+    others = 3
+    monkeypatch.setattr("pydrive2.fs.spec._KNOWN_FILES_LIMIT", others)
     drive, requests = mock_drive(
         *(
             response({"id": f"F{i}", "name": f"f{i}"})

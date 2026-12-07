@@ -208,11 +208,18 @@ class DirectoryCache:
                 for parent in parents
             )
 
-    def has_child_folder(self, parents, name):
-        """Whether a folder of this name is known under one of these parents."""
+    def first_child_folder(self, parents, name):
+        """Return the lowest known folder ID for this name across the parents."""
         with self.lock:
-            return any(
-                self.children.get(parent, {}).get(name) for parent in parents
+            return min(
+                (
+                    folder_id
+                    for parent in parents
+                    for folder_id in self.children.get(parent, {}).get(
+                        name, ()
+                    )
+                ),
+                default=None,
             )
 
     def _parents_of_path(self, path):

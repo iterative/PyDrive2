@@ -1281,11 +1281,12 @@ class GDriveFileSystem(AbstractFileSystem):
             stream = _ReadProgress(stream, callback.relative_update)
         # Threads of this filesystem that write the same path take turns.
         with self._creation_lock(parent_id, name):
-            if self._dirs.has_child_folder(parents, name):
+            known = self._known_files.get(parents, name)
+            folder = self._dirs.first_child_folder(parents, name)
+            if folder is not None and (known is None or folder < known[0]):
                 raise IsADirectoryError(
                     errno.EISDIR, os.strerror(errno.EISDIR), rpath
                 )
-            known = self._known_files.get(parents, name)
             with _unwrap_not_retried():
                 if known is not None:
                     item = self._gdrive_replace_known(
@@ -1619,7 +1620,14 @@ class GDriveFileSystem(AbstractFileSystem):
             )
 
     def rm_file(self, path):
-        item_id, known_folder = self._lookup_item(path)
+        _, base = self._split_mounted_path(path)
+        match, _ = self._lookup_path(base)
+        item_id = _select_item_id(path, match.ids)
+        known_folder = item_id in match.folders
+        if not base and self.root not in _ROOT_ALIASES:
+            # Drive would trash a trashed root again, or delete it for good.
+            metadata = self._get_root_metadata(path)
+            known_folder = metadata.get("mimeType") == FOLDER_MIME_TYPE
         self._gdrive_delete_file(item_id)
         for item in match.files:
             if item.id == item_id:
