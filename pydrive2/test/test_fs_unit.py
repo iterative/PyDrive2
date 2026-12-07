@@ -11,6 +11,7 @@ import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
 from http.client import IncompleteRead
 from itertools import pairwise
+from pathlib import PurePosixPath
 from threading import Event
 from urllib.parse import urlsplit
 
@@ -3033,8 +3034,9 @@ def test_recursive_get_makes_one_download_per_file_and_no_lookup(
 
 
 @pytest.mark.parametrize("operation", ["get", "copy"])
+@pytest.mark.parametrize("source", ["root/a.txt", PurePosixPath("root/a.txt")])
 def test_recursive_transfer_of_one_file_keeps_the_first_id(
-    mock_drive, mocker, tmp_path, operation
+    mock_drive, mocker, tmp_path, operation, source
 ):
     drive, requests = mock_drive(
         DOWNLOAD if operation == "get" else response({"id": "copy"})
@@ -3047,11 +3049,14 @@ def test_recursive_transfer_of_one_file_keeps_the_first_id(
         side_effect=[[TEXT_FILE], [dict(TEXT_FILE, id="B")]],
     )
     if operation == "get":
-        fs.get("root/a.txt", str(tmp_path / "out"), recursive=True)
-        assert (tmp_path / "out").read_bytes() == b"data"
+        target = tmp_path / "out"
+        fs.get(rpath=source, lpath=str(target), recursive=True)
+        # fsspec treats a PathLike source as a collection for local placement.
+        output = target if isinstance(source, str) else target / "a.txt"
+        assert output.read_bytes() == b"data"
         expected = "/drive/v3/files/A"
     else:
-        fs.copy("root/a.txt", ["root/b.txt"], recursive=True)
+        fs.copy(source, ["root/b.txt"], True, None, "raise")
         expected = "/drive/v3/files/A/copy"
 
     assert urlsplit(requests[-1][0]).path == expected
@@ -3062,13 +3067,13 @@ def test_transfer_calls_the_next_filesystem_in_the_mro(mock_drive):
     calls = []
 
     class MeteredFileSystem(AbstractFileSystem):
-        def get(self, *args, **kwargs):
-            calls.append("get")
-            return super().get(*args, **kwargs)
+        def get(self, src, dst, *, recursive=True):
+            calls.append(("get", recursive))
+            return super().get(src, dst, recursive=recursive)
 
-        def copy(self, *args, **kwargs):
-            calls.append("copy")
-            return super().copy(*args, **kwargs)
+        def copy(self, src, dst, *, recursive=True):
+            calls.append(("copy", recursive))
+            return super().copy(src, dst, recursive=recursive)
 
     class CombinedFileSystem(GDriveFileSystem, MeteredFileSystem):
         pass
@@ -3078,28 +3083,44 @@ def test_transfer_calls_the_next_filesystem_in_the_mro(mock_drive):
         "root", google_auth=drive.auth, skip_instance_cache=True
     )
     fs.get([], [])
-    fs.copy([], [])
-    assert calls == ["get", "copy"]
+    fs.copy([], [], recursive=False)
+    assert calls == [("get", True), ("copy", False)]
+
+
+@pytest.mark.parametrize("operation", ["get", "copy"])
+def test_recursive_transfer_calls_the_patched_fsspec_method(
+    mock_drive, mocker, operation
+):
+    drive, _ = mock_drive()
+    fs = filesystem(drive)
+    method = mocker.patch.object(AbstractFileSystem, operation, autospec=True)
+    getattr(fs, operation)("root/a.txt", "out", recursive=True)
+    method.assert_called_once_with(fs, "root/a.txt", "out", recursive=True)
 
 
 @pytest.mark.parametrize(
     ("operation", "hook"), [("get", "get_file"), ("copy", "cp_file")]
 )
-def test_non_recursive_literal_transfer_uses_the_public_file_method(
-    mock_drive, mocker, tmp_path, operation, hook
+@pytest.mark.parametrize(
+    ("source", "recursive"),
+    [("root/a.txt", False), ("root/a.txt", True), ("root/*.txt", False)],
+)
+def test_transfer_uses_the_public_file_method_patched_on_the_class(
+    mock_drive, mocker, tmp_path, operation, hook, source, recursive
 ):
+    # Non-recursive transfers ask for metadata to filter out directories.
+    metadata = [] if recursive else [response(TEXT_FILE)]
     drive, _ = mock_drive(
-        listing(TEXT_FILE),
-        response(TEXT_FILE),
-        listing(TEXT_FILE),
+        *metadata,
         DOWNLOAD if operation == "get" else response({"id": "copy"}),
     )
     fs = filesystem(drive)
+    mocker.patch.object(fs, "_query_children", return_value=[TEXT_FILE])
     method = mocker.spy(GDriveFileSystem, hook)
     if operation == "get":
-        fs.get("root/a.txt", str(tmp_path / "out"))
+        fs.get(source, str(tmp_path / "out"), recursive=recursive)
     else:
-        fs.copy("root/a.txt", ["root/b.txt"])
+        fs.copy(source, ["root/b.txt"], recursive=recursive)
     method.assert_called_once()
     assert method.call_args.args[:2] == (fs, "root/a.txt")
 
@@ -3123,11 +3144,12 @@ def test_recursive_get_after_listing_a_name_with_a_slash_looks_it_up(
 def test_cp_file_after_the_source_is_deleted_raises_file_not_found(mock_drive):
     drive, requests = mock_drive(
         listing(TEXT_FILE),
-        error_response(404, "notFound"),
+        error_response(404, "copyFailed"),
         error_response(404, "notFound"),
     )
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(FileNotFoundError) as error:
         filesystem(drive).cp_file("root/a.txt", "root/b.txt")
+    assert error.value.__cause__.GetField("reason") == "copyFailed"
     copy, check = (urlsplit(uri).path for uri, *_ in requests[-2:])
     assert (copy, check) == ("/drive/v3/files/A/copy", "/drive/v3/files/A")
 
@@ -3144,6 +3166,18 @@ def test_cp_file_after_the_destination_folder_is_deleted_raises_drive_error(
         filesystem(drive).cp_file("root/a.txt", "root/b.txt")
     assert not isinstance(error.value, FileNotFoundError)
     assert error.value.error["code"] == 404
+    assert urlsplit(requests[-1][0]).path == "/drive/v3/files/A"
+
+
+def test_cp_file_propagates_a_refused_source_probe(mock_drive):
+    drive, requests = mock_drive(
+        listing(TEXT_FILE),
+        error_response(404, "notFound"),
+        error_response(403, "forbidden"),
+    )
+    with pytest.raises(ApiRequestError) as error:
+        filesystem(drive).cp_file("root/a.txt", "root/b.txt")
+    assert error.value.error["code"] == 403
     assert urlsplit(requests[-1][0]).path == "/drive/v3/files/A"
 
 
@@ -3203,9 +3237,7 @@ def test_recursive_get_after_a_callback_lists_a_replaced_file_keeps_the_listed_i
         fs, "root/source/a.txt", "root/source", str(tmp_path / "new.txt")
     )
 
-    fs.get(
-        "root/source", str(tmp_path / "out"), recursive=True, callback=callback
-    )
+    fs.get("root/source", str(tmp_path / "out"), True, callback)
 
     assert (tmp_path / "new.txt").read_bytes() == b"new"
     assert (tmp_path / "out" / "a.txt").read_bytes() == b"data"
@@ -3297,6 +3329,21 @@ def test_copy_of_a_glob_to_a_tuple_of_paths_copies_the_match(mock_drive):
 
     assert urlsplit(requests[-1][0]).path == "/drive/v3/files/A/copy"
     assert json.loads(requests[-1][2])["name"] == "b.txt"
+
+
+@pytest.mark.parametrize("folder_id", ["0", "Z"])
+def test_copy_of_a_glob_checks_the_type_of_the_lowest_same_name_id(
+    mock_drive, folder_id
+):
+    drive, requests = mock_drive(
+        listing(folder("a.txt", folder_id), TEXT_FILE),
+        response({"id": "copy"}),
+    )
+    filesystem(drive).copy("root/*.txt", ["root/b.txt"])
+    copies = [
+        urlsplit(uri).path for uri, method, *_ in requests if method == "POST"
+    ]
+    assert copies == ([] if folder_id == "0" else ["/drive/v3/files/A/copy"])
 
 
 class CsvOnlyFileSystem(GDriveFileSystem):
@@ -3404,6 +3451,26 @@ def test_recursive_get_after_listing_a_nameless_folder_keeps_the_sibling_id(
     filesystem(drive).get("root/source", str(tmp_path / "out"), recursive=True)
 
     assert urlsplit(requests[-1][0]).path == "/drive/v3/files/Z"
+
+
+def test_recursive_get_keeps_the_reachable_file_when_folder_paths_collide(
+    mock_drive, mocker, tmp_path
+):
+    drive, requests = mock_drive(
+        listing(folder("source", "S")),
+        listing(folder("one/two", "SLASH"), folder("one", "ONE")),
+        listing(
+            dict(TEXT_FILE, id="A", parents=["SLASH"]),
+            dict(folder("two", "TWO"), parents=["ONE"]),
+        ),
+        listing(dict(TEXT_FILE, id="FIRST")),
+        listing(dict(TEXT_FILE, id="NEW")),
+    )
+    fs = filesystem(drive)
+    download = mocker.patch.object(fs, "_gdrive_get_file")
+    fs.get("root/source", str(tmp_path / "out"), recursive=True)
+    assert download.call_args.args[0] == "FIRST"
+    assert len(requests) == 4
 
 
 def test_recursive_get_of_a_glob_after_its_match_was_replaced_downloads_the_new_file(

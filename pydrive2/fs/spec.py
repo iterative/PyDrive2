@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from functools import wraps
 from glob import has_magic
 from http.client import IncompleteRead
+from inspect import signature
 from itertools import count, islice, pairwise
 from operator import attrgetter
 from weakref import WeakValueDictionary
@@ -229,10 +230,36 @@ def _select_item_id(path, ids):
     raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
 
 
-# A filesystem that sets one of these on itself keeps fsspec's own transfer.
-_TRANSFER_HOOKS = frozenset(
-    ("expand_path", "glob", "find", "isdir", "info", "get_file", "cp_file")
-)
+def _transfer_by_listed_id(method, source_name, destination_name=None):
+    method_signature = signature(method)
+
+    @wraps(method)
+    def transfer(self, *args, **kwargs):
+        if (
+            type(self) is GDriveFileSystem
+            and getattr(AbstractFileSystem, method.__name__) is method
+        ):
+            options = method_signature.bind(self, *args, **kwargs).arguments
+            source = options[source_name]
+            if isinstance(source, os.PathLike):
+                source = os.fspath(source)
+            # Only a recursive literal or a non-recursive glob uses one listing.
+            if (
+                isinstance(source, str)
+                and bool(options.get("recursive")) != has_magic(source)
+                and _TRANSFER_HOOKS.keys().isdisjoint(vars(self))
+                and all(
+                    getattr(GDriveFileSystem, name) is original
+                    for name, original in _TRANSFER_HOOKS.items()
+                )
+            ):
+                receiver = _ListedTransfer(self, options.get(destination_name))
+                return method(receiver, *args, **kwargs)
+        # A cooperative override may have its own argument names and defaults.
+        fallback = getattr(super(GDriveFileSystem, self), method.__name__)
+        return fallback(*args, **kwargs)
+
+    return transfer
 
 
 class GDriveAuthError(AuthError):
@@ -421,7 +448,7 @@ _ANOTHER_KIND_OF_ID = "fileIdNotUsable"  # a shortcut, given an ID for files
 
 
 @contextmanager
-def _translate_not_found(path):
+def _translate_not_found(path, *, cause=None):
     try:
         yield
     except ApiRequestError as exc:
@@ -429,7 +456,7 @@ def _translate_not_found(path):
             raise
         raise FileNotFoundError(
             errno.ENOENT, os.strerror(errno.ENOENT), path
-        ) from exc
+        ) from (cause if cause is not None else exc)
 
 
 def _safe_reason(exc):
@@ -1207,7 +1234,7 @@ class GDriveFileSystem(AbstractFileSystem):
         if not match.folders:
             if file is not None:
                 if transfer is not None:
-                    transfer.listed(posixpath.dirname(start), start, file)
+                    transfer.listed(start, file)
                 return {start: file.entry(start)} if detail else [start]
             return {} if detail else []
 
@@ -1232,7 +1259,7 @@ class GDriveFileSystem(AbstractFileSystem):
             for item in _drain(children):
                 name = posixpath.join(parent, item.name)
                 if transfer is not None:
-                    transfer.listed(parent, name, item)
+                    transfer.listed(name, item)
                 if item.is_folder and not withdirs:
                     continue
                 if preferred and item.id != preferred.get(item.name, item.id):
@@ -1251,29 +1278,8 @@ class GDriveFileSystem(AbstractFileSystem):
         contents.sort()
         return contents
 
-    def _transfer(self, source, recursive, destination=None):
-        """Return the object that fsspec's get() or copy() should run on."""
-        # Only a recursive literal or a non-recursive glob uses one listing.
-        if (
-            type(self) is GDriveFileSystem
-            and isinstance(source, str)
-            and bool(recursive) != has_magic(source)
-            and _TRANSFER_HOOKS.isdisjoint(vars(self))
-        ):
-            return _ListedTransfer(self, destination)
-        return super()
-
-    @wraps(AbstractFileSystem.get)
-    def get(self, rpath, lpath, recursive=False, *args, **kwargs):
-        # Each listed file is downloaded by its listed ID, without a lookup.
-        transfer = self._transfer(rpath, recursive)
-        return transfer.get(rpath, lpath, recursive, *args, **kwargs)
-
-    @wraps(AbstractFileSystem.copy)
-    def copy(self, path1, path2, recursive=False, *args, **kwargs):
-        # Each listed file is copied by its listed ID, without a lookup.
-        transfer = self._transfer(path1, recursive, path2)
-        return transfer.copy(path1, path2, recursive, *args, **kwargs)
+    get = _transfer_by_listed_id(AbstractFileSystem.get, "rpath")
+    copy = _transfer_by_listed_id(AbstractFileSystem.copy, "path1", "path2")
 
     def upload_fobj(self, stream, rpath, callback=None, **kwargs):
         parent, name = self._split_file_path(rpath)
@@ -1318,22 +1324,12 @@ class GDriveFileSystem(AbstractFileSystem):
             self._gdrive_copy_file(source_id, parent_id, name)
         except ApiRequestError as exc:
             # A missing destination folder is also a 404 on the copy.
-            if _is_not_found(exc) and not self._gdrive_exists(source_id):
-                raise FileNotFoundError(
-                    errno.ENOENT, os.strerror(errno.ENOENT), lpath
-                ) from exc
+            if _is_not_found(exc):
+                source = self.client.CreateFile({"id": source_id})
+                with _translate_not_found(lpath, cause=exc):
+                    _gdrive_retry_repeatable(source.FetchMetadata)(fields="id")
             raise
         self._dirs.file_added(parent_id, name)
-
-    def _gdrive_exists(self, item_id):
-        item = self.client.CreateFile({"id": item_id})
-        try:
-            _gdrive_retry_repeatable(item.FetchMetadata)(fields="id")
-        except ApiRequestError as exc:
-            if _is_not_found(exc):
-                return False
-            raise
-        return True
 
     def _gdrive_copy_file(self, source_id, parent_id, name):
         source = self.client.CreateFile({"id": source_id})
@@ -1626,6 +1622,20 @@ class GDriveFileSystem(AbstractFileSystem):
             raise
 
 
+_TRANSFER_HOOKS = {
+    name: getattr(GDriveFileSystem, name)
+    for name in (
+        "expand_path",
+        "glob",
+        "find",
+        "isdir",
+        "info",
+        "get_file",
+        "cp_file",
+    )
+}
+
+
 class _ListedTransfer:
     """Run one fsspec get() or copy() by the IDs that its own listings return.
 
@@ -1639,8 +1649,9 @@ class _ListedTransfer:
             if isinstance(destination, str)
             else None
         )
-        self._ids: dict[str, tuple[str, bool]] | None = {}
-        self._unreachable: set[str] = set()
+        self._ids: dict[str, str] | None = {}
+        # A folder's Drive ID identifies it even when display paths collide.
+        self._folders: dict[str, bool] = {}  # folder ID -> reachable by name
 
     def __getattr__(self, name):
         return getattr(self._fs, name)
@@ -1648,16 +1659,20 @@ class _ListedTransfer:
     # Bind the shared methods here so expansion and source lookups use this
     # transfer's find() and _lookup_item().
     expand_path = AbstractFileSystem.expand_path
-    get = AbstractFileSystem.get
-    copy = AbstractFileSystem.copy
     get_file = GDriveFileSystem.get_file
     cp_file = GDriveFileSystem.cp_file
 
     def glob(self, *args, **kwargs):
         matches = AbstractFileSystem.glob(self, *args, **kwargs)
-        if self._ids:
+        if self._ids is not None:
             # Only the paths that the pattern selects keep their listed IDs.
             self._ids = {p: self._ids[p] for p in matches if p in self._ids}
+            if self._folders:
+                self._folders = {
+                    item_id: True
+                    for item_id in self._ids.values()
+                    if item_id in self._folders
+                }
         return matches
 
     def find(
@@ -1665,39 +1680,44 @@ class _ListedTransfer:
     ):
         return self._fs._find(path, maxdepth, withdirs, detail, self)
 
-    def listed(self, parent, path, item):
+    def listed(self, path, item):
         """Keep the lowest ID at a path, as a lookup of the path would."""
         if self._ids is None:
             return
-        if parent in self._unreachable or not item.name or "/" in item.name:
-            # A lookup splits paths at slashes and cannot reach it.
-            if item.is_folder:
-                self._unreachable.add(path)
+        reachable = (
+            bool(item.name)
+            and "/" not in item.name
+            and self._folders.get(item.parent, True)
+        )
+        if item.is_folder:
+            self._folders[item.id] = reachable
+        # fsspec places a copy by the destination's current type.
+        if not reachable or path == self._destination:
             return
         known = self._ids.get(path)
-        if known is None or item.id < known[0]:
-            self._ids[path] = (item.id, item.is_folder)
+        if known is None or item.id < known:
+            self._ids[path] = item.id
 
     def forget(self):
         """Look every path up, because a listing could not place an item."""
         self._ids = None
+        self._folders.clear()
 
     def _known(self, path):
-        # fsspec places a copy by the destination's current type.
-        if not self._ids or path == self._destination:
-            return None
-        return self._ids.get(path)
+        return self._ids.get(path) if self._ids else None
 
     def isdir(self, path):
         known = self._known(path)
-        return self._fs.isdir(path) if known is None else known[1]
+        return (
+            self._fs.isdir(path) if known is None else known in self._folders
+        )
 
     def _lookup_item(self, path):
         known = self._known(path)
         if known is None:
             return self._fs._lookup_item(path)
         self._fs._split_mounted_path(path)
-        return known
+        return known, known in self._folders
 
 
 class GDriveBufferedWriter(io.BufferedIOBase):
