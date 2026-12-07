@@ -900,11 +900,15 @@ class GDriveFileSystem(AbstractFileSystem):
         """Return the ID at a path and whether it is a folder."""
         _, base = self._split_mounted_path(path)
         match, _ = self._lookup_path(base)
-        if refuse_shared_folder_name and match.folders and len(match.ids) > 1:
+        item_id = _select_item_id(path, match.ids)
+        if (
+            refuse_shared_folder_name
+            and item_id in match.folders
+            and len(match.ids) > 1
+        ):
             raise FileExistsError(
                 errno.EEXIST, "Ambiguous Drive path; use the folder ID", path
             )
-        item_id = _select_item_id(path, match.ids)
         if base or self.root in _ROOT_ALIASES:
             return item_id, item_id in match.folders
         metadata = self._get_root_metadata(path)
@@ -1523,7 +1527,9 @@ class GDriveFileSystem(AbstractFileSystem):
         )
         # A root named outright is refused before any request.
         for operand in operands:
-            self._refuse_drive_root(self._strip_protocol(os.fspath(operand)))
+            self._refuse_drive_root(
+                self._strip_protocol(os.fspath(operand)), fresh=True
+            )
         if not recursive or maxdepth is not None:
             items = self.expand_path(
                 operands, recursive=recursive, maxdepth=maxdepth
@@ -1550,9 +1556,9 @@ class GDriveFileSystem(AbstractFileSystem):
                 folders.add(item.rstrip("/"))
         for item, item_id, is_folder in targets:
             if is_folder:
-                self._remove_folder(item_id, item)
-            else:
-                self._remove(item_id, item, is_folder=False)
+                self._check_removable_folder(item_id, item)
+        for item, item_id, is_folder in targets:
+            self._remove(item_id, item, is_folder=is_folder)
 
     def _refuse_drive_root(self, path, *, fresh=False):
         """Raise for a Drive root, else return the metadata of a mount root."""
@@ -1565,7 +1571,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 return metadata
         raise PermissionError(errno.EPERM, "Cannot remove a Drive root", path)
 
-    def _remove_folder(self, item_id, path):
+    def _check_removable_folder(self, item_id, path):
         capability = "canTrash" if self._trash_only else "canDelete"
         action = "moved to the trash" if self._trash_only else "deleted"
         self._require_scopes_that_list_everything(path)
@@ -1586,7 +1592,6 @@ class GDriveFileSystem(AbstractFileSystem):
                 f"{action}",
                 path,
             )
-        self._remove(item_id, path, is_folder=True)
 
     def _item_that_would_stay(self, folder_id, path, capability):
         """The first path below a folder that removing it would leave."""
@@ -1617,8 +1622,10 @@ class GDriveFileSystem(AbstractFileSystem):
         return None
 
     def rm_file(self, path):
-        self._refuse_drive_root(path)
-        item_id, is_folder = self._lookup_item(path)
+        self._refuse_drive_root(path, fresh=True)
+        item_id, is_folder = self._lookup_item(
+            path, refuse_shared_folder_name=True
+        )
         # Like rmdir, a folder is removed only when it is empty.
         self._remove(
             item_id,

@@ -1628,17 +1628,15 @@ def test_move_rechecks_the_physical_destination_when_its_path_was_uncached(
         listing(dict(q, parents=["P"])),
         listing(t),
         listing(cached, arriving),
-        listing(),  # x is an empty folder.
-        response({}),
     )
     fs = filesystem(drive)
     assert fs.exists("root/t/x")
     assert fs.exists("root/dup")
     fs.mv("root/t", "root/dup/q")
     fs.mv("root/dup/q/x", "root/dup/q/t")
-    fs.rm_file("root/dup/q/t/x")
-    assert urlsplit(requests[-1][0]).path.endswith("/files/N")
-    assert query(requests[-3])["q"] == [
+    with pytest.raises(FileExistsError):
+        fs.rm_file("root/dup/q/t/x")
+    assert query(requests[-1])["q"] == [
         "('T' in parents) and trashed=false and name='x'"
     ]
 
@@ -3453,6 +3451,26 @@ def test_rm_of_a_folder_with_an_item_this_account_cannot_remove_removes_nothing(
     # Deleting for good also deletes what is already in the trash.
     child_queries = [query(r)["q"][0] for r in requests[2:]]
     assert ["trashed=false" in q for q in child_queries] == [trash_only] * 2
+
+
+def test_rm_checks_every_folder_before_removing_the_first_file(mock_drive):
+    drive, requests = mock_drive(
+        listing({"id": "A", "name": "a", "mimeType": "text/plain"}),
+        listing(folder("b", "B")),
+        response({"capabilities": {"canTrash": False}}),
+    )
+    with pytest.raises(PermissionError):
+        filesystem(drive).rm(["root/a", "root/b"], recursive=True)
+    assert [request[1] for request in requests] == ["GET"] * 3
+
+
+def test_rm_file_refuses_two_folders_with_the_same_name(mock_drive):
+    drive, requests = mock_drive(
+        listing(folder("dup", "A"), folder("dup", "B"))
+    )
+    with pytest.raises(FileExistsError):
+        filesystem(drive).rm_file("root/dup")
+    assert [request[1] for request in requests] == ["GET"]
 
 
 def test_rm_of_a_folder_this_account_cannot_trash_lists_nothing(mock_drive):
