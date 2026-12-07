@@ -4097,6 +4097,13 @@ def test_get_after_a_google_doc_writes_docx_under_the_local_name(
     assert query(export)["mimeType"] == [DOCX]
 
 
+def test_get_keeps_an_existing_export_extension(mock_drive, tmp_path):
+    doc = dict(GOOGLE_DOC, name="report.DOCX")
+    drive, _ = mock_drive(listing(doc), ({"status": "200"}, b"PK"))
+    filesystem(drive).get(["root/report.DOCX"], f"{tmp_path}/")
+    assert (tmp_path / "report.DOCX").read_bytes() == b"PK"
+
+
 def test_get_after_a_doc_and_a_file_named_like_its_export_keeps_the_first(
     mock_drive, tmp_path, caplog
 ):

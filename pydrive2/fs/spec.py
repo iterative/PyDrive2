@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 from collections import deque
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from functools import wraps
 from http.client import IncompleteRead
@@ -163,11 +163,14 @@ class _GetCall:
 
     recursive: bool
     written: set[str] = field(default_factory=set)
+    file_ids: set[tuple[int, int]] = field(default_factory=set)
 
 
 def _download_of(path, item_id, mime_type, target_id=None, target_type=None):
     shortcut = mime_type == _SHORTCUT_MIME_TYPE
     if shortcut:
+        if not target_id:
+            raise FileNotDownloadableError(f"{path} has no shortcut target ID")
         if target_type == FOLDER_MIME_TYPE:
             raise FileNotDownloadableError(f"{path} is a shortcut to a folder")
         item_id, mime_type = target_id, target_type
@@ -800,6 +803,7 @@ class GDriveFileSystem(AbstractFileSystem):
         path=None,
         *,
         fresh=False,
+        allow_trashed=False,
         fields="driveId,mimeType,trashed",
         missing_error=FileNotFoundError,
     ):
@@ -837,7 +841,7 @@ class GDriveFileSystem(AbstractFileSystem):
                             "mimeType": item.get("mimeType"),
                         }
             # A trashed folder still lists its children for a while.
-            if item.get("trashed"):
+            if item.get("trashed") and not allow_trashed:
                 raise FileNotFoundError(
                     errno.ENOENT, os.strerror(errno.ENOENT), path or self.root
                 )
@@ -986,11 +990,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 item.target_mime_type,
             )
         # A filesystem opened at a file ID knows its type from the root.
-        metadata = self._get_root_metadata()
-        if metadata.get("trashed") and not allow_trashed:
-            raise FileNotFoundError(
-                errno.ENOENT, os.strerror(errno.ENOENT), path
-            )
+        metadata = self._get_root_metadata(path, allow_trashed=allow_trashed)
         mime_type = metadata.get("mimeType")
         if mime_type == FOLDER_MIME_TYPE:
             raise IsADirectoryError(
@@ -1531,10 +1531,24 @@ class GDriveFileSystem(AbstractFileSystem):
             return
         if call is not None:
             remote_name = posixpath.basename(rpath.rstrip("/"))
-            if os.path.basename(lpath) == remote_name:
+            if os.path.basename(
+                lpath
+            ) == remote_name and not remote_name.casefold().endswith(
+                download.extension
+            ):
                 lpath += download.extension
             # A Doc named "a" and a file named "a.docx" share a local name.
-            if lpath in call.written:
+            local_key = os.path.normcase(os.path.abspath(lpath))
+            # The volume may ignore case even when normcase preserves it.
+            collision = local_key in call.written
+            if not collision and call.file_ids:
+                with suppress(FileNotFoundError):
+                    existing = os.stat(lpath)
+                    collision = (
+                        existing.st_dev,
+                        existing.st_ino,
+                    ) in call.file_ids
+            if collision:
                 logger.warning(
                     "Skipping %s: another item was saved as %s", rpath, lpath
                 )
@@ -1547,7 +1561,10 @@ class GDriveFileSystem(AbstractFileSystem):
                 download, lpath, callback=callback, block_size=block_size
             )
         if call is not None:
-            call.written.add(lpath)
+            call.written.add(local_key)
+            saved = os.stat(lpath)
+            if saved.st_ino:
+                call.file_ids.add((saved.st_dev, saved.st_ino))
 
     def _gdrive_get_file(
         self, download, lpath, callback=None, block_size=None
