@@ -6,14 +6,14 @@ import time
 from datetime import UTC, datetime, timedelta
 from itertools import chain
 from pathlib import Path
-from shutil import copyfile, rmtree
+from shutil import rmtree
 
 from pydrive2.files import FOLDER_MIME_TYPE, ApiRequestError
+from pydrive2.settings import LoadSettingsFile
 
 newline_pattern = re.compile(r"[\r\n]")
 
 GDRIVE_USER_CREDENTIALS_DATA = "GDRIVE_USER_CREDENTIALS_DATA"
-DEFAULT_USER_CREDENTIALS_FILE = "/tmp/pydrive2/credentials.json"
 
 # Each live session creates one folder in root with this name prefix.
 RUN_FOLDER_PREFIX = "pydrive2-test-"
@@ -23,25 +23,23 @@ SETTINGS_PATH = posixpath.join(TESTS_ROOTDIR, "settings/")
 LOCAL_PATH = posixpath.join(TESTS_ROOTDIR, "settings/local/")
 
 
-def setup_credentials(credentials_path=DEFAULT_USER_CREDENTIALS_FILE):
-    os.chdir(TESTS_ROOTDIR)
-    if os.getenv(GDRIVE_USER_CREDENTIALS_DATA):
-        if not os.path.exists(os.path.dirname(credentials_path)):
-            os.makedirs(os.path.dirname(credentials_path), exist_ok=True)
-        with open(credentials_path, "w") as credentials_file:
-            credentials_file.write(os.getenv(GDRIVE_USER_CREDENTIALS_DATA))
-
-
-def settings_file_path(settings_file, wkdir=LOCAL_PATH):
-    template_path = SETTINGS_PATH + settings_file
-    wkdir = Path(wkdir)
-    local_path = wkdir / settings_file
-    assert os.path.exists(template_path)
-    if not os.path.exists(wkdir):
-        os.makedirs(wkdir, exist_ok=True)
-    if not os.path.exists(local_path):
-        copyfile(template_path, local_path)
-    return local_path
+def auth_test_settings(filename, tmp_path):
+    """Use local test settings if present and isolate credentials for this test."""
+    local = Path(LOCAL_PATH, filename)
+    settings = LoadSettingsFile(
+        local if local.exists() else Path(SETTINGS_PATH, filename)
+    )
+    if settings.get("save_credentials_backend") == "file":
+        settings["save_credentials_file"] = str(tmp_path / "saved.json")
+    if client_file := settings.get("client_config_file"):
+        settings["client_config_file"] = str(Path(TESTS_ROOTDIR, client_file))
+    service = settings.get("service_config")
+    data = os.getenv(GDRIVE_USER_CREDENTIALS_DATA)
+    if service and data is not None:
+        keyfile = tmp_path / "service.json"
+        keyfile.write_text(data, encoding="utf-8")
+        service["client_json_file_path"] = str(keyfile)
+    return settings
 
 
 class PyDriveRetriableError(Exception):

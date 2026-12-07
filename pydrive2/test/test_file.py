@@ -15,10 +15,10 @@ from pydrive2.drive import GoogleDrive
 from pydrive2.files import ApiRequestError
 from pydrive2.test import test_util
 from pydrive2.test.test_util import (
+    auth_test_settings,
     create_file,
     delete_file,
     pydrive_retry,
-    settings_file_path,
 )
 
 pytestmark = pytest.mark.drive
@@ -490,7 +490,7 @@ def test_Files_Download_Service(new_file, tmp_path, temp_file):
     pydrive_retry(file1.GetContentFile, fileOut1)
 
     # fresh download-only instance
-    auth = GoogleAuth(settings_file_path("default.yaml", tmp_path))
+    auth = GoogleAuth(settings=auth_test_settings("default.yaml", tmp_path))
     auth.ServiceAuth()
     drive2 = GoogleDrive(auth)
     file2 = drive2.CreateFile({"id": file1["id"]})
