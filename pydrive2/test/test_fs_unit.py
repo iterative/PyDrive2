@@ -26,6 +26,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from fsspec.callbacks import Callback
+from google.auth.exceptions import RefreshError as GoogleRefreshError
 from google.auth.exceptions import TransportError
 from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials
@@ -34,7 +35,7 @@ from requests.exceptions import ChunkedEncodingError, ReadTimeout
 from requests.exceptions import ConnectionError as RequestsConnectionError
 from requests.exceptions import SSLError as RequestsSSLError
 
-from pydrive2.auth import GoogleAuth
+from pydrive2.auth import GoogleAuth, RefreshError
 from pydrive2.files import ApiRequestError
 from pydrive2.fs import GDriveFileSystem
 from pydrive2.fs.spec import FOLDER_MIME_TYPE
@@ -3841,6 +3842,34 @@ def tls_server(tmp_path):
     server.server_close()
 
 
+@pytest.mark.parametrize("timeout", [7, None])
+def test_download_session_refresh_uses_http_timeout_and_wraps_errors(
+    mocker, timeout
+):
+    auth = GoogleAuth(settings_file=None, http_timeout=timeout)
+    auth.credentials = Credentials("token")
+    session = auth._download_session()
+
+    def refresh(request, method, url, headers):
+        request(url="https://example.invalid/token", method="POST")
+
+    mocker.patch.object(
+        auth.credentials, "before_request", side_effect=refresh
+    )
+    send = mocker.patch(
+        "requests.Session.request",
+        side_effect=GoogleRefreshError(
+            "raw token response",
+            {"error": "invalid_grant", "access_token": "secret"},
+        ),
+    )
+    with pytest.raises(RefreshError, match="invalid_grant") as caught:
+        session.get("https://example.invalid/file", timeout=timeout)
+    assert "secret" not in str(caught.value)
+    assert send.call_args.kwargs["timeout"] == timeout
+    session.close()
+
+
 def test_download_session_after_setting_a_ca_bundle_keeps_refresh_retries(
     ca_environment, tmp_path
 ):
@@ -3911,6 +3940,31 @@ def test_get_file_after_a_dropped_connection_resumes_at_the_next_byte(
         None,
         "bytes=2-",
     ]
+
+
+def test_resume_learns_the_size_of_a_chunked_download(mock_drive, mocker):
+    mocker.patch("time.sleep")
+    drive, requests = mock_drive(
+        listing(NOTE), ({"status": "200"}, b"xy"), REST
+    )
+    adapter = drive.auth.thread_local.session.get_adapter("https://")
+    send = adapter.send
+
+    def interrupted(request, **kwargs):
+        answer = send(request, **kwargs)
+        if answer.status_code == 200:
+
+            def pieces(size):
+                yield b"xy"
+                raise ChunkedEncodingError("connection closed")
+
+            answer.iter_content = pieces
+        return answer
+
+    mocker.patch.object(adapter, "send", side_effect=interrupted)
+    with filesystem(drive).open("root/note", block_size=2) as stream:
+        assert stream.read() == b"xyz"
+    assert requests[-1][3]["range"] == "bytes=2-"
 
 
 def test_read_after_a_dropped_connection_resumes_at_the_next_byte(

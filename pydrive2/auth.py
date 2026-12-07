@@ -93,6 +93,36 @@ def _refresh_failure(exc):
     return f"Access token refresh failed: ({code}) {description}"
 
 
+class _DownloadSession(AuthorizedSession):
+    """Translate refresh failures on the streaming transport."""
+
+    def __init__(self, credentials, timeout, bundle):
+        self._refresh_session = requests.Session()
+        self._refresh_session.mount("https://", HTTPAdapter(max_retries=3))
+        options = {"timeout": timeout}
+        if bundle is not None:
+            options["verify"] = bundle
+        super().__init__(
+            credentials,
+            auth_request=partial(
+                SessionRequest(self._refresh_session), **options
+            ),
+            refresh_timeout=timeout,
+        )
+        if bundle is not None:
+            self.verify = bundle
+
+    def close(self):
+        self._refresh_session.close()
+        super().close()
+
+    def request(self, *args, **kwargs):
+        try:
+            return super().request(*args, **kwargs)
+        except GoogleRefreshError as exc:
+            raise RefreshError(_refresh_failure(exc)) from exc
+
+
 class _AuthorizedHttp(AuthorizedHttp):
     """AuthorizedHttp that raises PyDrive2's RefreshError."""
 
@@ -870,21 +900,8 @@ class GoogleAuth(ApiAttributeMixin):
             isinstance(session, AuthorizedSession)
             and session.credentials is not self.credentials
         ):
-            bundle = _ca_bundle()
-            if bundle is None:
-                session = AuthorizedSession(self.credentials)
-            else:
-                # As in google-auth's default, a refresh retries a connection.
-                refresh = requests.Session()
-                refresh.mount("https://", HTTPAdapter(max_retries=3))
-                # Named in each refresh, the bundle is not replaced by
-                # REQUESTS_CA_BUNDLE.
-                session = AuthorizedSession(
-                    self.credentials,
-                    auth_request=partial(
-                        SessionRequest(refresh), verify=bundle
-                    ),
-                )
-                session.verify = bundle
+            session = _DownloadSession(
+                self.credentials, self.http_timeout, _ca_bundle()
+            )
             self.thread_local.session = session
         return session

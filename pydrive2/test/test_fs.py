@@ -8,7 +8,6 @@ import tracemalloc
 import uuid
 from concurrent import futures
 from io import BytesIO, StringIO
-from itertools import count
 from urllib.parse import parse_qsl, urlsplit
 
 import fsspec

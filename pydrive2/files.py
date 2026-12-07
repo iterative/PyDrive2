@@ -379,13 +379,19 @@ class _MediaStream:
         if response.status_code not in (200, 206):
             raise ApiRequestError(_http_error(response, self._uri))
         if self.progress:
-            if _range_answer(response) != (self.progress, self.size):
+            answer = _range_answer(response)
+            if (
+                answer is None
+                or answer[0] != self.progress
+                or (self.size is not None and answer[1] != self.size)
+            ):
                 response.close()
                 raise OSError(
                     errno.EIO,
                     "Drive cannot continue this download from byte "
                     f"{self.progress}; it changed or must start over",
                 )
+            self.size = answer[1]
         else:
             length = response.headers.get("content-length")
             self.size = int(length) if length else None

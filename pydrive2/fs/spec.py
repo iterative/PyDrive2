@@ -905,6 +905,10 @@ class GDriveFileSystem(AbstractFileSystem):
         return _select_item_id(path, match.ids)
 
     def _lookup_item(self, path):
+        item_id, is_folder, _ = self._lookup_listed_item(path)
+        return item_id, is_folder
+
+    def _lookup_listed_item(self, path):
         """Return the ID at a path, whether it is a folder, and its listing.
 
         The listing, with the size and checksum, comes only from a lookup by
@@ -1286,7 +1290,7 @@ class GDriveFileSystem(AbstractFileSystem):
     def cp_file(self, lpath, rpath, **kwargs):
         """Ask Drive to copy the file directly into the destination folder."""
         self._split_mounted_path(rpath)
-        source_id, is_folder, _ = self._lookup_item(lpath)
+        source_id, is_folder = self._lookup_item(lpath)
         if is_folder:
             self.makedirs(rpath, exist_ok=True)
             return
@@ -1385,7 +1389,7 @@ class GDriveFileSystem(AbstractFileSystem):
 
     def get_file(self, rpath, lpath, callback=None, block_size=None, **kwargs):
         with _translate_not_found(rpath):
-            item_id, is_folder, listed = self._lookup_item(rpath)
+            item_id, is_folder, listed = self._lookup_listed_item(rpath)
             if is_folder:
                 os.makedirs(lpath, exist_ok=True)
                 return
@@ -1436,7 +1440,11 @@ class GDriveFileSystem(AbstractFileSystem):
         gdrive_file = self.client.CreateFile(param)
         # One response carries the file, written to disk a piece at a time.
         stream = _gdrive_retry_repeatable(gdrive_file._GetContentStream)(
-            chunksize=block_size or self.blocksize,
+            chunksize=(
+                block_size
+                if block_size not in (None, "default") and block_size > 0
+                else self.blocksize
+            ),
             acknowledge_abuse=self._acknowledge_abuse,
         )
         md5 = hashlib.md5(usedforsecurity=False) if hash_content else None
@@ -1495,9 +1503,14 @@ class GDriveFileSystem(AbstractFileSystem):
         first, last = start or 0, end
         # Only a range from the end to a position from the start needs the
         # size, and a Google Workspace file has none that fits its export.
+        empty = (
+            last is not None and (first < 0) == (last < 0) and last <= first
+        )
         need_size = first < 0 and last is not None and last >= 0
         with _translate_not_found(path):
-            item_id, size = self._file_for_range(path, need_size)
+            item_id, size = self._file_for_range(path, need_size or empty)
+            if empty:
+                return b""
             if need_size and size is None:
                 return super().cat_file(path, **kwargs)[start:end]
             # The size from a path lookup makes any range exact.
@@ -1560,7 +1573,7 @@ class GDriveFileSystem(AbstractFileSystem):
     def tail(self, path, size=1024):
         # As in fsspec, no size or a negative one returns nothing.
         if size <= 0:
-            return b""
+            return self.cat_file(path, 0, 0)
         return self.cat_file(path, -size)
 
     def rmdir(self, path):
