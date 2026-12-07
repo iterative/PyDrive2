@@ -3,6 +3,7 @@ import posixpath
 import random
 import re
 import time
+from itertools import chain
 from pathlib import Path
 from shutil import rmtree
 
@@ -88,28 +89,16 @@ def upload_in_parts(monkeypatch, part_size):
     return uploads
 
 
-def delete_run_folder(folder):
-    try:
-        pydrive_retry(folder.Delete)
-    except ApiRequestError as error:
-        if error.error["code"] != 404:
-            raise
+def pydrive_list_item(drive, query, max_results=1000):
+    param = {"q": query, "pageSize": max_results}
 
+    file_list = drive.ListFile(param)
 
-def remove_old_run_folders(drive):
-    """Delete the run folders in root that are more than a day old."""
-    cutoff = datetime.now(UTC) - timedelta(days=1)
-    query = (
-        f"'root' in parents and trashed = false"
-        f" and mimeType = '{FOLDER_MIME_TYPE}'"
-        f" and name contains '{RUN_FOLDER_PREFIX}'"
-        f" and createdTime < '{cutoff:%Y-%m-%dT%H:%M:%S}Z'"
-    )
-    for folder in pydrive_list_item(drive, query):
-        # Drive matches the start of any word in the name, not of the name.
-        if not folder["name"].startswith(RUN_FOLDER_PREFIX):
-            continue
-        delete_run_folder(folder)
+    # Isolate and decorate fetching of remote drive items in pages
+    get_list = lambda: pydrive_retry(next, file_list, None)
+
+    # Fetch pages until None is received, lazily flatten the thing
+    return chain.from_iterable(iter(get_list, None))
 
 
 def CreateRandomFileName():

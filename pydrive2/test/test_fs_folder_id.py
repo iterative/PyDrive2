@@ -154,8 +154,8 @@ def test_rmdir_for_good_refuses_a_folder_whose_files_are_in_the_trash(
     pydrive_retry(restored.FetchMetadata, fields="trashed,parents")
     assert (restored["trashed"], restored["parents"]) == (False, [folder_id])
 
-    filesystem(service_auth, root).rm_file(f"{root}/d/x.txt")
-    filesystem(service_auth, root).rmdir(f"{root}/d")
+    for_good.rm_file(f"{root}/d/x.txt")
+    for_good.rmdir(f"{root}/d")
     assert not filesystem(service_auth, root).exists(f"{root}/d")
 
 
