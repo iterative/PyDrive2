@@ -1230,6 +1230,18 @@ class GDriveFileSystem(AbstractFileSystem):
                 if item_id not in children
             }
 
+    def glob(self, path, maxdepth=None, **kwargs):
+        active = _TRANSFER_LISTING.get()
+        if (
+            active is not None
+            and active[0] is self
+            and not kwargs.get("detail")
+            and getattr(self.find, "__func__", None) is GDriveFileSystem.find
+        ):
+            # fsspec's path-only glob asks find(detail=True) to identify dirs.
+            kwargs["_glob_types_only"] = True
+        return super().glob(path, maxdepth=maxdepth, **kwargs)
+
     def find(
         self, path, maxdepth=None, withdirs=False, detail=False, **kwargs
     ):
@@ -1274,13 +1286,24 @@ class GDriveFileSystem(AbstractFileSystem):
                 return {start: file.entry(start)} if detail else [start]
             return {} if detail else []
 
+        # Only fsspec consumes this mapping. It sorts the paths itself.
+        glob_types: dict[str, dict] | None = (
+            {} if detail and kwargs.get("_glob_types_only") else None
+        )
+        file_type = {"type": "file"}
+        dir_type = {"type": "directory"}
         contents = []
         if withdirs:
             entry = _directory_entry(start) if detail else start
             if detail and file is not None and file.id < min(match.folders):
                 entry = file.entry(start)
-            contents.append(entry)
-        fields = _LIST_FIELDS if detail else _NAME_FIELDS
+            if glob_types is None:
+                contents.append(entry)
+            else:
+                glob_types[start] = entry
+        fields = (
+            _LIST_FIELDS if detail and glob_types is None else _NAME_FIELDS
+        )
         for parent, children, complete in self._walk_folders(
             start,
             match.folders,
@@ -1305,7 +1328,12 @@ class GDriveFileSystem(AbstractFileSystem):
                     listed.record(name, item)
                 if preferred and item.id != preferred.get(item.name, item.id):
                     continue
-                contents.append(item.entry(name, detail))
+                if glob_types is None:
+                    contents.append(item.entry(name, detail))
+                else:
+                    glob_types[name] = (
+                        dir_type if item.is_folder else file_type
+                    )
 
         if check_empty_root:
             try:
@@ -1313,6 +1341,8 @@ class GDriveFileSystem(AbstractFileSystem):
             except FileNotFoundError:
                 return {} if detail else []
 
+        if glob_types is not None:
+            return glob_types
         if detail:
             contents.sort(key=lambda entry: entry["name"])
             return {entry["name"]: entry for entry in _drain(contents)}

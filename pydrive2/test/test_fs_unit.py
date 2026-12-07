@@ -3361,6 +3361,41 @@ def test_copy_of_a_glob_to_a_tuple_of_paths_copies_the_match(mock_drive):
     assert json.loads(requests[-1][2])["name"] == "b.txt"
 
 
+@pytest.mark.parametrize("operation", ["copy", "get"])
+def test_transfer_glob_requests_only_names_and_types(
+    mock_drive, tmp_path, operation
+):
+    file = dict(TEXT_FILE, size="4", md5Checksum="checksum")
+    candidates = listing(dict(file, name="other.csv", id="B"), file)
+    drive, requests = mock_drive(
+        candidates,
+        DOWNLOAD if operation == "get" else response({"id": "copy"}),
+        candidates,
+    )
+    fs = filesystem(drive)
+
+    if operation == "get":
+        fs.get("root/*.txt", str(tmp_path / "out"))
+        assert (tmp_path / "out" / "a.txt").read_bytes() == b"data"
+    else:
+        fs.copy("root/*.txt", ["root/out.txt"])
+        assert urlsplit(requests[-1][0]).path == "/drive/v3/files/A/copy"
+
+    fields = query(requests[0])["fields"][0]
+    assert "mimeType" in fields
+    assert "size" not in fields and "md5Checksum" not in fields
+    assert fs.glob("root/*.txt", detail=True) == {
+        "root/a.txt": {
+            "name": "root/a.txt",
+            "type": "file",
+            "size": 4,
+            "checksum": "checksum",
+        }
+    }
+    fields = query(requests[-1])["fields"][0]
+    assert "size" in fields and "md5Checksum" in fields
+
+
 @pytest.mark.parametrize("folder_id", ["0", "Z"])
 def test_copy_of_a_glob_checks_the_type_of_the_lowest_same_name_id(
     mock_drive, folder_id
@@ -3396,6 +3431,31 @@ def test_get_after_a_subclass_changes_glob_downloads_only_its_matches(
 
     assert [path.name for path in (tmp_path / "out").iterdir()] == ["a.csv"]
     assert len(requests) == 2
+
+
+def test_transfer_glob_preserves_metadata_for_an_overridden_find(mock_drive):
+    class NonemptyFileSystem(GDriveFileSystem):
+        def find(self, *args, detail=False, **kwargs):
+            paths = super().find(*args, detail=detail, **kwargs)
+            if detail:
+                return {
+                    p: entry for p, entry in paths.items() if entry["size"]
+                }
+            return paths
+
+    drive, requests = mock_drive(
+        listing(
+            dict(TEXT_FILE, size="4"),
+            dict(TEXT_FILE, id="B", name="empty", size="0"),
+        ),
+        response({"id": "copy"}),
+    )
+    fs = NonemptyFileSystem(
+        "root", google_auth=drive.auth, skip_instance_cache=True
+    )
+    fs.copy("root/*", ["root/out"])
+    assert urlsplit(requests[-1][0]).path == "/drive/v3/files/A/copy"
+    assert "size" in query(requests[0])["fields"][0]
 
 
 def test_get_of_a_glob_and_a_path_after_the_path_was_replaced_downloads_the_new_file(
