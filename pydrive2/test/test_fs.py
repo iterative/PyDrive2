@@ -652,7 +652,8 @@ def test_get_file_downloads_a_file_addressed_by_its_id(
     name = uuid.uuid4().hex
     target = tmp_path / "target"
     fs.pipe_file(f"{remote_dir}/{name}", b"data")
-    (item,) = fs.client.ListFile({"q": f"name = '{name}'"}).GetList()
+    listing = fs.client.ListFile({"q": f"name = '{name}'"})
+    (item,) = pydrive_retry(listing.GetList)
     by_id = GDriveFileSystem(item["id"], fs.client.auth)
 
     by_id.get_file(item["id"], target)
@@ -666,7 +667,8 @@ def test_recursive_get_downloads_a_folder_addressed_by_its_id(
     name = uuid.uuid4().hex
     target = tmp_path / "target"
     fs.pipe_file(f"{remote_dir}/{name}/a.txt", b"a")
-    (item,) = fs.client.ListFile({"q": f"name = '{name}'"}).GetList()
+    listing = fs.client.ListFile({"q": f"name = '{name}'"})
+    (item,) = pydrive_retry(listing.GetList)
     by_id = GDriveFileSystem(item["id"], fs.client.auth)
 
     by_id.get(item["id"], str(target), recursive=True)
