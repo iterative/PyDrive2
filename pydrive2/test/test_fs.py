@@ -984,6 +984,8 @@ def listings(monkeypatch):
         if request.methodId == "drive.files.list":
             # A query too long for the URL is sent in the body instead.
             sent = urlsplit(request.uri).query or request.body
+            if isinstance(sent, bytes):
+                sent = sent.decode("ascii")
             params = dict(parse_qsl(sent))
             first = "pageToken" not in params
             pages.append((params["q"], len(result.get("files", [])), first))

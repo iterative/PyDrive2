@@ -59,7 +59,10 @@ def tree_content(number):
 
 
 def _children(drive, parent_id, name):
-    query = f"'{parent_id}' in parents and name='{name}' and trashed=false"
+    query = (
+        f"'{parent_id}' in parents and name='{name}' and trashed=false"
+        f" and mimeType='{_FOLDER_MIME_TYPE}'"
+    )
     return pydrive_retry(drive.ListFile({"q": query}).GetList)
 
 
@@ -138,15 +141,16 @@ def build(auth):
         path = f"{folder_id}/tree/{tree_folder(number)}/{TREE_FILE}"
         fs.pipe_file(path, tree_content(number))
 
-    _wait_until_listed(fs, folder_id)
+    _wait_until_listed(auth, folder_id)
     fs.pipe_file(f"{folder_id}/{MARKER}", json.dumps(SHAPE).encode())
     return folder_id
 
 
-def _wait_until_listed(fs, folder_id, timeout=600):
+def _wait_until_listed(auth, folder_id, timeout=600):
     # Drive's search can take a while to list files that were just created.
     deadline = time.monotonic() + timeout
     while True:
+        fs = GDriveFileSystem(folder_id, auth, skip_instance_cache=True)
         counts = (
             len(fs.find(f"{folder_id}/flat")),
             len(fs.find(f"{folder_id}/tree")),
