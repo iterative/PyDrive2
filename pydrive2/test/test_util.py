@@ -92,7 +92,7 @@ def remove_old_run_folders(drive):
         f"'root' in parents and trashed = false"
         f" and mimeType = '{FOLDER_MIME_TYPE}'"
         f" and name contains '{RUN_FOLDER_PREFIX}'"
-        f" and createdTime < '{cutoff:%Y-%m-%dT%H:%M:%S}'"
+        f" and createdTime < '{cutoff:%Y-%m-%dT%H:%M:%S}Z'"
     )
     for folder in pydrive_list_item(drive, query):
         # Drive matches the start of any word in the name, not of the name.
