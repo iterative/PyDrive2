@@ -3,6 +3,7 @@ import gc
 import io
 import json
 import multiprocessing
+import posixpath
 import re
 import ssl
 import sys
@@ -3063,17 +3064,19 @@ def test_recursive_transfer_of_one_file_keeps_the_first_id(
     lookup.assert_called_once()
 
 
-def test_transfer_calls_the_next_filesystem_in_the_mro(mock_drive):
+def test_transfer_delegates_non_listed_calls_to_the_next_filesystem_in_the_mro(
+    mock_drive,
+):
     calls = []
 
     class MeteredFileSystem(AbstractFileSystem):
-        def get(self, src, dst, *, recursive=True):
+        def get(self, rpath, lpath, recursive=False, **kwargs):
             calls.append(("get", recursive))
-            return super().get(src, dst, recursive=recursive)
+            return super().get(rpath, lpath, recursive=recursive, **kwargs)
 
-        def copy(self, src, dst, *, recursive=True):
+        def copy(self, path1, path2, recursive=False, **kwargs):
             calls.append(("copy", recursive))
-            return super().copy(src, dst, recursive=recursive)
+            return super().copy(path1, path2, recursive=recursive, **kwargs)
 
     class CombinedFileSystem(GDriveFileSystem, MeteredFileSystem):
         pass
@@ -3084,18 +3087,37 @@ def test_transfer_calls_the_next_filesystem_in_the_mro(mock_drive):
     )
     fs.get([], [])
     fs.copy([], [], recursive=False)
-    assert calls == [("get", True), ("copy", False)]
+    assert calls == [("get", False), ("copy", False)]
 
 
 @pytest.mark.parametrize("operation", ["get", "copy"])
-def test_recursive_transfer_calls_the_patched_fsspec_method(
-    mock_drive, mocker, operation
+def test_recursive_transfer_with_repeated_slash_transfers_listed_file_once(
+    mock_drive, mocker, tmp_path, operation
 ):
-    drive, _ = mock_drive()
+    drive, requests = mock_drive(
+        DOWNLOAD if operation == "get" else response({"id": "copy"})
+    )
     fs = filesystem(drive)
-    method = mocker.patch.object(AbstractFileSystem, operation, autospec=True)
-    getattr(fs, operation)("root/a.txt", "out", recursive=True)
-    method.assert_called_once_with(fs, "root/a.txt", "out", recursive=True)
+    lookup = mocker.patch.object(
+        fs,
+        "_query_children",
+        side_effect=[
+            [dict(TEXT_FILE, id="FIRST")],
+            [dict(TEXT_FILE, id="NEW")],
+        ],
+    )
+    if operation == "get":
+        target = tmp_path / "out"
+        target.mkdir()
+        fs.get("root//a.txt", str(target), recursive=True)
+        assert (target / "a.txt").read_bytes() == b"data"
+        expected = ["/drive/v3/files/FIRST"]
+    else:
+        fs.copy("root//a.txt", "root/", recursive=True)
+        expected = ["/drive/v3/files/FIRST/copy"]
+
+    assert [urlsplit(uri).path for uri, *_ in requests] == expected
+    lookup.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -3108,14 +3130,17 @@ def test_recursive_transfer_calls_the_patched_fsspec_method(
 def test_transfer_uses_the_public_file_method_patched_on_the_class(
     mock_drive, mocker, tmp_path, operation, hook, source, recursive
 ):
-    # Non-recursive transfers ask for metadata to filter out directories.
-    metadata = [] if recursive else [response(TEXT_FILE)]
-    drive, _ = mock_drive(
+    # Only a non-recursive literal transfer checks isdir() via metadata.
+    literal_non_recursive = source == "root/a.txt" and not recursive
+    metadata = [response(TEXT_FILE)] if literal_non_recursive else []
+    drive, requests = mock_drive(
         *metadata,
         DOWNLOAD if operation == "get" else response({"id": "copy"}),
     )
     fs = filesystem(drive)
-    mocker.patch.object(fs, "_query_children", return_value=[TEXT_FILE])
+    lookup = mocker.patch.object(
+        fs, "_query_children", return_value=[TEXT_FILE]
+    )
     method = mocker.spy(GDriveFileSystem, hook)
     if operation == "get":
         fs.get(source, str(tmp_path / "out"), recursive=recursive)
@@ -3123,6 +3148,9 @@ def test_transfer_uses_the_public_file_method_patched_on_the_class(
         fs.copy(source, ["root/b.txt"], recursive=recursive)
     method.assert_called_once()
     assert method.call_args.args[:2] == (fs, "root/a.txt")
+    if not literal_non_recursive:
+        assert len(requests) == 1
+        lookup.assert_called_once()
 
 
 def test_recursive_get_after_listing_a_name_with_a_slash_looks_it_up(
@@ -3300,22 +3328,24 @@ def test_recursive_copy_after_a_listed_destination_file_became_a_folder_copies_i
         response(folder("out", "D")),
         listing(),
         response({"id": "new-1"}),
-        listing(),
         response({"id": "new-2"}),
     )
 
     filesystem(drive).copy("root/source", "root/source/out", recursive=True)
 
-    created = [
-        json.loads(body) for _, verb, body, *_ in requests if verb == "POST"
+    posts = [
+        (urlsplit(uri).path, json.loads(body))
+        for uri, verb, body, *_ in requests
+        if verb == "POST"
     ]
-    folders = [
-        (item["name"], item["parents"], item["mimeType"]) for item in created
-    ]
-    assert folders == [
-        ("source", ["D"], FOLDER_MIME_TYPE),
-        ("out", ["new-1"], FOLDER_MIME_TYPE),
-    ]
+    assert len(posts) == 2
+    assert (
+        posts[0][1]["name"],
+        posts[0][1]["parents"],
+        posts[0][1]["mimeType"],
+    ) == ("source", ["D"], FOLDER_MIME_TYPE)
+    assert posts[1][0] == "/drive/v3/files/O/copy"
+    assert (posts[1][1]["name"], posts[1][1]["parents"]) == ("out", ["new-1"])
 
 
 def test_copy_of_a_glob_to_a_tuple_of_paths_copies_the_match(mock_drive):
@@ -3357,13 +3387,7 @@ def test_get_after_a_subclass_changes_glob_downloads_only_its_matches(
 ):
     csv = {"name": "a.csv", "id": "A", "mimeType": "text/csv"}
     text = {"name": "b.txt", "id": "B", "mimeType": "text/plain"}
-    drive, _ = mock_drive(
-        listing(csv, text),
-        listing(csv),
-        response(dict(csv, size="4")),
-        listing(csv),
-        DOWNLOAD,
-    )
+    drive, requests = mock_drive(listing(csv, text), DOWNLOAD)
     fs = CsvOnlyFileSystem(
         "root", google_auth=drive.auth, skip_instance_cache=True
     )
@@ -3371,6 +3395,7 @@ def test_get_after_a_subclass_changes_glob_downloads_only_its_matches(
     fs.get("root/*", str(tmp_path / "out"))
 
     assert [path.name for path in (tmp_path / "out").iterdir()] == ["a.csv"]
+    assert len(requests) == 2
 
 
 def test_get_of_a_glob_and_a_path_after_the_path_was_replaced_downloads_the_new_file(
@@ -3397,9 +3422,8 @@ def test_get_of_a_glob_and_a_path_after_the_path_was_replaced_downloads_the_new_
 def test_get_after_replacing_get_file_on_the_instance_calls_it(
     mock_drive, tmp_path
 ):
-    drive, _ = mock_drive(
+    drive, requests = mock_drive(
         listing(folder("source", "S")),
-        listing(TEXT_FILE),
         listing(TEXT_FILE),
         DOWNLOAD,
     )
@@ -3415,6 +3439,7 @@ def test_get_after_replacing_get_file_on_the_instance_calls_it(
     fs.get("root/source", str(tmp_path / "out"), recursive=True)
 
     assert called == ["root/source", "root/source/a.txt"]
+    assert len(requests) == 3
 
 
 def test_recursive_get_after_a_cached_folder_moved_out_looks_a_shared_file_up(
@@ -3498,6 +3523,7 @@ def test_recursive_get_of_a_glob_after_its_match_was_replaced_downloads_the_new_
         "root/source/out",
         "gdrive://root/source/out",
         "root//source/out",
+        PurePosixPath("root/source/out"),
         "gdrive:///source/out",
     ],
 )
@@ -3510,14 +3536,239 @@ def test_copy_of_a_glob_after_a_listed_destination_became_a_folder_copies_into_i
         listing(TEXT_FILE, listed),
         listing(folder("out", "D")),
         response(folder("out", "D")),
-        response(folder("out", "D")),
         response({"id": "new-1"}),
+        response({"id": "new-2"}),
     )
 
     filesystem(drive).copy("root/source/*", destination)
 
-    assert urlsplit(requests[-1][0]).path == "/drive/v3/files/A/copy"
-    assert json.loads(requests[-1][2])["parents"] == ["D"]
+    copies = [
+        (urlsplit(uri).path, json.loads(body))
+        for uri, method, body, *_ in requests
+        if method == "POST"
+    ]
+    assert [path for path, _ in copies] == [
+        "/drive/v3/files/A/copy",
+        "/drive/v3/files/O/copy",
+    ]
+    assert all(body["parents"] == ["D"] for _, body in copies)
+
+
+def test_recursive_get_after_middle_batch_is_incomplete_looks_all_files_up(
+    mock_drive, tmp_path
+):
+    top = dict(TEXT_FILE, name="top.txt", id="TOP", parents=["S"])
+    shared = dict(TEXT_FILE, name="mid.txt", id="MID", parents=["P", "Q"])
+    other = dict(TEXT_FILE, name="mid.txt", id="Z", parents=["Q"])
+    deep = dict(TEXT_FILE, name="deep.txt", id="DEEP", parents=["D"])
+    deep_new = dict(deep, id="DEEP_NEW")
+    top_new = dict(top, id="TOP_NEW")
+    drive, requests = mock_drive(
+        listing(folder("source", "S")),
+        listing(top, folder("p", "P"), folder("q", "Q")),
+        listing(shared, other, dict(folder("d", "D"), parents=["P"])),
+        listing(deep),
+        # Incomplete middle batch drops listed IDs for all levels and skips
+        # publishing folder D in DirectoryCache.
+        listing(folder("d", "D")),
+        listing(deep_new),
+        DOWNLOAD,
+        listing(shared),
+        DOWNLOAD,
+        listing(shared, other),
+        DOWNLOAD,
+        listing(top_new),
+        DOWNLOAD,
+    )
+
+    filesystem(drive).get("root/source", str(tmp_path / "out"), recursive=True)
+
+    downloaded = [
+        urlsplit(uri).path for uri, *_ in requests if "alt=media" in uri
+    ]
+    assert downloaded == [
+        "/drive/v3/files/DEEP_NEW",
+        "/drive/v3/files/MID",
+        "/drive/v3/files/MID",
+        "/drive/v3/files/TOP_NEW",
+    ]
+
+
+def test_recursive_get_with_maxdepth_skips_isdir_requests_for_listed_children(
+    mock_drive, tmp_path
+):
+    second = dict(TEXT_FILE, name="b.txt", id="B")
+    drive, requests = mock_drive(
+        listing(folder("source", "S")),
+        listing(TEXT_FILE, second, folder("sub", "SUB")),
+        response(folder("source", "S")),
+        DOWNLOAD,
+        DOWNLOAD,
+    )
+
+    filesystem(drive).get(
+        "root/source", str(tmp_path / "out"), recursive=True, maxdepth=1
+    )
+
+    assert (tmp_path / "out" / "a.txt").read_bytes() == b"data"
+    assert (tmp_path / "out" / "b.txt").read_bytes() == b"data"
+    assert not (tmp_path / "out" / "sub").exists()
+    assert len(requests) == 5
+
+
+class NestedGetOnProgress(Callback):
+    """Download the same path again from a chunk-progress update."""
+
+    def __init__(self, fs, path, target):
+        super().__init__()
+        self.fs = fs
+        self.path = path
+        self.target = target
+        self.ran = False
+
+    def absolute_update(self, value):
+        if not self.ran:
+            self.ran = True
+            self.fs.get_file(self.path, self.target)
+
+
+def test_download_progress_callback_get_file_looks_up_fresh(
+    mock_drive, tmp_path
+):
+    listed = dict(TEXT_FILE, id="OLD")
+    replaced = dict(TEXT_FILE, id="NEW")
+    drive, requests = mock_drive(
+        listing(folder("source", "S")),
+        listing(listed),
+        ({"status": "200"}, b"old"),
+        listing(replaced),
+        ({"status": "200"}, b"new"),
+    )
+    fs = filesystem(drive)
+    child = NestedGetOnProgress(
+        fs, "root/source/a.txt", str(tmp_path / "fresh.txt")
+    )
+
+    class OuterCallback(Callback):
+        def branched(self, path_1, path_2, **kwargs):
+            return child if path_1 == "root/source/a.txt" else Callback()
+
+    fs.get(
+        "root/source",
+        str(tmp_path / "out"),
+        recursive=True,
+        callback=OuterCallback(),
+    )
+
+    assert (tmp_path / "out" / "a.txt").read_bytes() == b"old"
+    assert (tmp_path / "fresh.txt").read_bytes() == b"new"
+    downloads = [
+        urlsplit(uri).path for uri, *_ in requests if "alt=media" in uri
+    ]
+    assert downloads == ["/drive/v3/files/OLD", "/drive/v3/files/NEW"]
+
+
+def test_concurrent_recursive_gets_keep_separate_listed_ids(
+    mock_drive, tmp_path
+):
+    first_ready = Event()
+    second_listed = Event()
+    file_a = dict(TEXT_FILE, id="FIRST")
+    file_b = dict(TEXT_FILE, id="SECOND")
+
+    class BlockingDownload(Callback):
+        def __init__(self, signal, wait):
+            super().__init__()
+            self.signal = signal
+            self.wait = wait
+
+        def branched(self, path_1, path_2, **kwargs):
+            if path_1 == "root/source/a.txt":
+                if self.signal is not None:
+                    self.signal.set()
+                if self.wait is not None:
+                    self.wait.wait(timeout=5)
+            return Callback()
+
+    responses = {
+        "FIRST": b"first",
+        "SECOND": b"second",
+    }
+    drive, _ = mock_drive()
+    fs = filesystem(drive)
+    lists = iter([[file_a], [file_b]])
+    orig_query = fs._query_children
+
+    def query_children(parents, names=(), *, fields=None):
+        if names == ("source",):
+            return [folder("source", "S")]
+        if parents == ["S"]:
+            return next(lists)
+        return list(orig_query(parents, names, fields=fields))
+
+    fs._query_children = query_children
+
+    def download(item_id, lpath, callback=None, block_size=None):
+        with open(lpath, "wb") as fh:
+            fh.write(responses[item_id])
+
+    fs._gdrive_get_file = download
+
+    def run_first():
+        fs.get(
+            "root/source",
+            str(tmp_path / "first"),
+            recursive=True,
+            callback=BlockingDownload(first_ready, second_listed),
+        )
+
+    def run_second():
+        assert first_ready.wait(timeout=5)
+        fs.get(
+            "root/source",
+            str(tmp_path / "second"),
+            recursive=True,
+            callback=BlockingDownload(second_listed, None),
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(run_first)
+        f2 = pool.submit(run_second)
+        f1.result()
+        f2.result()
+
+    assert (tmp_path / "first" / "a.txt").read_bytes() == b"first"
+    assert (tmp_path / "second" / "a.txt").read_bytes() == b"second"
+
+
+def test_find_without_dirs_skips_joining_excluded_folder_paths(
+    mock_drive, mocker
+):
+    drive, _ = mock_drive(
+        listing(folder("a", "A"), folder("b", "B"), folder("c", "C"))
+    )
+    join = mocker.spy(posixpath, "join")
+
+    assert filesystem(drive).find("root", maxdepth=1, withdirs=False) == []
+    assert [call.args for call in join.call_args_list] == [("root", "")]
+
+
+@pytest.mark.parametrize("operation", ["get", "copy"])
+def test_wrapped_abstract_transfer_method_does_not_break_fallback(
+    mock_drive, mocker, operation
+):
+    original = getattr(AbstractFileSystem, operation)
+    seen = []
+
+    def observed(self, *args, **kwargs):
+        seen.append(self)
+        return original(self, *args, **kwargs)
+
+    mocker.patch.object(AbstractFileSystem, operation, observed)
+    drive, _ = mock_drive()
+    fs = filesystem(drive)
+    getattr(fs, operation)([], [])
+    assert seen == [fs]
 
 
 def test_recursive_put_uploads_files_and_creates_empty_folders(

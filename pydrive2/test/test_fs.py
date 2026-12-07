@@ -716,24 +716,48 @@ def downloads(requests):
     ]
 
 
-def test_recursive_get_after_making_a_tree_sends_only_its_listing_and_downloads(
-    fs_factory, listed_tree, tmp_path, answered_requests
+@pytest.mark.parametrize(
+    ("suffix", "recursive", "expected_files"),
+    [
+        pytest.param(
+            "", True, {"a.txt", "nested/b.txt", "same.txt"}, id="tree"
+        ),
+        pytest.param("/*.txt", False, {"a.txt", "same.txt"}, id="glob"),
+    ],
+)
+def test_get_after_making_a_tree_sends_only_its_listing_and_downloads(
+    fs_factory,
+    listed_tree,
+    tmp_path,
+    answered_requests,
+    suffix,
+    recursive,
+    expected_files,
 ):
+    source = listed_tree + suffix
     target = tmp_path / "target"
     lister, _ = fs_factory()
-    lister.find(listed_tree, withdirs=True)
+    lister.expand_path(source, recursive=recursive)
     listing = len(answered_requests)
     answered_requests.clear()
 
     getter, _ = fs_factory()
-    getter.get(listed_tree, str(target), recursive=True)
+    getter.get(source, str(target), recursive=recursive)
 
-    assert len(downloads(answered_requests)) == 3
-    assert len(answered_requests) == listing + 3
-    assert (target / "a.txt").read_bytes() == b"a"
-    assert (target / "nested" / "b.txt").read_bytes() == b"b"
+    count = len(expected_files)
+    assert len(downloads(answered_requests)) == count
+    assert len(answered_requests) == listing + count
+    downloaded = {
+        path.relative_to(target).as_posix(): path.read_bytes()
+        for path in target.rglob("*")
+        if path.is_file()
+    }
     same = getter.cat_file(listed_tree + "/same.txt")
-    assert (target / "same.txt").read_bytes() == same
+    expected = {
+        rel: {"a.txt": b"a", "nested/b.txt": b"b", "same.txt": same}[rel]
+        for rel in expected_files
+    }
+    assert downloaded == expected
 
 
 def test_recursive_copy_after_making_a_tree_searches_for_no_file_name(
@@ -761,25 +785,6 @@ def test_recursive_copy_after_making_a_tree_searches_for_no_file_name(
     assert fs.cat_file(target + "/nested/b.txt") == b"b"
     same = fs.cat_file(listed_tree + "/same.txt")
     assert fs.cat_file(target + "/same.txt") == same
-
-
-def test_get_of_a_glob_after_making_a_tree_sends_only_its_listing_and_downloads(
-    fs_factory, listed_tree, tmp_path, answered_requests
-):
-    target = tmp_path / "target"
-    lister, _ = fs_factory()
-    lister.glob(listed_tree + "/*.txt")
-    listing = len(answered_requests)
-    answered_requests.clear()
-
-    getter, _ = fs_factory()
-    getter.get(listed_tree + "/*.txt", str(target))
-
-    assert len(downloads(answered_requests)) == 2
-    assert len(answered_requests) == listing + 2
-    assert (target / "a.txt").read_bytes() == b"a"
-    same = getter.cat_file(listed_tree + "/same.txt")
-    assert (target / "same.txt").read_bytes() == same
 
 
 def test_recursive_copy_after_making_names_with_slashes_copies_what_a_lookup_finds(
@@ -810,25 +815,32 @@ class RemoveBeforeTransfer(fsspec.Callback):
         return fsspec.Callback()
 
 
-def test_recursive_get_after_another_client_deletes_a_listed_file_raises(
-    service_auth, fs, base_remote_dir, remote_dir, remote_dir_id, tmp_path
+@pytest.mark.parametrize("trash_only", [False, True], ids=["delete", "trash"])
+def test_recursive_get_after_another_client_removes_a_listed_file(
+    service_auth,
+    fs,
+    base_remote_dir,
+    remote_dir,
+    remote_dir_id,
+    tmp_path,
+    trash_only,
 ):
     create_on_drive(service_auth, remote_dir_id, "a.txt", "a")
     other = GDriveFileSystem(
         base_remote_dir,
         fs.client.auth,
-        trash_only=False,
+        trash_only=trash_only,
         skip_instance_cache=True,
     )
     removal = RemoveBeforeTransfer(remote_dir + "/a.txt", other)
 
-    with pytest.raises(FileNotFoundError):
-        fs.get(
-            remote_dir,
-            str(tmp_path / "target"),
-            recursive=True,
-            callback=removal,
-        )
+    target = tmp_path / "target"
+    if trash_only:
+        fs.get(remote_dir, str(target), recursive=True, callback=removal)
+        assert (target / "a.txt").read_bytes() == b"a"
+    else:
+        with pytest.raises(FileNotFoundError):
+            fs.get(remote_dir, str(target), recursive=True, callback=removal)
 
 
 def test_get_file_callback(fs, tmpdir, remote_dir):
