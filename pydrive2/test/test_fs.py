@@ -6,7 +6,7 @@ import posixpath
 import secrets
 import uuid
 from concurrent import futures
-from io import StringIO
+from io import BytesIO, StringIO
 from urllib.parse import parse_qsl, urlsplit
 
 import fsspec
@@ -347,7 +347,6 @@ def app_data_dir(app_data_auth, request):
         }
     )
     pydrive_retry(folder.Upload)
-    # Drive cannot trash files in the app data folder.
     request.addfinalizer(lambda: pydrive_retry(folder.Delete))
     return f"appDataFolder/{folder['name']}"
 
@@ -373,6 +372,20 @@ def test_files_written_to_app_data_read_back_from_a_new_filesystem(
     for entry in [*found.values(), reader.info(files[1])]:
         assert {key: entry[key] for key in expected} == expected
     assert reader.cat_file(files[1]) == data
+
+
+def test_move_from_app_data_subfolder_to_its_root(app_data_auth, app_data_dir):
+    fs = app_data_fs(app_data_auth)
+    source = f"{app_data_dir}/source"
+    destination = f"appDataFolder/{uuid.uuid4().hex}"
+    file = fs.upload_fobj(BytesIO(b"content"), source)
+    try:
+        fs.mv(source, destination)
+        other = app_data_fs(app_data_auth)
+        assert other.cat_file(destination) == b"content"
+        assert not other.exists(source)
+    finally:
+        pydrive_retry(file.Delete)
 
 
 def test_rmdir_for_good_in_app_data_refuses_a_folder_until_it_is_empty(
