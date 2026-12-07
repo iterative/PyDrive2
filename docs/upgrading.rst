@@ -141,6 +141,12 @@ your own: ``file.note = "x"`` raises ``AttributeError``. This keeps each
 listed file about 30% smaller. Keep such values in a dictionary keyed by the
 file ID. Metadata fields such as ``file["name"]`` work as before.
 
+``GoogleDriveFile`` no longer inherits from ``ApiAttributeMixin``. Code that
+accessed its internal ``attr`` or ``dirty`` dictionaries should use file
+attributes and metadata directly. Save Drive file IDs before upgrading if
+you have pickled 1.x file objects. Recreate each file in 2.0 with
+``drive.CreateFile({"id": file_id})`` instead of loading the old pickle.
+
 Removed names
 -------------
 

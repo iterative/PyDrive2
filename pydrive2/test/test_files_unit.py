@@ -823,6 +823,25 @@ def test_set_content_file_follows_directory_symlinks(
         assert file.content.read() == source.read_bytes()
 
 
+def test_clearing_owned_content_allows_metadata_only_update(
+    mock_drive, tmp_path
+):
+    source = tmp_path / "file"
+    source.write_bytes(b"discarded")
+    drive, requests = mock_drive(
+        response({"id": "existing", "name": "renamed"})
+    )
+    file = drive.CreateFile({"id": "existing"})
+    file.SetContentFile(source)
+    stream = file.content
+    file.content = None
+    assert stream.closed
+    file["name"] = "renamed"
+    file.Upload()
+    (update,) = requests
+    assert json.loads(update[2]) == {"name": "renamed"}
+
+
 def test_replacing_content_on_a_copy_closes_only_the_owned_file(
     mock_drive, tmp_path
 ):

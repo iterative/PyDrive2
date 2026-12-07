@@ -431,7 +431,7 @@ class GoogleDriveFile(ApiResource):
             self._content.close()
             self._owns_content = False
         self._content = stream
-        self._content_changed = True
+        self._content_changed = stream is not None
 
     def SetContentString(self, content, encoding="utf-8"):
         """Set content of this file to be a string.
