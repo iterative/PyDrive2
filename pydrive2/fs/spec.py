@@ -1402,7 +1402,7 @@ class GDriveFileSystem(AbstractFileSystem):
             )
         rpaths, listed = plan
         if not rpaths:
-            return
+            return None
         if isinstance(lpath, (str, os.PathLike)):
             lpath = make_path_posix(os.fspath(lpath))
         dest_is_dir = isinstance(lpath, str) and (
@@ -1420,6 +1420,8 @@ class GDriveFileSystem(AbstractFileSystem):
                 self._using_listed_item(src, listed.lookup(src)),
             ):
                 self.get_file(src, dst, callback=child, **kwargs)
+
+        return None
 
     def copy(
         self,
@@ -1444,7 +1446,7 @@ class GDriveFileSystem(AbstractFileSystem):
             on_error = "ignore" if recursive else "raise"
         paths1, listed = plan
         if not paths1:
-            return
+            return None
         if isinstance(path2, os.PathLike):
             path2 = os.fspath(path2)
         dest_is_dir = isinstance(path2, str) and (
@@ -1460,6 +1462,7 @@ class GDriveFileSystem(AbstractFileSystem):
             except FileNotFoundError:
                 if on_error == "raise":
                     raise
+        return None
 
     def upload_fobj(self, stream, rpath, callback=None, **kwargs):
         parent, name = self._split_file_path(rpath)
