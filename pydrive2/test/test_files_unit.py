@@ -475,6 +475,19 @@ def test_child_list_errors_retain_drive_reason(mock_drive, operation):
     assert caught.value.GetField("reason") == "rateLimitExceeded"
 
 
+def test_refused_export_without_source_mime_type_preserves_drive_error(
+    mock_drive,
+):
+    drive, _ = mock_drive(
+        error_response(403, "fileNotDownloadable"),
+        error_response(400, "conversionUnsupported"),
+        response({"id": "file"}),
+    )
+    with pytest.raises(ApiRequestError) as caught:
+        drive.CreateFile({"id": "file"}).GetContentIOBuffer()
+    assert caught.value.GetField("reason") == "conversionUnsupported"
+
+
 def read_stream(file, tmp_path, **kwargs):
     return b"".join(file.GetContentIOBuffer(**kwargs))
 

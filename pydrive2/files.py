@@ -581,7 +581,9 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
                 raise FileNotDownloadableError(
                     "Folders and shortcuts have no content"
                 ) from error
-            if not source_type.startswith("application/vnd.google-apps."):
+            if not source_type or not source_type.startswith(
+                "application/vnd.google-apps."
+            ):
                 raise
             raise FileNotDownloadableError(
                 f"Drive cannot export this file as {export_type}. Pass "
