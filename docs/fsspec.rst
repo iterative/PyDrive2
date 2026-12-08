@@ -69,7 +69,9 @@ which the removal deletes too. Like ``rmdir``, it needs credentials that
 can list everything in the folder, and it raises ``FileExistsError`` for a
 path that two folders share. Drive checks and removes in separate
 requests, so coordinate concurrent writers here too. A Drive root cannot
-be removed.
+be removed. With ``recursive=True`` and a finite ``maxdepth``, removal is
+item by item. A nonempty folder at the depth limit can raise ``ENOTEMPTY``
+after other items have already been removed.
 
 One root per filesystem
 -----------------------

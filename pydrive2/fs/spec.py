@@ -1512,7 +1512,7 @@ class GDriveFileSystem(AbstractFileSystem):
         if required.isdisjoint(scopes or ()):
             raise PermissionError(
                 errno.EACCES,
-                "Cannot verify folder emptiness with these OAuth scopes",
+                "Cannot verify what this folder contains with these OAuth scopes",
                 path,
             )
 
