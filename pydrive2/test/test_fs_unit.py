@@ -1756,6 +1756,51 @@ def test_mv_after_a_file_at_the_target_renames_the_source_then_trashes_it(
     ]
 
 
+@pytest.mark.parametrize("operation", ["cp_file", "mv"])
+@pytest.mark.parametrize("trash_only", [True, False])
+@pytest.mark.parametrize("kind", ["document", "shortcut"])
+def test_copy_or_move_refuses_to_replace_a_workspace_file_or_shortcut(
+    mock_drive, operation, trash_only, kind
+):
+    target = {
+        "id": "T",
+        "name": "dest",
+        "mimeType": f"application/vnd.google-apps.{kind}",
+        "parents": ["root"],
+    }
+    source = dict(target, id="S", name="source", mimeType="text/plain")
+    if operation == "cp_file":
+        # Another client replaced the ordinary file we knew at this path.
+        old = dict(target, id="old", mimeType="text/plain")
+        drive, requests = mock_drive(
+            listing(old), listing(source), listing(target)
+        )
+    else:
+        drive, requests = mock_drive(listing(target), listing(source))
+    fs = filesystem(drive, trash_only=trash_only)
+    if operation == "cp_file":
+        assert fs.exists("root/dest")
+        requests.clear()
+
+    with pytest.raises(PermissionError) as error:
+        getattr(fs, operation)("root/source", "root/dest")
+
+    assert error.value.errno == errno.EPERM
+    assert error.value.filename == "root/dest"
+    assert [req[1] for req in requests] == ["GET", "GET"]
+
+
+def test_cp_file_to_an_unknown_name_skips_the_destination_lookup(mock_drive):
+    source = {"id": "S", "name": "source", "mimeType": "text/plain"}
+    drive, requests = mock_drive(
+        listing(source), response(dict(source, id="C"))
+    )
+    filesystem(drive).cp_file("root/source", "root/dest")
+    lookup, copy = requests
+    assert lookup[1] == "GET" and "name='source'" in query(lookup)["q"][0]
+    assert copy[1] == "POST" and urlsplit(copy[0]).path.endswith("/S/copy")
+
+
 def test_mv_of_a_folder_after_a_file_at_the_target_raises_and_changes_nothing(
     mock_drive,
 ):

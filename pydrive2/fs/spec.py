@@ -239,6 +239,15 @@ def _select_item_id(path, ids):
     raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
 
 
+def _check_replaceable(path, mime_type):
+    if (mime_type or "").startswith(_WORKSPACE_TYPE_PREFIX):
+        raise PermissionError(
+            errno.EPERM,
+            "Cannot replace a Google Workspace file or Drive shortcut",
+            path,
+        )
+
+
 class GDriveAuthError(AuthError):
     pass
 
@@ -1295,13 +1304,7 @@ class GDriveFileSystem(AbstractFileSystem):
     def _gdrive_replace_known(self, path, name, known, stream):
         """Replace a known file's content, or return None if it has left."""
         file_id, mime_type, parent = known
-        if (mime_type or "").startswith(_WORKSPACE_TYPE_PREFIX):
-            raise PermissionError(
-                errno.EPERM,
-                "Drive cannot replace a Google Workspace file or a "
-                "shortcut with bytes",
-                path,
-            )
+        _check_replaceable(path, mime_type)
 
         metadata = {"id": file_id}
         if mime_type:
@@ -1389,8 +1392,10 @@ class GDriveFileSystem(AbstractFileSystem):
                     replaced = min(
                         target_files, key=attrgetter("id"), default=None
                     )
-            if replaced is not None and replaced.id == source_id:
-                return
+            if replaced is not None:
+                if replaced.id == source_id:
+                    return
+                _check_replaceable(rpath, replaced.mime_type)
             item = self._gdrive_copy_file(source_id, parent_id, name)
             self._dirs.file_added(parent_id, name)
             try:
@@ -1480,6 +1485,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 return
             if file1_id in match.folders:
                 raise NotADirectoryError(path2)
+            _check_replaceable(path2, replaced.mime_type)
         file1 = self.client.CreateFile({"id": file1_id})
 
         destination_parent = None

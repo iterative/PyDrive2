@@ -1307,13 +1307,21 @@ def test_write_after_mv_of_a_folder_to_the_path_raises_and_creates_no_file(
 
 
 @pytest.mark.parametrize("suffix", ["", "-link"], ids=["doc", "shortcut"])
-def test_write_after_exists_found_a_doc_or_shortcut_raises_permission_error(
-    fs, workspace_files, suffix
+def test_write_copy_and_move_refuse_to_replace_a_doc_or_shortcut(
+    fs, workspace_files, suffix, remote_dir, drive_methods
 ):
     path = f"root/{workspace_files}{suffix}"
+    source = remote_dir + "/source"
+    fs.pipe_file(source, b"data")
     assert fs.exists(path)
     with pytest.raises(PermissionError):
         fs.pipe_file(path, b"data")
+    for operation in (fs.cp_file, fs.mv):
+        drive_methods.clear()
+        with pytest.raises(PermissionError) as error:
+            operation(source, path)
+        assert error.value.errno == errno.EPERM
+        assert set(drive_methods) == {"drive.files.list"}
 
 
 @pytest.fixture
