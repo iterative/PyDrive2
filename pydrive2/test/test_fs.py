@@ -966,7 +966,7 @@ def downloads(service_auth, monkeypatch):
         response, content = send(
             uri, method, body=body, headers=headers, **kwargs
         )
-        if "alt=media" in uri:
+        if 200 <= response.status < 300 and "alt=media" in uri:
             asked = {k.lower(): v for k, v in (headers or {}).items()}
             seen.append((asked.get("range"), len(content)))
         return response, content
