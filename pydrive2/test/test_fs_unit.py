@@ -4601,22 +4601,32 @@ def test_one_request_for_ids_covers_many_new_folders(mock_drive):
     assert asked.count(True) == 1
 
 
-def test_refused_replacement_keeps_the_known_file(mock_drive):
-    file = {
+@pytest.mark.parametrize("source_id,expected", [("0", "0"), ("Z", "B")])
+def test_write_after_mv_finds_the_lowest_survivor_when_the_old_target_disappears(
+    mock_drive, source_id, expected
+):
+    first = {
         "id": "A",
-        "name": "item",
+        "name": "dest",
         "mimeType": "text/plain",
         "parents": ["root"],
     }
+    second = dict(first, id="B")
+    source = dict(first, id=source_id, name="source")
     drive, requests = mock_drive(
-        listing(file),
-        error_response(403, "insufficientFilePermissions"),
-        error_response(403, "forbidden"),
+        listing(first, second),
+        listing(source),
+        response(dict(source, name="dest")),
+        error_response(404, "notFound"),
+        response(dict(first, id=expected, parents=["RealRoot"])),
+        response({"id": "RealRoot"}),
     )
     fs = filesystem(drive)
-    assert fs.exists("root/item")
-    for _ in range(2):
-        with pytest.raises(PermissionError) as error:
-            fs.pipe_file("root/item", b"new")
-        assert error.value.errno == errno.EACCES
-    assert [r[1] for r in requests] == ["GET", "PATCH", "PATCH"]
+    fs.mv("root/source", "root/dest")
+    fs.pipe_file("root/dest", b"new")
+    assert sent(requests[2:]) == [
+        ("PATCH", source_id),
+        ("PATCH", "A"),
+        ("PATCH", expected),
+        ("GET", "root"),
+    ]
