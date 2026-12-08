@@ -20,6 +20,7 @@ from itertools import count, islice, pairwise
 from operator import attrgetter
 from weakref import WeakValueDictionary
 
+from fsspec.callbacks import DEFAULT_CALLBACK
 from fsspec.spec import AbstractFileSystem
 from google.auth.exceptions import TransportError
 from google.oauth2 import service_account
@@ -162,6 +163,7 @@ class _GetCall:
     """One get() call, which names local files after remote ones."""
 
     recursive: bool
+    explicit_sources: set[str]
     written: set[str] = field(default_factory=set)
     file_ids: set[tuple[int, int]] = field(default_factory=set)
 
@@ -681,7 +683,6 @@ class GDriveFileSystem(AbstractFileSystem):
         self._mount_lock = threading.RLock()
         self._root_lock = threading.RLock()
         # The get() call running in this thread, if any.
-        self._get_call = threading.local()
         self._root_metadata: dict = {}
         self._creation_locks: WeakValueDictionary = WeakValueDictionary()
         self._forget_new_ids()
@@ -1494,7 +1495,15 @@ class GDriveFileSystem(AbstractFileSystem):
                 destination_parent, dst_name, parent_path=parent_path
             )
 
-    def get(self, rpath, lpath, recursive=False, **kwargs):
+    def get(
+        self,
+        rpath,
+        lpath,
+        recursive=False,
+        callback=DEFAULT_CALLBACK,
+        maxdepth=None,
+        **kwargs,
+    ):
         """Copy files to local paths, exporting Google files as rclone does.
 
         Google Docs, Sheets, Slides and Drawings are saved as .docx, .xlsx,
@@ -1504,22 +1513,36 @@ class GDriveFileSystem(AbstractFileSystem):
         Form or a shortcut to a folder. When two items get the same local
         name, the first one is kept and the other is skipped with a warning.
         """
-        outer = getattr(self._get_call, "current", None)
-        self._get_call.current = _GetCall(recursive)
-        try:
-            return super().get(rpath, lpath, recursive=recursive, **kwargs)
-        finally:
-            self._get_call.current = outer
+        sources = [rpath] if isinstance(rpath, (str, os.PathLike)) else rpath
+        call = _GetCall(
+            recursive,
+            {self._strip_protocol(os.fspath(p)).rstrip("/") for p in sources}
+            if recursive
+            else set(),
+        )
+        return super().get(
+            rpath,
+            lpath,
+            recursive,
+            callback,
+            maxdepth,
+            _get_call=call,
+            **kwargs,
+        )
 
     def get_file(self, rpath, lpath, callback=None, block_size=None, **kwargs):
-        call = getattr(self._get_call, "current", None)
+        call = kwargs.get("_get_call")
         try:
             with _translate_not_found(rpath):
                 self._get_readable_file(
                     rpath, os.fspath(lpath), callback, block_size, call
                 )
         except FileNotDownloadableError as exc:
-            if not (call and call.recursive):
+            if (
+                not (call and call.recursive)
+                or self._strip_protocol(os.fspath(rpath)).rstrip("/")
+                in call.explicit_sources
+            ):
                 raise
             logger.warning("Skipping %s: %s", rpath, exc)
 

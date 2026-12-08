@@ -4171,3 +4171,54 @@ def test_cat_file_after_the_shortcut_target_is_gone_raises(mock_drive):
     drive, _ = mock_drive(listing(shortcut), error_response(404, "notFound"))
     with pytest.raises(FileNotDownloadableError, match="gone or not shared"):
         filesystem(drive).cat_file("root/link")
+
+
+def test_get_callback_can_download_an_independent_file(mock_drive, tmp_path):
+    drive, _ = mock_drive(
+        listing(GOOGLE_DOC),
+        ({"status": "200"}, b"nested"),
+        listing(GOOGLE_DOC),
+        ({"status": "200"}, b"outer"),
+    )
+    fs = filesystem(drive)
+
+    class DownloadInCallback(Callback):
+        def branched(self, *args, **kwargs):
+            fs.get_file("root/doc", tmp_path / "doc")
+            return Callback()
+
+    fs.get(
+        ["root/doc"],
+        [str(tmp_path / "outer")],
+        False,
+        DownloadInCallback(),
+        None,
+    )
+    assert (tmp_path / "doc").read_bytes() == b"nested"
+    assert (tmp_path / "outer").read_bytes() == b"outer"
+
+
+def test_recursive_get_raises_for_an_explicit_form(mock_drive, tmp_path):
+    form = dict(GOOGLE_DOC, mimeType="application/vnd.google-apps.form")
+    drive, _ = mock_drive(listing(form))
+    with pytest.raises(FileNotDownloadableError):
+        filesystem(drive).get(
+            ["root/doc"], [str(tmp_path / "doc")], recursive=True
+        )
+
+
+def test_get_preserves_the_first_download_when_destinations_are_hard_links(
+    mock_drive, tmp_path, caplog
+):
+    first, second = (tmp_path / n for n in ("first", "second"))
+    first.write_bytes(b"old")
+    try:
+        os.link(first, second)
+    except OSError as error:
+        pytest.skip(f"hard links unavailable: {error}")
+    drive, _ = mock_drive(
+        listing(GOOGLE_DOC), ({"status": "200"}, b"first"), listing(GOOGLE_DOC)
+    )
+    filesystem(drive).get(["root/doc", "root/doc"], [str(first), str(second)])
+    assert first.read_bytes() == second.read_bytes() == b"first"
+    assert any("another item was saved" in m for m in caplog.messages)

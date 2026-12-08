@@ -97,8 +97,9 @@ Drive exports files up to 10 MB.
 
 Listings show Drive's names, so ``cat_file()`` reads every path that
 ``ls()`` or ``find()`` returns. When ``get()`` names a local file after
-the Drive item, it adds the extension. A local name of its own is used as
-given:
+the Drive item, it adds the extension. This also applies when an explicitly
+supplied destination has the same basename as the Drive item. A different
+local basename is used as given.
 
 .. code-block:: python
 
