@@ -1038,3 +1038,41 @@ def test_find_after_building_51_folders_lists_their_children_in_two_queries(
         if first and "name=" not in query
     ]
     assert sorted(parents) == [1, 1, 50]
+
+
+def test_find_pages_through_children_of_several_parents(
+    service_auth, big_listing_root, listings
+):
+    fs = GDriveFileSystem(
+        big_listing_root, service_auth, skip_instance_cache=True
+    )
+    found = fs.find(big_listing_root, detail=True)
+    expected = {
+        f"{big_listing_root}/flat/{big_listing.flat_name(n)}"
+        for n in range(big_listing.FLAT_FILES)
+    }
+    expected.add(f"{big_listing_root}/{big_listing.MARKER}")
+    for n in range(big_listing.TREE_FOLDERS):
+        path = posixpath.join(
+            big_listing_root,
+            "tree",
+            big_listing.tree_folder(n),
+            big_listing.TREE_FILE,
+        )
+        expected.add(path)
+        assert (
+            found[path]["checksum"]
+            == hashlib.md5(big_listing.tree_content(n)).hexdigest()
+        )
+    assert set(found) == expected
+    pages = [
+        (size, first)
+        for q, size, first in listings
+        if q.count(" in parents") == 2 and "name=" not in q
+    ]
+    assert (
+        sum(size for size, _ in pages)
+        == big_listing.FLAT_FILES + big_listing.TREE_FOLDERS
+    )
+    assert [first for _, first in pages] == [True] + [False] * (len(pages) - 1)
+    assert len(pages) >= 2
