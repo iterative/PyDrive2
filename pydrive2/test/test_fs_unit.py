@@ -2,6 +2,7 @@ import errno
 import gc
 import io
 import json
+import logging
 import multiprocessing
 import re
 import ssl
@@ -2824,8 +2825,9 @@ def test_concurrent_removal_during_replacement_cannot_restore_a_sibling(
     assert sent(requests[before:]) == [("PATCH", "C")]
 
 
-def test_write_after_cp_file_failed_to_trash_the_old_file_updates_the_lower_copy(
-    mock_drive,
+@pytest.mark.parametrize("trash_only", [True, False])
+def test_copy_warns_if_cleanup_fails_and_keeps_the_lower_copy_known(
+    mock_drive, caplog, trash_only
 ):
     found = {"id": "B", "name": "item", "mimeType": "text/plain"}
     drive, requests = mock_drive(
@@ -2837,18 +2839,27 @@ def test_write_after_cp_file_failed_to_trash_the_old_file_updates_the_lower_copy
         response(dict(found, id="A", parents=["RealRoot"])),
         response({"id": "RealRoot"}),
     )
-    fs = filesystem(drive)
+    fs = filesystem(drive, trash_only=trash_only)
     assert fs.exists("root/item")
-    with pytest.raises(ApiRequestError):
-        fs.cp_file("root/source", "root/item")
+    fs.cp_file("root/source", "root/item")
+
+    (warning,) = [r for r in caplog.records if r.name == "pydrive2.fs.spec"]
+    assert warning.levelno == logging.WARNING
+    assert (
+        "root/item" in warning.message
+        and "replacement ID A" in warning.message
+    )
+    assert "old ID B: HTTP 403 insufficientFilePermissions" in warning.message
+    assert sent(requests[4:]) == [("PATCH" if trash_only else "DELETE", "B")]
 
     fs.pipe_file("root/item", b"new")
 
     assert sent(requests[5:]) == [("PATCH", "A"), ("GET", "root")]
 
 
-def test_write_after_mv_failed_to_trash_the_old_target_creates_a_file_at_the_source(
-    mock_drive,
+@pytest.mark.parametrize("trash_only", [True, False])
+def test_move_warns_if_cleanup_fails_and_forgets_the_old_source_path(
+    mock_drive, caplog, trash_only
 ):
     target = {"id": "A", "name": "dest", "mimeType": "text/plain"}
     source = dict(target, id="S", name="source")
@@ -2859,14 +2870,67 @@ def test_write_after_mv_failed_to_trash_the_old_target_creates_a_file_at_the_sou
         error_response(403, "insufficientFilePermissions"),
         response(dict(source, id="N")),
     )
-    fs = filesystem(drive)
-    with pytest.raises(ApiRequestError):
-        fs.mv("root/source", "root/dest")
+    fs = filesystem(drive, trash_only=trash_only)
+    fs.mv("root/source", "root/dest")
+
+    (warning,) = [r for r in caplog.records if r.name == "pydrive2.fs.spec"]
+    assert warning.levelno == logging.WARNING
+    assert (
+        "root/dest" in warning.message
+        and "replacement ID S" in warning.message
+    )
+    assert "old ID A: HTTP 403 insufficientFilePermissions" in warning.message
+    assert sent(requests[2:]) == [
+        ("PATCH", "S"),
+        ("PATCH" if trash_only else "DELETE", "A"),
+    ]
 
     fs.pipe_file("root/source", b"new")
 
     # The moved file is no longer known at its old path.
     assert sent(requests[4:]) == [("POST", "files")]
+
+
+def test_failed_move_raises_before_removing_existing_destination(
+    mock_drive, caplog
+):
+    target = {"id": "A", "name": "dest", "mimeType": "text/plain"}
+    source = dict(target, id="S", name="source")
+    drive, requests = mock_drive(
+        listing(target),
+        listing(source),
+        error_response(403, "insufficientFilePermissions"),
+    )
+    with pytest.raises(ApiRequestError):
+        filesystem(drive).mv("root/source", "root/dest")
+    assert sent(requests[2:]) == [("PATCH", "S")]
+    assert not any(r.name == "pydrive2.fs.spec" for r in caplog.records)
+
+
+def test_move_warns_once_if_cleanup_retries_run_out(
+    mock_drive, mocker, caplog
+):
+    mocker.patch("time.sleep")
+    attempts = []
+
+    def lose_delete_response(request):
+        if request[1] == "DELETE":
+            attempts.append(request)
+            raise TimeoutError("delete timed out")
+
+    target = {"id": "A", "name": "dest", "mimeType": "text/plain"}
+    source = dict(target, id="S", name="source")
+    drive, requests = mock_drive(
+        listing(target),
+        listing(source),
+        response(dict(source, name="dest")),
+        on_request=lose_delete_response,
+    )
+    filesystem(drive, trash_only=False).mv("root/source", "root/dest")
+    assert len(attempts) == 4
+    assert [r[1] for r in requests] == ["GET", "GET", "PATCH"]
+    (warning,) = caplog.messages
+    assert "old ID A" in warning and "delete timed out" in warning
 
 
 def test_write_replaces_the_lower_id_file_despite_a_same_name_folder(
@@ -4691,7 +4755,7 @@ def test_one_request_for_ids_covers_many_new_folders(mock_drive):
 
 @pytest.mark.parametrize("source_id,expected", [("0", "0"), ("Z", "B")])
 def test_write_after_mv_finds_the_lowest_survivor_when_the_old_target_disappears(
-    mock_drive, source_id, expected
+    mock_drive, source_id, expected, caplog
 ):
     first = {
         "id": "A",
@@ -4711,6 +4775,7 @@ def test_write_after_mv_finds_the_lowest_survivor_when_the_old_target_disappears
     )
     fs = filesystem(drive)
     fs.mv("root/source", "root/dest")
+    assert not caplog.records
     fs.pipe_file("root/dest", b"new")
     assert sent(requests[2:]) == [
         ("PATCH", source_id),

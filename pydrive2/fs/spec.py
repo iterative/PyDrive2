@@ -15,7 +15,7 @@ from collections import deque
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from functools import wraps
-from http.client import IncompleteRead
+from http.client import HTTPException, IncompleteRead
 from itertools import count, islice, pairwise
 from operator import attrgetter
 from weakref import WeakValueDictionary
@@ -23,7 +23,7 @@ from weakref import WeakValueDictionary
 from fsspec.spec import AbstractFileSystem
 from google.auth.exceptions import TransportError
 from google.oauth2 import service_account
-from httplib2 import ServerNotFoundError
+from httplib2 import HttpLib2Error, ServerNotFoundError
 
 from pydrive2.auth import (
     AuthenticationError,
@@ -1401,7 +1401,7 @@ class GDriveFileSystem(AbstractFileSystem):
             try:
                 if replaced is not None:
                     self._remove_replaced(
-                        base, replaced, target_files, observed
+                        base, replaced, item["id"], target_files, observed
                     )
             finally:
                 # A copy that a failed removal left beside the old file counts too.
@@ -1409,13 +1409,36 @@ class GDriveFileSystem(AbstractFileSystem):
                     parent_id, name, item["id"], item.get("mimeType")
                 )
 
-    def _remove_replaced(self, path, replaced, target_files, observed):
-        """Remove the file a copy or move replaced, as rm_file would."""
+    def _remove_replaced(
+        self, path, replaced, replacement_id, target_files, observed
+    ):
+        """Best-effort removal after the replacement is already at the path."""
         try:
             self._gdrive_delete_file(replaced.id)
-        except ApiRequestError as error:
+        except (
+            OSError,
+            HTTPException,
+            HttpLib2Error,
+            TransportError,
+            AuthError,
+        ) as error:
             if not _is_not_found(error):
-                raise
+                if isinstance(error, ApiRequestError):
+                    reason = error.GetField("reason") or error.error.get(
+                        "message", ""
+                    )
+                    detail = f"HTTP {error.error['code']} {reason}".rstrip()
+                else:
+                    detail = str(error)
+                logger.warning(
+                    "Replacement at %r succeeded (replacement ID %s). "
+                    "Could not confirm removal of old ID %s: %s",
+                    posixpath.join(self.root, path),
+                    replacement_id,
+                    replaced.id,
+                    detail,
+                )
+                return
         with self._dirs.lock:
             known = self._dirs.known_files
             if known.discard_item(replaced, observed=observed) is None:
@@ -1546,7 +1569,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 # The old target goes only after the move has succeeded.
                 if replaced is not None:
                     self._remove_replaced(
-                        target, replaced, target_files, observed
+                        target, replaced, file1_id, target_files, observed
                     )
             finally:
                 if (parent := destination_parent or moved.parent) is not None:

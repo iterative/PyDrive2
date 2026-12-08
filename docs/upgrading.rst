@@ -80,6 +80,8 @@ goes to the trash by default. Previously, ``mv()`` raised
 ``NotADirectoryError``. If the selected target is a native Google
 Workspace file or a Drive shortcut, copy and move raise ``PermissionError``
 before changing either item, including with ``trash_only=False``.
+If the transfer succeeds but removal of the old regular file fails, the
+call returns normally and logs a warning with both Drive IDs.
 See :ref:`fsspec-writing-files`.
 
 The :doc:`fsspec filesystem <fsspec>` now caches folders returned by
