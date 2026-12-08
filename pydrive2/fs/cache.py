@@ -467,11 +467,11 @@ class KnownFiles:
         self.revision = 0
         self._last_removal = 0
         self._files: OrderedDict[
-            tuple[str, str], tuple[str, str | None, int]
+            tuple[str, str], tuple[str | None, str | None, int]
         ] = OrderedDict()
 
     def add(self, parent, path, file_id, mime_type):
-        """Remember a file; it does not displace a lower ID, as reads pick."""
+        """Remember the lowest ID, or None if a fresh lookup is needed."""
         with self._dirs.lock:
             self._add(
                 (parent, path.rpartition("/")[2]), path, file_id, mime_type
@@ -506,7 +506,11 @@ class KnownFiles:
             self._unplaced[key] = path
         else:
             self._unplaced.pop(key, None)
-        if known is None or file_id < known[0]:
+        if (
+            known is None
+            or file_id is None
+            or (known[0] is not None and file_id < known[0])
+        ):
             self.revision += 1
             self._files[key] = (file_id, mime_type, self.revision)
         self._files.move_to_end(key)
@@ -540,7 +544,7 @@ class KnownFiles:
             self._forget(key)
 
     def get(self, parents, name):
-        """Return (ID, type, parent) of the lowest known ID, as reads pick."""
+        """Return (ID, type, parent). A missing ID requests a fresh lookup."""
         found: list[tuple[str, str | None, str]] = []
         with self._dirs.lock:
             for parent in parents:
@@ -548,6 +552,8 @@ class KnownFiles:
                 if key in self._files:
                     self._files.move_to_end(key)
                     file_id, mime_type, _ = self._files[key]
+                    if file_id is None:
+                        return None, None, parent
                     found.append((file_id, mime_type, parent))
         return min(found, default=None)
 

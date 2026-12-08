@@ -112,6 +112,12 @@ If several files share the target path, the replacement rules apply to
 the one that reads return. The others stay. Copying or moving a file onto
 itself changes nothing.
 
+Two concurrent moves to the same filename can leave both files at that
+path. If the moves overlap on one filesystem instance, it looks up the
+destination before the next write, unless a fresh path lookup has already
+identified the surviving files. The write selects the lowest Drive ID,
+as a read does.
+
 If Drive completes the copy or move but PyDrive2 cannot confirm removal
 of the old file, the call returns normally. The ``pydrive2.fs.spec``
 logger emits a warning with the destination path and both Drive IDs.

@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 from collections import deque
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from functools import wraps
 from http.client import HTTPException, IncompleteRead
@@ -121,6 +121,12 @@ class _ListedChild:
 
 
 @dataclass
+class _MoveTarget:
+    active: int = 0
+    overlapping: bool = False
+
+
+@dataclass
 class _PathMatch:
     folders: list[str]
     files: list[_ListedChild] = field(default_factory=list)
@@ -161,13 +167,8 @@ class _PathResolver:
             if folders:
                 return _PathMatch(folders), False
 
-            match = _PathMatch([], searched=list(parents))
             with cache.listing(self.generation, parents, name=name) as listing:
-                for item in self.fs._list_children(listing):
-                    if item.is_folder:
-                        match.folders.append(item.id)
-                    else:
-                        match.files.append(item)
+                match = self.fs._match_children(listing)
                 created = create and not match
                 if created:
                     item_id = self.fs._gdrive_create_dir(parent, name)["id"]
@@ -627,6 +628,7 @@ class GDriveFileSystem(AbstractFileSystem):
         self._root_lock = threading.RLock()
         self._root_metadata: dict = {}
         self._creation_locks: WeakValueDictionary = WeakValueDictionary()
+        self._move_targets: dict[str, _MoveTarget] = {}
         self._alias_ids: dict[str, str] = {}
         self._forget_new_ids()
 
@@ -808,6 +810,17 @@ class GDriveFileSystem(AbstractFileSystem):
                 raise OSError(errno.EIO, "Incomplete Drive listing")
             yield from page
 
+    def _match_children(self, listing, *, require_parent=False):
+        match = _PathMatch([], searched=list(listing.folders))
+        for item in self._list_children(
+            listing, require_parent=require_parent
+        ):
+            if item.is_folder:
+                match.folders.append(item.id)
+            else:
+                match.files.append(item)
+        return match
+
     def _list_children(
         self, listing, *, require_parent=False, fields=_LIST_FIELDS
     ):
@@ -885,6 +898,21 @@ class GDriveFileSystem(AbstractFileSystem):
             if lock is None:
                 lock = self._creation_locks[key] = threading.RLock()
             return lock
+
+    @contextmanager
+    def _moving_to(self, path):
+        with self._dirs.lock:
+            move = self._move_targets.setdefault(path, _MoveTarget())
+            move.active += 1
+            if move.active > 1:
+                move.overlapping = True
+        try:
+            yield move
+        finally:
+            with self._dirs.lock:
+                move.active -= 1
+                if not move.active:
+                    del self._move_targets[path]
 
     def _lookup_path(self, path, *, folders_only=False):
         if not path:
@@ -1262,6 +1290,28 @@ class GDriveFileSystem(AbstractFileSystem):
         contents.sort()
         return contents
 
+    def _write_target(self, parents, parent_base, name):
+        known_files = self._dirs.known_files
+        known = known_files.get(parents, name)
+        if known is None or known[0] is not None:
+            return known, self._dirs.first_child_folder(parents, name)
+
+        # Overlapping moves can finish in a different order on Drive.
+        revision = known_files.revision
+        with self._dirs.listing(
+            self._dirs.generation, parents, name=name
+        ) as listing:
+            match = self._match_children(listing, require_parent=True)
+        path = posixpath.join(parent_base, name)
+        known_files.found(path, match, listing.generation, revision)
+        file = min(match.files, key=attrgetter("id"), default=None)
+        known = (
+            (file.id, file.mime_type, file.parent)
+            if file is not None
+            else None
+        )
+        return known, min(match.folders, default=None)
+
     def upload_fobj(self, stream, rpath, callback=None, **kwargs):
         """Write a file, replacing one this filesystem knows at the path."""
         parent, name = self._split_file_path(rpath)
@@ -1276,8 +1326,7 @@ class GDriveFileSystem(AbstractFileSystem):
             stream = _ReadProgress(stream, callback.relative_update)
         # Threads of this filesystem that write the same path take turns.
         with self._creation_lock(parent_id, name):
-            known = self._dirs.known_files.get(parents, name)
-            folder = self._dirs.first_child_folder(parents, name)
+            known, folder = self._write_target(parents, parent_base, name)
             if folder is not None and (known is None or folder < known[0]):
                 raise IsADirectoryError(
                     errno.EISDIR, os.strerror(errno.EISDIR), rpath
@@ -1478,10 +1527,15 @@ class GDriveFileSystem(AbstractFileSystem):
 
         path1 = posixpath.join(*self._split_mounted_path(path1)).rstrip("/")
         path2 = posixpath.join(*self._split_mounted_path(path2)).rstrip("/")
+        with ExitStack() as moves:
+            self._move(path1, path2, moves)
+
+    def _move(self, path1, path2, moves):
         src_name = posixpath.basename(path1)
         src_parent = self._parent(path1)
 
         _, target = self._split_mounted_path(path2)
+        move = moves.enter_context(self._moving_to(path2))
         observed = self._dirs.known_files.removal_state
         target_files = []
         if target and not self._dirs.has_directory(target, self.base):
@@ -1494,6 +1548,9 @@ class GDriveFileSystem(AbstractFileSystem):
         if into_folder:
             dst_name = src_name
             dst_parent = path2
+            move = moves.enter_context(
+                self._moving_to(posixpath.join(dst_parent, dst_name))
+            )
         else:
             dst_name = posixpath.basename(path2)
             dst_parent = self._parent(path2)
@@ -1572,9 +1629,19 @@ class GDriveFileSystem(AbstractFileSystem):
                         target, replaced, file1_id, target_files, observed
                     )
             finally:
-                if (parent := destination_parent or moved.parent) is not None:
-                    self._known_files.add(
-                        parent, dst_name, file1_id, moved.mime_type
+                destination = posixpath.join(parent_path, dst_name)
+                parent = destination_parent or moved.parent
+                if move.overlapping:
+                    # Drive may have hidden the physical parent of a same-folder rename.
+                    for candidate in (
+                        [parent] if parent is not None else match.searched
+                    ):
+                        self._dirs.known_files.add(
+                            candidate, destination, None, None
+                        )
+                elif parent is not None:
+                    self._dirs.known_files.add(
+                        parent, destination, file1_id, moved.mime_type
                     )
 
     def get_file(self, rpath, lpath, callback=None, block_size=None, **kwargs):

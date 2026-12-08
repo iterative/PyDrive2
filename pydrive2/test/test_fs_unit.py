@@ -2704,11 +2704,11 @@ def test_write_after_mv_renamed_a_file_with_two_parents_replaces_it(
     )
     fs = filesystem(drive)
     fs.mv("root/dir/old", "root/dir/new")
+    before = len(requests)
 
     fs.pipe_file("root/dir/new", b"data")
 
-    assert requests[-1][1] == "PATCH"
-    assert urlsplit(requests[-1][0]).path.endswith("/files/A")
+    assert sent(requests[before:]) == [("PATCH", "A")]
 
 
 def test_write_after_cp_file_onto_a_found_file_replaces_the_copy(
@@ -2823,6 +2823,95 @@ def test_concurrent_removal_during_replacement_cannot_restore_a_sibling(
     before = len(requests)
     fs.pipe_file("root/dir/item", b"overwrite")
     assert sent(requests[before:]) == [("PATCH", "C")]
+
+
+@pytest.mark.parametrize("trash_only", [True, False])
+@pytest.mark.parametrize("first_move_visible", [False, True])
+@pytest.mark.parametrize("read_before_write", [False, True])
+def test_write_after_overlapping_moves_updates_the_file_a_fresh_lookup_reads(
+    mock_drive, trash_only, first_move_visible, read_before_write
+):
+    old = {
+        "id": "O",
+        "name": "report",
+        "mimeType": "text/plain",
+        "parents": ["D"],
+    }
+    a, z = dict(old, id="A"), dict(old, id="Z")
+    delayed, fast = (a, z) if first_move_visible else (z, a)
+    survivors = [z] if first_move_visible else [z, a]
+    expected = min(f["id"] for f in survivors)
+    renaming, resume = Event(), Event()
+
+    def delay_rename_reply(request):
+        if request[1] == "PATCH" and urlsplit(request[0]).path.endswith(
+            "/" + delayed["id"]
+        ):
+            renaming.set()
+            assert resume.wait(5)
+
+    early, _ = mock_drive(
+        listing(old),
+        listing(dict(delayed, name="slow")),
+        response(delayed),
+        error_response(404, "notFound")
+        if not trash_only and not first_move_visible
+        else response({}),
+        on_request=delay_rename_reply,
+    )
+    # The second lookup can see the first rename before its reply arrives.
+    visible = [old, delayed] if first_move_visible else [old]
+    other, _ = mock_drive(
+        listing(*visible),
+        listing(dict(fast, name="fast")),
+        response(fast),
+        response({}),
+    )
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        listing(*survivors),
+        response(dict(old, id=expected)),
+        response(dict(old, id=expected)),
+    )
+    fs = filesystem(drive, trash_only=trash_only)
+    assert fs.exists("root/dir")
+    dest = "root/dir/report"
+    threads = drive.auth.thread_local
+    main_http = threads.http
+    early_http = early.auth.thread_local.http
+
+    def move_slow():
+        threads.http = early_http
+        fs.mv("root/dir/slow", dest)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(move_slow)
+        try:
+            assert renaming.wait(5)
+            threads.http = other.auth.thread_local.http
+            fs.mv("root/dir/fast", dest)
+        finally:
+            resume.set()
+            threads.http = main_http
+        future.result(timeout=5)
+
+    if read_before_write:
+        assert fs.exists(dest)
+    fs.pipe_file(dest, b"first write")
+    fs.pipe_file(dest, b"second write")
+    assert sent(requests[1:]) == [
+        ("GET", "files"),
+        ("PATCH", expected),
+        ("PATCH", expected),
+    ]
+
+    reader, reads = mock_drive(
+        listing(folder("dir", "D")),
+        listing(*survivors),
+        response(dict(old, md5Checksum="digest")),
+    )
+    assert filesystem(reader).info(dest)["checksum"] == "digest"
+    assert sent(reads)[-1] == ("GET", expected)
 
 
 @pytest.mark.parametrize("trash_only", [True, False])
