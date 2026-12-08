@@ -80,6 +80,8 @@ for example with ``exists()``, ``info()`` or a read. Listings do not count.
 Any other write creates a new file without asking Drive first, even if a
 file with that name exists. To replace a file that another client or an
 earlier process wrote, call ``fs.exists(path)`` before writing.
+If the same filesystem removes a file while a lookup is in progress,
+the lookup still returns its answer and skips updating the overwrite cache.
 
 Writing to the path of a known folder raises ``IsADirectoryError``, and to
 the path of a known Google Docs file or shortcut ``PermissionError``. If

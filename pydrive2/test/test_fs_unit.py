@@ -2428,48 +2428,81 @@ def test_write_after_invalidate_cache_during_a_lookup_creates_a_file(
     assert [r[1] for r in writer_requests] == ["POST"]
 
 
-def test_write_after_rm_file_during_a_lookup_of_the_path_creates_a_file(
-    mock_drive,
+@pytest.mark.parametrize(
+    ("removals", "already_known"),
+    [
+        (["item"], False),
+        (["item", "other", "third"], False),
+        (["other"], False),
+        (["other"], True),
+    ],
+    ids=["same-name", "past-cache-limit", "unrelated", "keep-known"],
+)
+def test_lookup_overlapping_file_removal_does_not_change_write_targets(
+    mock_drive, monkeypatch, removals, already_known
 ):
-    found = {"id": "A", "name": "item", "mimeType": "text/plain"}
-    finder, _ = mock_drive(listing(found))
-    remover, remover_requests = mock_drive(listing(found), response({}))
-    writer, writer_requests = mock_drive(response(dict(found, id="B")))
-    fs = filesystem(finder)
-    threads = finder.auth.thread_local
-    finder_http = finder.auth.thread_local.http
-    remover_http = remover.auth.thread_local.http
-    writer_http = writer.auth.thread_local.http
-    started, release = Event(), Event()
-    lookups = []
+    monkeypatch.setattr("pydrive2.fs.spec._KNOWN_FILES_LIMIT", 2)
+    item = {
+        "id": "A",
+        "name": "item",
+        "mimeType": "text/plain",
+        "parents": ["RealRoot"],
+    }
 
-    def pause(request):
-        started.set()
-        assert release.wait(5)
+    def remove(fs):
+        if already_known:
+            fs.pipe_file("root/item", b"old")
+        for name in removals:
+            fs.rm_file(f"root/{name}")
 
-    def look_up():
-        threads.http = reporting(finder_http, pause)
-        return fs.exists("root/item")
+    def look_up(fs):
+        assert fs.exists("root/item") == (not already_known)
 
-    with ThreadPoolExecutor(max_workers=1) as pool:
-
-        def look_up_before_the_trash(request):
-            if request[1] == "PATCH":
-                lookups.append(pool.submit(look_up))
-                assert started.wait(5)
-
-        threads.http = reporting(remover_http, look_up_before_the_trash)
-        try:
-            fs.rm_file("root/item")
-        finally:
-            release.set()
-        assert lookups[0].result(timeout=5)
-    threads.http = writer_http
+    responses = [response(item)] if already_known else []
+    for name in removals:
+        removed = item if name == "item" else dict(item, id=name, name=name)
+        responses.extend([listing(removed), response({})])
+    fs, requests = overlap_requests(
+        mock_drive,
+        first=remove,
+        first_responses=responses,
+        pause_on=lambda req: req[1] == "PATCH",
+        second=look_up,
+        second_responses=[
+            listing() if already_known else listing(item),
+            response(item),
+        ],
+    )
 
     fs.pipe_file("root/item", b"new")
+    assert [r[1] for r in requests] == [
+        "GET",
+        "PATCH" if already_known else "POST",
+    ]
 
-    assert [r[1] for r in remover_requests] == ["GET", "PATCH"]
-    assert [r[1] for r in writer_requests] == ["POST"]
+
+def test_lookup_started_after_removal_remembers_the_new_file(mock_drive):
+    old = {
+        "id": "A",
+        "name": "item",
+        "mimeType": "text/plain",
+        "parents": ["D"],
+    }
+    new = dict(old, id="B")
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        listing(old),
+        response({}),
+        listing(new),
+        response(new),
+    )
+    fs = filesystem(drive)
+    fs.rm_file("root/dir/item")
+    assert fs.exists("root/dir/item")
+    fs.pipe_file("root/dir/item", b"new")
+
+    assert [r[1] for r in requests] == ["GET", "GET", "PATCH", "GET", "PATCH"]
+    assert urlsplit(requests[-1][0]).path.endswith("/files/B")
 
 
 def test_write_after_exists_no_longer_finds_a_known_file_replaces_the_other(

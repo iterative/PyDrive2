@@ -463,13 +463,12 @@ class KnownFiles:
         # A Drive query can resolve a folder without revealing its parent.
         # Keep the spelling used for files outside the cached directory tree.
         self._unplaced: dict[tuple[str, str], str] = {}
-        # Counts changes, so a lookup can tell which ones came after it began.
+        # File additions and removals share a clock with path lookups.
         self.revision = 0
+        self._last_removal = 0
         self._files: OrderedDict[
             tuple[str, str], tuple[str, str | None, int]
         ] = OrderedDict()
-        # The revision of the latest removal under each name.
-        self._removed: OrderedDict[tuple[str, str], int] = OrderedDict()
 
     def add(self, parent, path, file_id, mime_type):
         """Remember a file; it does not displace a lower ID, as reads pick."""
@@ -478,22 +477,25 @@ class KnownFiles:
                 (parent, path.rpartition("/")[2]), path, file_id, mime_type
             )
 
-    def found(self, parents, path, files, revision):
-        """Record a lookup's answer in one step, so readers see all or none.
-
-        It replaces what was known under each parent it read, except files
-        stored after the lookup started at this revision. A file removed
-        since then stays forgotten.
-        """
+    def found(self, path, match, generation, revision):
+        """Publish a lookup unless a folder change or file removal overtook it."""
         name = path.rpartition("/")[2]
         with self._dirs.lock:
-            for parent in parents:
+            if (
+                generation != self._dirs.generation
+                or revision < self._last_removal
+            ):
+                return
+            # Keep files learned since this lookup began.
+            for parent in match.searched:
                 known = self._files.get((parent, name))
                 if known is not None and known[2] <= revision:
                     self._forget((parent, name))
-            for parent, file_id, mime_type in files:
-                if self._removed.get((parent, name), 0) <= revision:
-                    self._add((parent, name), path, file_id, mime_type)
+            for item in match.files:
+                if item.parent is not None:
+                    self._add(
+                        (item.parent, name), path, item.id, item.mime_type
+                    )
 
     def _add(self, key, path, file_id, mime_type):
         parent, name = key
@@ -550,19 +552,14 @@ class KnownFiles:
         return min(found, default=None)
 
     def discard(self, parent, name):
-        """Forget a file, and when, so an older lookup cannot bring it back."""
-        key = (parent, name)
+        """Forget the target even when its lookup is still in flight."""
         with self._dirs.lock:
-            self._forget(key)
+            self._forget((parent, name))
             self.revision += 1
-            self._removed[key] = self.revision
-            self._removed.move_to_end(key)
-            if len(self._removed) > self.limit:
-                self._removed.popitem(last=False)
+            self._last_removal = self.revision
 
     def clear(self):
-        with self._dirs.lock:
-            self._files.clear()
-            self._by_parent.clear()
-            self._unplaced.clear()
-            self._removed.clear()
+        # DirectoryCache holds the lock and advances its generation.
+        self._files.clear()
+        self._by_parent.clear()
+        self._unplaced.clear()
