@@ -85,6 +85,14 @@ def pydrive_list_item(drive, query, max_results=1000):
     return chain.from_iterable(iter(get_list, None))
 
 
+def delete_run_folder(folder):
+    try:
+        pydrive_retry(folder.Delete)
+    except ApiRequestError as error:
+        if error.error["code"] != 404:
+            raise
+
+
 def remove_old_run_folders(drive):
     """Delete the run folders in root that are more than a day old."""
     cutoff = datetime.now(UTC) - timedelta(days=1)
@@ -98,12 +106,7 @@ def remove_old_run_folders(drive):
         # Drive matches the start of any word in the name, not of the name.
         if not folder["name"].startswith(RUN_FOLDER_PREFIX):
             continue
-        try:
-            pydrive_retry(folder.Delete)
-        except ApiRequestError as error:
-            # Another session may have deleted it first.
-            if error.error["code"] != 404:
-                raise
+        delete_run_folder(folder)
 
 
 def CreateRandomFileName():

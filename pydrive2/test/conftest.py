@@ -13,6 +13,7 @@ from pydrive2.drive import GoogleDrive
 from pydrive2.files import FOLDER_MIME_TYPE
 from pydrive2.test.test_util import (
     RUN_FOLDER_PREFIX,
+    delete_run_folder,
     pydrive_retry,
     remove_old_run_folders,
     settings_file_path,
@@ -75,7 +76,7 @@ def run_folder(tmp_path_factory):
     pydrive_retry(folder.Upload)
     yield folder
     # Drive deletes what the folder holds in the background.
-    pydrive_retry(folder.Delete)
+    delete_run_folder(folder)
 
 
 @pytest.fixture(scope="module")
