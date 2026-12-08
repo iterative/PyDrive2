@@ -2506,12 +2506,20 @@ def test_newer_listing_determines_which_id_a_warm_read_uses(
         first, second = (
             (older, newer) if older_finishes_first else (newer, older)
         )
+
+        def check(result):
+            if result is older:
+                with pytest.raises(IsADirectoryError):
+                    result[1].result(timeout=5)
+            else:
+                assert result[1].result(timeout=5) == b"x"
+
         try:
             first[0].set()
-            assert first[1].result(timeout=5) == b"x"
+            check(first)
         finally:
             second[0].set()
-        assert second[1].result(timeout=5) == b"x"
+        check(second)
     with fs.open(path, "rb") as stream:
         assert stream.read() == b"x"
     assert urlsplit(requests[-1][0]).path.endswith("/files/A")
@@ -4063,3 +4071,10 @@ def test_one_request_for_ids_covers_many_new_folders(mock_drive):
     fs.mkdir("root/b")
     fs.mkdir("root/c")
     assert asked.count(True) == 1
+
+
+def test_cat_file_of_a_named_folder_stops_after_the_lookup(mock_drive):
+    drive, requests = mock_drive(listing(folder("dir", "D")))
+    with pytest.raises(IsADirectoryError):
+        filesystem(drive).cat_file("root/dir")
+    assert len(requests) == 1

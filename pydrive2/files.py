@@ -486,7 +486,7 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
         :param acknowledge_abuse: Acknowledging the risk and download file
             identified as abusive.
         :type acknowledge_abuse: bool
-        :raises: ApiRequestError, FileNotUploadedError
+        :raises: ApiRequestError, FileNotUploadedError, FileNotDownloadableError
         """
         stream = self.GetContentIOBuffer(
             mimetype=mimetype,
@@ -585,11 +585,14 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
                 "application/vnd.google-apps."
             ):
                 raise
+            hint = (
+                " For a Google Sheet, pass text/csv."
+                if export_type == "text/plain"
+                and source_type == "application/vnd.google-apps.spreadsheet"
+                else ""
+            )
             raise FileNotDownloadableError(
-                f"Drive cannot export this file as {export_type}. Pass "
-                "another mimetype to GetContentString(), GetContentFile() "
-                "or GetContentIOBuffer(), such as text/csv for a Google "
-                "Sheet."
+                f"Drive cannot export this file as {export_type}. {error}.{hint}"
             ) from error
 
     @LoadAuth

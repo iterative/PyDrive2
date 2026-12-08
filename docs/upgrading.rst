@@ -75,6 +75,14 @@ Filesystem listings and path lookups read Drive metadata pages directly.
 If your application intercepts requests through ``GoogleDrive.ListFile()``,
 use the HTTP transport to observe those filesystem requests.
 
+Core content downloads
+----------------------
+
+``GetContentFile()`` and ``GetContentIOBuffer()`` can now raise
+``FileNotDownloadableError`` for folders, shortcuts and refused Workspace
+exports. Catch this ``RuntimeError`` subclass explicitly if your code
+previously caught only ``ApiRequestError`` or ``OSError``.
+
 Drive API fields and requests
 -----------------------------
 

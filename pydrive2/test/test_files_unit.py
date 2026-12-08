@@ -910,3 +910,59 @@ def test_deleting_an_api_attribute_unsets_it(mock_drive):
 def test_api_attribute_can_be_read_from_the_class():
     assert isinstance(GoogleDriveFile.uploaded, ApiAttribute)
     assert isinstance(GoogleAuth.settings, ApiAttribute)
+
+
+@pytest.mark.parametrize(
+    "source,export_type,error_type,hint",
+    [
+        (
+            "application/vnd.google-apps.shortcut",
+            None,
+            FileNotDownloadableError,
+            "Folders and shortcuts",
+        ),
+        (
+            "application/vnd.google-apps.spreadsheet",
+            None,
+            FileNotDownloadableError,
+            "text/csv",
+        ),
+        (
+            "application/vnd.google-apps.document",
+            "text/csv",
+            FileNotDownloadableError,
+            "as text/csv",
+        ),
+        ("application/pdf", None, ApiRequestError, None),
+    ],
+)
+def test_refused_export_uses_the_source_type_from_drive(
+    mock_drive, source, export_type, error_type, hint
+):
+    drive, requests = mock_drive(
+        error_response(403, "fileNotDownloadable"),
+        error_response(400, "conversionUnsupported"),
+        response({"mimeType": source}),
+    )
+    with pytest.raises(error_type, match=hint) as error:
+        drive.CreateFile({"id": "file"}).GetContentIOBuffer(
+            mimetype=export_type
+        )
+    assert len(requests) == 3
+    if error_type is ApiRequestError:
+        assert error.value.GetField("reason") == "conversionUnsupported"
+    if export_type == "text/csv":
+        assert "For a Google Sheet" not in str(error.value)
+
+
+@pytest.mark.parametrize("reason", ["cannotExportFile", "fileNotExportable"])
+def test_refused_file_export_preserves_reason_without_another_lookup(
+    mock_drive, reason
+):
+    drive, requests = mock_drive(
+        error_response(403, "fileNotDownloadable"), error_response(403, reason)
+    )
+    with pytest.raises(FileNotDownloadableError) as exc:
+        drive.CreateFile({"id": "file"}).GetContentIOBuffer()
+    assert exc.value.__cause__.GetField("reason") == reason
+    assert len(requests) == 2

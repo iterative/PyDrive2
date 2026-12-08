@@ -1404,7 +1404,19 @@ class GDriveFileSystem(AbstractFileSystem):
             self._split_file_path(path)
             return GDriveBufferedWriter(self, path)
         with _translate_not_found(path):
-            item_id = self._get_item_id(path)
+            root, base = self._split_mounted_path(path)
+            if base or root in _ROOT_ALIASES:
+                item_id, is_folder = self._lookup_item(path)
+            else:
+                # A bare file ID can be downloaded without a metadata request.
+                item_id = root
+                is_folder = (
+                    self._root_metadata.get("mimeType") == FOLDER_MIME_TYPE
+                )
+            if is_folder:
+                raise IsADirectoryError(
+                    errno.EISDIR, os.strerror(errno.EISDIR), path
+                )
             return self._gdrive_open_file(item_id, block_size)
 
     def _gdrive_open_file(self, item_id, block_size=None):
