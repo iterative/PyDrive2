@@ -376,7 +376,9 @@ class _MediaStream:
             timeout=self._timeout,
             verify=self._session.verify,
         )
-        if response.status_code not in (200, 206):
+        if response.status_code not in (200, 206) and not (
+            self.progress and response.status_code in (404, 410, 416)
+        ):
             raise ApiRequestError(_http_error(response, self._uri))
         if self.progress:
             answer = _range_answer(response)

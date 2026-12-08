@@ -3985,8 +3985,11 @@ def test_read_after_a_dropped_connection_resumes_at_the_next_byte(
     [
         ({"status": "200", "content-length": "3"}, b"xyz"),
         ({"status": "206", "content-range": "bytes 2-3/4"}, b"zw"),
+        error_response(404, "notFound"),
+        error_response(410, "gone"),
+        error_response(416, "rangeNotSatisfiable"),
     ],
-    ids=["from-the-start", "another-size"],
+    ids=["from-the-start", "another-size", "deleted", "gone", "shorter"],
 )
 def test_read_after_a_dropped_connection_raises_if_drive_cannot_resume(
     mock_drive, mocker, answer
@@ -4333,3 +4336,28 @@ def test_one_request_for_ids_covers_many_new_folders(mock_drive):
     fs.mkdir("root/b")
     fs.mkdir("root/c")
     assert asked.count(True) == 1
+
+
+@pytest.mark.parametrize(
+    "size,checksum",
+    [(4, "wrong"), (5, hashlib.md5(b"data").hexdigest()), (5, None)],
+)
+def test_get_file_compares_listed_size_and_checksum_when_available(
+    mock_drive, tmp_path, size, checksum
+):
+    file = dict(NOTE, size=str(size))
+    if checksum is None:
+        file.pop("md5Checksum", None)
+    else:
+        file["md5Checksum"] = checksum
+    drive, _ = mock_drive(listing(file), ({"status": "200"}, b"data"))
+    dest = tmp_path / "note"
+    fs = filesystem(drive)
+    if checksum is None:
+        fs.get_file("root/note", dest)
+        assert dest.read_bytes() == b"data"
+    else:
+        with pytest.raises(OSError) as error:
+            fs.get_file("root/note", dest)
+        assert error.value.errno == errno.EIO
+        assert not dest.exists()

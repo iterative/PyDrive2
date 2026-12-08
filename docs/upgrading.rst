@@ -73,7 +73,13 @@ call ``fs.invalidate_cache("root/data")`` before checking the old path.
 
 Filesystem listings and path lookups read Drive metadata pages directly.
 If your application intercepts requests through ``GoogleDrive.ListFile()``,
-use the HTTP transport to observe those filesystem requests.
+observe metadata requests on the httplib2 transport. Filesystem downloads from
+``open()`` and ``get_file()`` use a per-thread requests session.
+Requests is now a direct dependency and supplies the download proxy settings.
+``REQUESTS_CA_BUNDLE`` and ``CURL_CA_BUNDLE`` can select a CA file for both
+transports. A bundle directory applies only to requests. See :doc:`oauth`
+for precedence. A changed or corrupted download can raise ``OSError`` with
+``errno.EIO``.
 
 Drive API fields and requests
 -----------------------------
