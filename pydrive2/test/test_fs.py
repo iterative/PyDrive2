@@ -15,7 +15,7 @@ from googleapiclient.http import HttpRequest
 
 from pydrive2.auth import GoogleAuth
 from pydrive2.drive import GoogleDrive
-from pydrive2.files import FOLDER_MIME_TYPE
+from pydrive2.files import FOLDER_MIME_TYPE, ApiRequestError
 from pydrive2.fs import GDriveFileSystem
 from pydrive2.test.test_util import (
     GDRIVE_USER_CREDENTIALS_DATA,
@@ -401,8 +401,13 @@ def test_rmdir_for_good_in_app_data_refuses_a_folder_until_it_is_empty(
     assert error.value.errno == errno.ENOTEMPTY
     assert app_data_fs(app_data_auth).cat_file(f"{path}/file.txt") == b"data"
 
+    folder_id = fs._get_item_id(path)
     fs.rm_file(f"{path}/file.txt")
     fs.rmdir(path)
+    removed = GoogleDrive(app_data_auth).CreateFile({"id": folder_id})
+    with pytest.raises(ApiRequestError) as missing:
+        pydrive_retry(removed.FetchMetadata, fields="trashed")
+    assert missing.value.error["code"] == 404
     assert app_data_fs(app_data_auth).ls(app_data_dir) == []
 
 

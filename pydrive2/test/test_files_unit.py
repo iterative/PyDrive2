@@ -190,17 +190,18 @@ def test_move_fetches_current_parent_after_projected_update(mock_drive):
     assert "parents" not in json.loads(move[2])
 
 
-def test_move_to_existing_root_by_alias(mock_drive):
+@pytest.mark.parametrize("alias", ["root", "appDataFolder"])
+def test_move_to_existing_root_by_alias(mock_drive, alias):
     drive, requests = mock_drive(
         response({"parents": ["canonical-root"]}),
         response({"id": "canonical-root"}),
         response({}),
     )
-    file = drive.CreateFile({"id": "file", "parents": ["root"]})
+    file = drive.CreateFile({"id": "file", "parents": [alias]})
     file.Upload()
     fetch, root, update = requests
     assert query(fetch)["fields"] == ["parents"]
-    assert urlsplit(root[0]).path.endswith("/files/root")
+    assert urlsplit(root[0]).path.endswith("/files/" + alias)
     assert not {"addParents", "removeParents"}.intersection(query(update))
 
 
