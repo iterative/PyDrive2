@@ -17,7 +17,7 @@ from pydrive2.files import FOLDER_MIME_TYPE
 from pydrive2.fs import GDriveFileSystem
 from pydrive2.test.test_util import (
     GDRIVE_USER_CREDENTIALS_DATA,
-    auth_test_settings,
+    PyDriveRetriableError,
     pydrive_retry,
 )
 
@@ -646,17 +646,29 @@ def test_recursive_get_with_maxdepth_creates_missing_local_folders(
     assert (target / "nested" / "b.txt").read_bytes() == b"b"
 
 
+def uploaded_id(drive, name):
+    def search():
+        items = drive.ListFile(
+            {"q": f"name = '{name}' and trashed = false"}
+        ).GetList()
+        if not items:
+            raise PyDriveRetriableError(f"Drive has not indexed {name}")
+        (item,) = items
+        return item["id"]
+
+    return pydrive_retry(search)
+
+
 def test_get_file_downloads_a_file_addressed_by_its_id(
     fs, tmp_path, remote_dir
 ):
     name = uuid.uuid4().hex
     target = tmp_path / "target"
     fs.pipe_file(f"{remote_dir}/{name}", b"data")
-    listing = fs.client.ListFile({"q": f"name = '{name}'"})
-    (item,) = pydrive_retry(listing.GetList)
-    by_id = GDriveFileSystem(item["id"], fs.client.auth)
+    item_id = uploaded_id(fs.client, name)
+    by_id = GDriveFileSystem(item_id, fs.client.auth)
 
-    by_id.get_file(item["id"], target)
+    by_id.get_file(item_id, target)
 
     assert target.read_bytes() == b"data"
 
@@ -667,11 +679,10 @@ def test_recursive_get_downloads_a_folder_addressed_by_its_id(
     name = uuid.uuid4().hex
     target = tmp_path / "target"
     fs.pipe_file(f"{remote_dir}/{name}/a.txt", b"a")
-    listing = fs.client.ListFile({"q": f"name = '{name}'"})
-    (item,) = pydrive_retry(listing.GetList)
-    by_id = GDriveFileSystem(item["id"], fs.client.auth)
+    item_id = uploaded_id(fs.client, name)
+    by_id = GDriveFileSystem(item_id, fs.client.auth)
 
-    by_id.get(item["id"], str(target), recursive=True)
+    by_id.get(item_id, str(target), recursive=True)
 
     assert (target / "a.txt").read_bytes() == b"a"
 

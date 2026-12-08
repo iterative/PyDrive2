@@ -11,7 +11,10 @@ from pydrive2.auth import AuthenticationError, GoogleAuth
 from pydrive2.drive import GoogleDrive
 from pydrive2.test.test_util import (
     GDRIVE_USER_CREDENTIALS_DATA,
-    auth_test_settings,
+    delete_file,
+    pydrive_retry,
+    settings_file_path,
+    setup_credentials,
 )
 
 
@@ -99,7 +102,7 @@ def key_info():
 
 
 def pkcs12_settings(tmp_path):
-    """The CI key as the PKCS12 file the Google Cloud console also offers."""
+    """Wrap the CI private key in a password-protected PKCS12 file."""
     info = key_info()
     key = serialization.load_pem_private_key(
         info["private_key"].encode(), password=None
@@ -161,7 +164,7 @@ def test_service_auth_with_each_key_form_signs_in_and_reads_drive(
     auth = login(tmp_path)
     assert not auth.settings["save_credentials"]
     auth.ServiceAuth()
-    about = GoogleDrive(auth).GetAbout(fields="user")
+    about = pydrive_retry(GoogleDrive(auth).GetAbout, fields="user")
     assert about["user"]["emailAddress"] == key_info()["client_email"]
 
 

@@ -82,7 +82,7 @@ NAMES = [
     "two  spaces.txt",
     unicodedata.normalize("NFC", "café.txt"),
     # macOS hands put() its file names in this form.
-    unicodedata.normalize("NFD", "naïve.txt"),
+    unicodedata.normalize("NFD", "café.txt"),
     "日本語.txt",
 ]
 
