@@ -19,8 +19,10 @@ from pydrive2.files import FOLDER_MIME_TYPE, ApiRequestError
 from pydrive2.fs import GDriveFileSystem
 from pydrive2.test.test_util import (
     GDRIVE_USER_CREDENTIALS_DATA,
-    auth_test_settings,
+    new_app_data_test_name,
     pydrive_retry,
+    remove_old_app_data_items,
+    setup_credentials,
 )
 
 pytestmark = pytest.mark.drive
@@ -310,7 +312,7 @@ def test_rm(fs, remote_dir):
     assert not fs.exists(remote_dir + "/dir/c/a")
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="session")
 def app_data_auth():
     """A service account login whose scopes cover the app data folder."""
     auth = GoogleAuth(
@@ -326,6 +328,8 @@ def app_data_auth():
         }
     )
     auth.ServiceAuth()
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        remove_old_app_data_items(GoogleDrive(auth))
     return auth
 
 
@@ -341,7 +345,7 @@ def app_data_dir(app_data_auth, request):
     """A new folder in the app data folder, removed for good afterwards."""
     folder = GoogleDrive(app_data_auth).CreateFile(
         {
-            "name": uuid.uuid4().hex,
+            "name": new_app_data_test_name(),
             "parents": ["appDataFolder"],
             "mimeType": FOLDER_MIME_TYPE,
         }
@@ -377,7 +381,7 @@ def test_files_written_to_app_data_read_back_from_a_new_filesystem(
 def test_move_from_app_data_subfolder_to_its_root(app_data_auth, app_data_dir):
     fs = app_data_fs(app_data_auth)
     source = f"{app_data_dir}/source"
-    destination = f"appDataFolder/{uuid.uuid4().hex}"
+    destination = f"appDataFolder/{new_app_data_test_name()}"
     file = fs.upload_fobj(BytesIO(b"content"), source)
     try:
         fs.mv(source, destination)
