@@ -5,9 +5,11 @@ import io
 import ipaddress
 import json
 import multiprocessing
+import os
 import re
 import shutil
 import ssl
+import stat
 import sys
 import tempfile
 import tracemalloc
@@ -4042,17 +4044,24 @@ def test_get_file_does_not_download_again_when_the_callback_fails(
     mock_drive, mocker, tmp_path
 ):
     sleep = mocker.patch("time.sleep")
+    dest = tmp_path / "note"
+    dest.write_bytes(b"previous")
 
     def fail(size, value):
-        raise TimeoutError("The progress report timed out")
+        if value:
+            assert dest.read_bytes() == b"previous"
+            raise TimeoutError("The progress report timed out")
 
     drive, requests = mock_drive(listing(NOTE), DOWNLOAD)
     with pytest.raises(TimeoutError, match="progress report"):
         filesystem(drive).get_file(
             "root/note",
-            tmp_path / "note",
+            dest,
             callback=Callback(hooks={"f": fail}),
+            block_size=2,
         )
+    assert dest.read_bytes() == b"previous"
+    assert list(tmp_path.iterdir()) == [dest]
     assert len(requests) == 2
     sleep.assert_not_called()
 
@@ -4342,8 +4351,9 @@ def test_one_request_for_ids_covers_many_new_folders(mock_drive):
     "size,checksum",
     [(4, "wrong"), (5, hashlib.md5(b"data").hexdigest()), (5, None)],
 )
+@pytest.mark.parametrize("existing", [False, True])
 def test_get_file_compares_listed_size_and_checksum_when_available(
-    mock_drive, tmp_path, size, checksum
+    mock_drive, tmp_path, size, checksum, existing
 ):
     file = dict(NOTE, size=str(size))
     if checksum is None:
@@ -4352,6 +4362,8 @@ def test_get_file_compares_listed_size_and_checksum_when_available(
         file["md5Checksum"] = checksum
     drive, _ = mock_drive(listing(file), ({"status": "200"}, b"data"))
     dest = tmp_path / "note"
+    if existing:
+        dest.write_bytes(b"previous")
     fs = filesystem(drive)
     if checksum is None:
         fs.get_file("root/note", dest)
@@ -4360,4 +4372,89 @@ def test_get_file_compares_listed_size_and_checksum_when_available(
         with pytest.raises(OSError) as error:
             fs.get_file("root/note", dest)
         assert error.value.errno == errno.EIO
-        assert not dest.exists()
+        if existing:
+            assert dest.read_bytes() == b"previous"
+        assert list(tmp_path.iterdir()) == ([dest] if existing else [])
+
+
+@pytest.mark.parametrize("link", ["symlink", "dangling", "hardlink"])
+def test_get_file_replaces_only_the_named_link(mock_drive, tmp_path, link):
+    dest = tmp_path / "download"
+    other = tmp_path / "other"
+    if link != "dangling":
+        other.write_bytes(b"previous")
+    try:
+        if link == "hardlink":
+            dest.hardlink_to(other)
+        else:
+            dest.symlink_to(other.name)
+    except OSError as error:
+        pytest.skip(f"{link} unavailable: {error}")
+    drive, _ = mock_drive(note_of(b"data"), DOWNLOAD)
+    filesystem(drive).get_file("root/note", dest)
+    assert not dest.is_symlink()
+    assert dest.read_bytes() == b"data"
+    if link == "dangling":
+        assert not other.exists()
+    else:
+        assert other.read_bytes() == b"previous"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+def test_get_file_keeps_existing_permissions_and_uses_creation_defaults(
+    mock_drive, tmp_path
+):
+    control = tmp_path / "control"
+    control.touch()
+    new = tmp_path / "new"
+    existing = tmp_path / "existing"
+    existing.touch()
+    existing.chmod(0o600)
+    drive, _ = mock_drive(
+        note_of(b"data"), DOWNLOAD, note_of(b"data"), DOWNLOAD
+    )
+    fs = filesystem(drive)
+    fs.get_file("root/note", existing)
+    fs.get_file("root/note", new)
+    assert stat.S_IMODE(existing.stat().st_mode) == 0o600
+    assert stat.S_IMODE(new.stat().st_mode) == stat.S_IMODE(
+        control.stat().st_mode
+    )
+
+
+def test_get_file_keeps_old_copy_if_replace_fails(
+    mock_drive, tmp_path, mocker
+):
+    dest = tmp_path / "note"
+    dest.write_bytes(b"previous")
+    drive, _ = mock_drive(note_of(b"data"), DOWNLOAD)
+    mocker.patch(
+        "os.replace", side_effect=PermissionError("destination is busy")
+    )
+    with pytest.raises(PermissionError, match="destination is busy"):
+        filesystem(drive).get_file("root/note", dest)
+    assert dest.read_bytes() == b"previous"
+    assert list(tmp_path.iterdir()) == [dest]
+
+
+def test_failed_download_keeps_another_download_that_finished_first(
+    mock_drive, tmp_path
+):
+    dest = tmp_path / "note"
+    dest.write_bytes(b"previous")
+    outer, _ = mock_drive(note_of(b"wrong checksum"), DOWNLOAD)
+    inner, _ = mock_drive(note_of(b"new"), ({"status": "200"}, b"new"))
+
+    def download_again(size, value):
+        if value:
+            filesystem(inner).get_file("root/note", dest)
+
+    with pytest.raises(OSError) as error:
+        filesystem(outer).get_file(
+            "root/note",
+            dest,
+            callback=Callback(hooks={"again": download_again}),
+        )
+    assert error.value.errno == errno.EIO
+    assert dest.read_bytes() == b"new"
+    assert list(tmp_path.iterdir()) == [dest]

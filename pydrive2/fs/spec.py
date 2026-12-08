@@ -8,12 +8,13 @@ import os
 import posixpath
 import re
 import ssl
+import stat
 import sys
 import tempfile
 import threading
 import time
 from collections import deque
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from functools import wraps
 from http.client import IncompleteRead
@@ -432,6 +433,36 @@ def _made_by_an_earlier_attempt(exc):
 # Drive's answers when it does not take the ID for this kind of file.
 _NO_GENERATED_ID = "generatedIdNotSupported"  # a Google Docs file
 _ANOTHER_KIND_OF_ID = "fileIdNotUsable"  # a shortcut, given an ID for files
+
+
+@contextmanager
+def _local_download(destination):
+    """Publish the completed download at the requested local name."""
+    parent, name = os.path.split(os.fsdecode(destination))
+    parent = os.path.realpath(parent or ".")
+    destination = os.path.join(parent, name)
+    os.makedirs(parent, exist_ok=True)
+    # A private directory keeps partial bytes private while letting a new
+    # file inherit normal creation permissions without changing the umask.
+    with tempfile.TemporaryDirectory(dir=parent, prefix=".pydrive2-") as tmp:
+        staged = os.path.join(tmp, "download")
+        yield staged
+        try:
+            mode = os.lstat(destination).st_mode
+        except FileNotFoundError:
+            pass
+        else:
+            if stat.S_ISREG(mode):
+                os.chmod(staged, mode & 0o777)
+            elif stat.S_ISDIR(mode):
+                raise IsADirectoryError(
+                    errno.EISDIR, os.strerror(errno.EISDIR), destination
+                )
+            elif not stat.S_ISLNK(mode):
+                raise OSError(
+                    errno.EINVAL, "Cannot replace a special file", destination
+                )
+        os.replace(staged, destination)
 
 
 @contextmanager
@@ -1393,15 +1424,12 @@ class GDriveFileSystem(AbstractFileSystem):
             if is_folder:
                 os.makedirs(lpath, exist_ok=True)
                 return
-            parent = os.path.dirname(os.fspath(lpath))
-            if parent:
-                os.makedirs(parent, exist_ok=True)
             # Workspace files and files opened by ID come without a checksum.
             checked = listed is not None and listed.checksum is not None
-            try:
+            with _local_download(lpath) as staged:
                 written, digest = self._gdrive_get_file(
                     item_id,
-                    lpath,
+                    staged,
                     callback=callback,
                     block_size=block_size,
                     hash_content=checked,
@@ -1419,12 +1447,6 @@ class GDriveFileSystem(AbstractFileSystem):
                         f"MD5 {digest} arrived",
                         rpath,
                     )
-            except OSError as error:
-                # As rclone does, remove the copy of a file that changed.
-                if error.errno == errno.EIO:
-                    with suppress(OSError):
-                        os.remove(lpath)
-                raise
 
     def _gdrive_get_file(
         self,

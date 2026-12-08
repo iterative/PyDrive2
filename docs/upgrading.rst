@@ -79,7 +79,11 @@ Requests is now a direct dependency and supplies the download proxy settings.
 ``REQUESTS_CA_BUNDLE`` and ``CURL_CA_BUNDLE`` can select a CA file for both
 transports. A bundle directory applies only to requests. See :doc:`oauth`
 for precedence. A changed or corrupted download can raise ``OSError`` with
-``errno.EIO``.
+``errno.EIO``. Filesystem downloads now replace the local destination only
+after a successful transfer and any available integrity checks. A failed
+overwrite keeps the previous copy. A successful overwrite replaces a
+destination symlink itself and leaves other hard links to the old file
+intact. See :doc:`fsspec` for permission handling.
 
 Drive API fields and requests
 -----------------------------

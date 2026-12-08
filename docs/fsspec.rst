@@ -117,19 +117,29 @@ a rate limit. Every request is also repeated, up to three times, after a
 timeout or a lost connection. A download, or a read from a file opened with
 ``open()``, resumes at the first byte it has not returned yet. If the file
 now has another size, or Drive starts a Google Workspace export over, the
-read raises ``OSError`` with ``errno.EIO``, and ``get_file()`` removes the
-local file.
+read raises ``OSError`` with ``errno.EIO``.
 
 Drive sends no version with a download, so a resumed read cannot tell that
 the file was overwritten with one of the same size. As rclone does,
 ``fs.get_file()`` checks every download instead: it compares the size and
 MD5 of the bytes it wrote with the ones the path lookup returned, without
-another request. If they differ, the file changed or was corrupted during
-the download: ``get_file()`` removes the local file and raises ``OSError``
-with ``errno.EIO``. It does not download the file again. A Google
+another request. If they differ, ``get_file()`` raises ``OSError`` with
+``errno.EIO``. It does not download the file again. A Google
 Workspace file has no checksum, and a filesystem opened at a file ID makes
 no lookup, so neither download is checked. A file read with ``open()`` is
 not checked either, as in ``rclone mount``.
+
+``get_file()`` writes to a temporary file on the destination filesystem.
+After the file closes and any available integrity checks pass, it
+atomically replaces the destination name. If the download fails, the old
+copy stays in place. A first download that fails leaves the name unused.
+During an overwrite, the old and new copies both need disk space.
+
+An existing regular file keeps its POSIX read, write, and execute bits.
+A new file uses the directory's usual file creation permissions. If the
+destination is a symlink, the downloaded file replaces the link and its
+target stays untouched. Other hard links keep the previous contents.
+Directories and special files cannot be replaced by a downloaded file.
 
 A write may have reached Drive before the connection failed, so the
 filesystem makes it safe to send again:

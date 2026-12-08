@@ -1182,7 +1182,7 @@ def test_get_file_after_a_dropped_connection_resumes_and_matches_the_md5(
 @pytest.mark.parametrize(
     "new_size", [1024 * 1024, 1024 * 1024 + 1], ids=["same-size", "new-size"]
 )
-def test_get_file_after_an_overwrite_in_a_break_raises_and_removes_the_copy(
+def test_get_file_keeps_previous_local_copy_if_drive_changes_during_resume(
     service_auth, fs_factory, base_remote_dir, streamed, tmp_path, new_size
 ):
     fs, base = fs_factory()
@@ -1198,13 +1198,15 @@ def test_get_file_after_an_overwrite_in_a_break_raises_and_removes_the_copy(
 
     ranges = streamed(cut_after=300 * 1024, before_resume=overwrite)
     target = tmp_path / "copy"
+    target.write_bytes(b"previous local copy")
     with pytest.raises(OSError, match="changed") as error:
         fs.get_file(
             f"{base_remote_dir}/{file['name']}", target, block_size=256 * 1024
         )
     assert error.value.errno == errno.EIO
     assert ranges == [None, f"bytes={300 * 1024}-"]
-    assert not target.exists()
+    assert target.read_bytes() == b"previous local copy"
+    assert list(tmp_path.iterdir()) == [target]
 
 
 def test_get_file_of_a_google_doc_writes_its_export_unchecked(
