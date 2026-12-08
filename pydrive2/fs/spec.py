@@ -1329,6 +1329,14 @@ class GDriveFileSystem(AbstractFileSystem):
             # Sending the same content to the same file again changes nothing.
             item = _gdrive_retry_repeatable(send)()
         except ApiRequestError as exc:
+            if exc.error.get("code") == 403 and (
+                exc.GetField("reason")
+                in {"insufficientFilePermissions", "forbidden"}
+                or exc.GetField("location") == "file.permissions"
+            ):
+                raise PermissionError(
+                    errno.EACCES, os.strerror(errno.EACCES), path
+                ) from exc
             if not _is_not_found(exc):
                 raise
             item = None
