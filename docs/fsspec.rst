@@ -116,10 +116,11 @@ The next lookup checks Drive for all folders with that name, including any
 same-name folder that still exists.
 
 Between calls the filesystem keeps folder IDs and the files that writes
-can replace (see `Writing files`_), about 350 bytes for each file.
-``invalidate_cache()`` forgets those files. Both ``ls()`` and ``find()``
-build their results in memory, so larger listings use more memory during
-the call.
+can replace (see `Writing files`_). ``invalidate_cache(path)`` forgets the
+named file and cached files below that path. Other known files can still
+be overwritten in one write. ``invalidate_cache()`` forgets them all.
+Both ``ls()`` and ``find()`` build their results in memory, so larger
+listings use more memory during the call.
 
 Trashed items
 -------------

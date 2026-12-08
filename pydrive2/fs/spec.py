@@ -39,7 +39,7 @@ from pydrive2.files import (
     ApiRequestError,
     _FileMetadataPages,
 )
-from pydrive2.fs.cache import DirectoryCache, KnownFiles
+from pydrive2.fs.cache import DirectoryCache
 from pydrive2.fs.utils import IterStream
 from pydrive2.settings import InvalidConfigError
 
@@ -204,7 +204,7 @@ class _PathResolver:
             return match
         blocked = posixpath.join(self.fs.root, last)
         if self.fresh:
-            self.fs._dirs.invalidate(last)
+            self.fs._dirs.invalidate(last, folders_only=bool(match.files))
         if match:
             raise NotADirectoryError(
                 errno.ENOTDIR, os.strerror(errno.ENOTDIR), blocked
@@ -613,12 +613,11 @@ class GDriveFileSystem(AbstractFileSystem):
         super().__init__(**kwargs)
         self.path = path
         self.root, self.base = self.split_path(path)
-        self._dirs = DirectoryCache(self.root)
+        self._dirs = DirectoryCache(self.root, _KNOWN_FILES_LIMIT)
         self._mount_lock = threading.RLock()
         self._root_lock = threading.RLock()
         self._root_metadata: dict = {}
         self._creation_locks: WeakValueDictionary = WeakValueDictionary()
-        self._known_files = KnownFiles(_KNOWN_FILES_LIMIT)
         self._alias_ids: dict[str, str] = {}
         self._forget_new_ids()
 
@@ -707,7 +706,6 @@ class GDriveFileSystem(AbstractFileSystem):
         base = self._split_mounted_path(path)[1] if path else ""
         super().invalidate_cache(path)
         with self._dirs.lock:
-            self._known_files.clear()
             if not base:
                 self._root_metadata = {}
             self._dirs.invalidate(base)
@@ -882,7 +880,7 @@ class GDriveFileSystem(AbstractFileSystem):
     def _lookup_path(self, path, *, folders_only=False):
         if not path:
             return _PathMatch([self.root]), self._dirs.generation
-        revision = self._known_files.revision
+        revision = self._dirs.known_files.revision
         resolver = self._resolver()
         match = resolver.resolve(path, folders_only=folders_only)
         files = [
@@ -897,8 +895,8 @@ class GDriveFileSystem(AbstractFileSystem):
                 resolver.generation == self._dirs.generation
                 and not folders_only
             ):
-                self._known_files.found(
-                    match.searched, posixpath.basename(path), files, revision
+                self._dirs.known_files.found(
+                    match.searched, path, files, revision
                 )
         return match, resolver.generation
 
@@ -1281,7 +1279,7 @@ class GDriveFileSystem(AbstractFileSystem):
             stream = _ReadProgress(stream, callback.relative_update)
         # Threads of this filesystem that write the same path take turns.
         with self._creation_lock(parent_id, name):
-            known = self._known_files.get(parents, name)
+            known = self._dirs.known_files.get(parents, name)
             folder = self._dirs.first_child_folder(parents, name)
             if folder is not None and (known is None or folder < known[0]):
                 raise IsADirectoryError(
@@ -1298,8 +1296,11 @@ class GDriveFileSystem(AbstractFileSystem):
             self._dirs.file_added(parent_id, name)
             if parent_id in _ROOT_ALIASES and item.get("parents"):
                 self._alias_ids.setdefault(parent_id, item["parents"][0])
-            self._known_files.add(
-                parent_id, name, item["id"], item.get("mimeType")
+            self._dirs.known_files.add(
+                parent_id,
+                posixpath.join(parent_base, name),
+                item["id"],
+                item.get("mimeType"),
             )
             return item
 
@@ -1348,7 +1349,7 @@ class GDriveFileSystem(AbstractFileSystem):
         ):
             return item
         # Another client deleted, trashed, moved or renamed the file.
-        self._known_files.discard(parent, name)
+        self._dirs.known_files.discard(parent, name)
         return None
 
     def put_file(self, lpath, rpath, callback=None, **kwargs):
@@ -1373,7 +1374,7 @@ class GDriveFileSystem(AbstractFileSystem):
 
     def cp_file(self, lpath, rpath, **kwargs):
         """Ask Drive to copy the file directly into the destination folder."""
-        self._split_mounted_path(rpath)
+        _, destination = self._split_mounted_path(rpath)
         source_id, is_folder = self._lookup_item(lpath)
         if is_folder:
             self.makedirs(rpath, exist_ok=True)
@@ -1382,8 +1383,8 @@ class GDriveFileSystem(AbstractFileSystem):
         parent_id = self._get_item_id(parent, create=True)
         item = self._gdrive_copy_file(source_id, parent_id, name)
         self._dirs.file_added(parent_id, name)
-        self._known_files.add(
-            parent_id, name, item["id"], item.get("mimeType")
+        self._dirs.known_files.add(
+            parent_id, destination, item["id"], item.get("mimeType")
         )
 
     def _gdrive_copy_file(self, source_id, parent_id, name):
@@ -1474,11 +1475,14 @@ class GDriveFileSystem(AbstractFileSystem):
                 destination_parent, dst_name, parent_path=parent_path
             )
             moved = next(item for item in match.files if item.id == file1_id)
-            self._known_files.discard(moved.parent, moved.name)
+            self._dirs.known_files.discard(moved.parent, moved.name)
             # A rename keeps every parent, including the one it was found in.
             if (parent := destination_parent or moved.parent) is not None:
-                self._known_files.add(
-                    parent, dst_name, file1_id, moved.mime_type
+                self._dirs.known_files.add(
+                    parent,
+                    posixpath.join(parent_path, dst_name),
+                    file1_id,
+                    moved.mime_type,
                 )
 
     def get_file(self, rpath, lpath, callback=None, block_size=None, **kwargs):
@@ -1639,7 +1643,7 @@ class GDriveFileSystem(AbstractFileSystem):
         self._gdrive_delete_file(item_id)
         for item in match.files:
             if item.id == item_id:
-                self._known_files.discard(item.parent, item.name)
+                self._dirs.known_files.discard(item.parent, item.name)
         self._invalidate_folder(item_id, path, known_folder=known_folder)
 
     def _gdrive_delete_file(self, item_id, *, empty_directory=None):

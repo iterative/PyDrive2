@@ -70,7 +70,9 @@ the path of a file that the filesystem wrote, copied or found by that path
 now replaces that file's content. It used to add a second file with the
 same name. Other writes still create a file without asking Drive first, so
 call ``fs.exists(path)`` before writing to replace a file that another
-client or an earlier process wrote. Writing to the path of a known folder
+client or an earlier process wrote. Invalidating a file or its parent folder
+forgets that file. Writing to it again can then create a duplicate.
+Writing to the path of a known folder
 raises ``IsADirectoryError``, and to the path of a known Google Docs file
 or shortcut ``PermissionError``. See :ref:`fsspec-writing-files`.
 

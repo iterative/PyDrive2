@@ -3,7 +3,7 @@
 from collections import OrderedDict, defaultdict
 from contextlib import contextmanager
 from itertools import count
-from threading import Lock, RLock
+from threading import RLock
 from typing import NamedTuple
 
 
@@ -65,9 +65,10 @@ class DirectoryCache:
     when each listing started, including when an ID appears under a new name.
     """
 
-    def __init__(self, root: str):
+    def __init__(self, root: str, file_limit: int):
         self.root = root
         self.lock = RLock()
+        self.known_files = KnownFiles(file_limit, self)
         self.generation = 0
         self._revisions = count()
         # Publication compares overlapping reads in their start order.
@@ -169,6 +170,7 @@ class DirectoryCache:
         pending = list(roots)
         while pending:
             parent = pending.pop()
+            self.known_files.forget_children(parent)
             self.parents.pop(parent, None)
             self._listed_parents.discard(parent)
             for name, ids in self.children.pop(parent, {}).items():
@@ -226,10 +228,11 @@ class DirectoryCache:
         parent, _, name = path.rpartition("/")
         return self._known_folder_ids(parent), name
 
-    def invalidate(self, path):
+    def invalidate(self, path, *, folders_only=False):
         with self.lock:
             self.generation += 1
             if not path:
+                self.known_files.clear()
                 self.children.clear()
                 self._listed_parents.clear()
                 self.parents.clear()
@@ -237,6 +240,8 @@ class DirectoryCache:
                 self.file_collisions.clear()
                 return
             parents, name = self._parents_of_path(path)
+            if not folders_only:
+                self.known_files.forget_path(path, parents, name)
             for parent in parents:
                 self._listed_parents.discard(parent)
                 self._drop_subtrees(self._remove_name(parent, name))
@@ -451,9 +456,13 @@ class DirectoryCache:
 class KnownFiles:
     """The latest files written or found by path, by parent ID and name."""
 
-    def __init__(self, limit: int):
+    def __init__(self, limit: int, directories: DirectoryCache):
         self.limit = limit
-        self._lock = Lock()
+        self._dirs = directories
+        self._by_parent: dict[str, set[str]] = {}
+        # A Drive query can resolve a folder without revealing its parent.
+        # Keep the spelling used for files outside the cached directory tree.
+        self._unplaced: dict[tuple[str, str], str] = {}
         # Counts changes, so a lookup can tell which ones came after it began.
         self.revision = 0
         self._files: OrderedDict[
@@ -462,40 +471,76 @@ class KnownFiles:
         # The revision of the latest removal under each name.
         self._removed: OrderedDict[tuple[str, str], int] = OrderedDict()
 
-    def add(self, parent, name, file_id, mime_type):
+    def add(self, parent, path, file_id, mime_type):
         """Remember a file; it does not displace a lower ID, as reads pick."""
-        with self._lock:
-            self._add((parent, name), file_id, mime_type)
+        with self._dirs.lock:
+            self._add(
+                (parent, path.rpartition("/")[2]), path, file_id, mime_type
+            )
 
-    def found(self, parents, name, files, revision):
+    def found(self, parents, path, files, revision):
         """Record a lookup's answer in one step, so readers see all or none.
 
         It replaces what was known under each parent it read, except files
         stored after the lookup started at this revision. A file removed
         since then stays forgotten.
         """
-        with self._lock:
+        name = path.rpartition("/")[2]
+        with self._dirs.lock:
             for parent in parents:
                 known = self._files.get((parent, name))
                 if known is not None and known[2] <= revision:
-                    del self._files[parent, name]
+                    self._forget((parent, name))
             for parent, file_id, mime_type in files:
                 if self._removed.get((parent, name), 0) <= revision:
-                    self._add((parent, name), file_id, mime_type)
+                    self._add((parent, name), path, file_id, mime_type)
 
-    def _add(self, key, file_id, mime_type):
+    def _add(self, key, path, file_id, mime_type):
+        parent, name = key
         known = self._files.get(key)
+        if known is None:
+            self._by_parent.setdefault(parent, set()).add(name)
+        if parent != self._dirs.root and parent not in self._dirs.parents:
+            self._unplaced[key] = path
+        else:
+            self._unplaced.pop(key, None)
         if known is None or file_id < known[0]:
             self.revision += 1
             self._files[key] = (file_id, mime_type, self.revision)
         self._files.move_to_end(key)
         if len(self._files) > self.limit:
-            self._files.popitem(last=False)
+            self._forget(next(iter(self._files)))
+
+    def _forget(self, key):
+        if self._files.pop(key, None) is not None:
+            parent, name = key
+            names = self._by_parent[parent]
+            names.remove(name)
+            if not names:
+                del self._by_parent[parent]
+            self._unplaced.pop(key, None)
+
+    def forget_children(self, parent):
+        # DirectoryCache holds the shared lock while detaching this folder.
+        for name in self._by_parent.pop(parent, ()):
+            del self._files[parent, name]
+            self._unplaced.pop((parent, name), None)
+
+    def forget_path(self, path, parents, name):
+        for parent in parents:
+            self._forget((parent, name))
+        prefix = path + "/"
+        for key in [
+            key
+            for key, location in self._unplaced.items()
+            if location == path or location.startswith(prefix)
+        ]:
+            self._forget(key)
 
     def get(self, parents, name):
         """Return (ID, type, parent) of the lowest known ID, as reads pick."""
         found: list[tuple[str, str | None, str]] = []
-        with self._lock:
+        with self._dirs.lock:
             for parent in parents:
                 key = (parent, name)
                 if key in self._files:
@@ -507,8 +552,8 @@ class KnownFiles:
     def discard(self, parent, name):
         """Forget a file, and when, so an older lookup cannot bring it back."""
         key = (parent, name)
-        with self._lock:
-            self._files.pop(key, None)
+        with self._dirs.lock:
+            self._forget(key)
             self.revision += 1
             self._removed[key] = self.revision
             self._removed.move_to_end(key)
@@ -516,6 +561,8 @@ class KnownFiles:
                 self._removed.popitem(last=False)
 
     def clear(self):
-        with self._lock:
+        with self._dirs.lock:
             self._files.clear()
+            self._by_parent.clear()
+            self._unplaced.clear()
             self._removed.clear()

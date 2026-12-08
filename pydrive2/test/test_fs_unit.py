@@ -2316,8 +2316,93 @@ def test_two_threads_writing_one_new_path_create_one_file(mock_drive):
     assert [r[1] for r in second_requests] == ["PATCH"]
 
 
+@pytest.mark.parametrize(
+    ("invalidated", "method"),
+    [("root/unrelated", "PATCH"), ("root/item", "POST"), (None, "POST")],
+)
+def test_write_after_invalidating_a_file(mock_drive, invalidated, method):
+    item = {"id": "A", "name": "item", "parents": ["RealRoot"]}
+    drive, requests = mock_drive(response(item), response(item))
+    fs = filesystem(drive)
+    fs.pipe_file("root/item", b"one")
+
+    fs.invalidate_cache(invalidated)
+    fs.pipe_file("root/item", b"two")
+
+    assert [request[1] for request in requests] == ["POST", method]
+    if method == "PATCH":
+        assert urlsplit(requests[-1][0]).path.endswith("/files/A")
+
+
+def test_invalidating_a_folder_forgets_descendants_and_keeps_siblings(
+    mock_drive,
+):
+    folders = listing(folder("dir", "D"), folder("dir", "E"))
+    nested = listing(dict(folder("nested", "N"), parents=["E"]))
+    kept = {"id": "A", "name": "item", "parents": ["S"]}
+    forgotten = {"id": "B", "name": "item", "parents": ["N"]}
+    drive, requests = mock_drive(
+        listing(folder("directory", "S")),
+        response(kept),
+        folders,
+        nested,
+        response(forgotten),
+        response(kept),
+        folders,
+        nested,
+        response(dict(forgotten, id="C")),
+    )
+    fs = filesystem(drive)
+    fs.pipe_file("root/directory/item", b"one")
+    fs.pipe_file("root/dir/nested/item", b"one")
+    before = len(requests)
+
+    fs.invalidate_cache("gdrive://root/dir/")
+    fs.pipe_file("root/directory/item", b"two")
+    fs.pipe_file("root/dir/nested/item", b"two")
+
+    assert [r[1] for r in requests[before:]] == ["PATCH", "GET", "GET", "POST"]
+    assert urlsplit(requests[before][0]).path.endswith("/files/A")
+    assert "name='dir'" in query(requests[before + 1])["q"][0]
+    assert "name='nested'" in query(requests[before + 2])["q"][0]
+
+
+def test_rmdir_on_a_known_file_keeps_the_overwrite_target(mock_drive):
+    item = {
+        "id": "A",
+        "name": "item",
+        "parents": ["RealRoot"],
+        "mimeType": "text/plain",
+    }
+    drive, requests = mock_drive(response(item), listing(item), response(item))
+    fs = filesystem(drive)
+    fs.pipe_file("root/item", b"one")
+    with pytest.raises(NotADirectoryError):
+        fs.rmdir("root/item")
+    fs.pipe_file("root/item", b"two")
+    assert [r[1] for r in requests] == ["POST", "GET", "PATCH"]
+
+
+def test_invalidating_a_folder_with_a_hidden_parent_forgets_its_file(
+    mock_drive,
+):
+    parents = listing(folder("dup", "P"), folder("dup", "R"))
+    hidden = listing(folder("nested", "N"))
+    item = {"id": "A", "name": "item", "parents": ["N"]}
+    drive, requests = mock_drive(
+        parents, hidden, response(item), hidden, response(dict(item, id="B"))
+    )
+    fs = filesystem(drive)
+    fs.pipe_file("root/dup/nested/item", b"one")
+    fs.invalidate_cache("root/dup/nested")
+    fs.pipe_file("root/dup/nested/item", b"two")
+    assert [r[1] for r in requests] == ["GET", "GET", "POST", "GET", "POST"]
+
+
+@pytest.mark.parametrize("invalidated", [None, "root/item"])
 def test_write_after_invalidate_cache_during_a_lookup_creates_a_file(
     mock_drive,
+    invalidated,
 ):
     found = {"id": "A", "name": "item", "mimeType": "text/plain"}
     finder, _ = mock_drive(listing(found))
@@ -2332,7 +2417,7 @@ def test_write_after_invalidate_cache_during_a_lookup_creates_a_file(
         assert fs.exists("root/item")
 
     def invalidate(on_request):
-        fs.invalidate_cache()
+        fs.invalidate_cache(invalidated)
 
     _, later = run_while_paused(look_up, invalidate, "GET")
     later.result(timeout=5)
