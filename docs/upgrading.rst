@@ -83,8 +83,10 @@ Drawings as ``.docx``, ``.xlsx``, ``.pptx`` and ``.svg``, as Drive's web
 app and rclone do. PyDrive2 1.x exported them as plain text, which Drive
 offers only for Docs and Slides. ``get()`` adds the extension to local
 names that it takes from Drive. A recursive ``get()`` follows shortcuts
-to files and skips Forms and shortcuts to folders with a warning. See
-:ref:`fsspec-google-files`.
+to files and skips Forms and shortcuts to folders with a warning. If Drive
+refuses an export, a recursive download copies the remaining files before
+raising. Use ``on_error="ignore"`` for a warning-only result for those
+omissions. See :ref:`fsspec-google-files`.
 
 The core API is unchanged. To read a Doc's text, call
 ``GetContentString(mimetype="text/plain")`` on the file.

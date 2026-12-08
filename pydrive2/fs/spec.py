@@ -7,6 +7,7 @@ import os
 import posixpath
 import re
 import ssl
+import stat
 import sys
 import tempfile
 import threading
@@ -76,6 +77,14 @@ _LIST_ALL_SCOPES = {
 _APP_DATA_SCOPES = {_DRIVE_SCOPE + ".appdata", _DRIVE_SCOPE + ".appfolder"}
 _SHORTCUT_MIME_TYPE = "application/vnd.google-apps.shortcut"
 _GOOGLE_MIME_PREFIX = "application/vnd.google-apps."
+_EXPORT_REFUSALS = {
+    "cannotDownloadFile",
+    "cannotExportFile",
+    "conversionUnsupported",
+    "exportFormatNotFound",
+    "exportSizeLimitExceeded",
+    "fileNotExportable",
+}
 # rclone's default --drive-export-formats: the extension and export type.
 _EXPORT_FORMATS = {
     "application/vnd.google-apps.document": (
@@ -164,8 +173,13 @@ class _GetCall:
 
     recursive: bool
     explicit_sources: set[str]
+    refused_exports: list[str] | None
     written: set[str] = field(default_factory=set)
     file_ids: set[tuple[int, int]] = field(default_factory=set)
+
+
+class _SkippedDownload(Exception):
+    """Unwind an incomplete local download after logging its omission."""
 
 
 def _download_of(path, item_id, mime_type, target_id=None, target_type=None):
@@ -488,6 +502,36 @@ def _made_by_an_earlier_attempt(exc):
 # Drive's answers when it does not take the ID for this kind of file.
 _NO_GENERATED_ID = "generatedIdNotSupported"  # a Google Docs file
 _ANOTHER_KIND_OF_ID = "fileIdNotUsable"  # a shortcut, given an ID for files
+
+
+@contextmanager
+def _local_download(destination):
+    """Publish the completed download at the requested local name."""
+    parent, name = os.path.split(os.fsdecode(destination))
+    parent = os.path.realpath(parent or ".")
+    destination = os.path.join(parent, name)
+    os.makedirs(parent, exist_ok=True)
+    # A private directory keeps partial bytes private while letting a new
+    # file inherit normal creation permissions without changing the umask.
+    with tempfile.TemporaryDirectory(dir=parent, prefix=".pydrive2-") as tmp:
+        staged = os.path.join(tmp, "download")
+        yield staged
+        try:
+            mode = os.lstat(destination).st_mode
+        except FileNotFoundError:
+            pass
+        else:
+            if stat.S_ISREG(mode):
+                os.chmod(staged, mode & 0o777)
+            elif stat.S_ISDIR(mode):
+                raise IsADirectoryError(
+                    errno.EISDIR, os.strerror(errno.EISDIR), destination
+                )
+            elif not stat.S_ISLNK(mode):
+                raise OSError(
+                    errno.EINVAL, "Cannot replace a special file", destination
+                )
+        os.replace(staged, destination)
 
 
 @contextmanager
@@ -1020,16 +1064,36 @@ class GDriveFileSystem(AbstractFileSystem):
         return self.client.CreateFile(metadata)
 
     @contextmanager
-    def _missing_target(self, download):
+    def _download_errors(self, download, discovered):
         try:
             yield
         except ApiRequestError as exc:
+            reason = exc.GetField("reason")
             if download.shortcut and _is_not_found(exc):
-                raise FileNotDownloadableError(
+                message = (
                     f"{download.path} is a shortcut to a file that is gone "
                     "or not shared with this account"
-                ) from exc
-            raise
+                )
+            elif (
+                download.export_type
+                and exc.error.get("code") in (400, 403)
+                and reason in _EXPORT_REFUSALS
+            ):
+                message = (
+                    f"Drive cannot export {download.path} as "
+                    f"{download.extension} ({reason})"
+                )
+                if (
+                    discovered is not None
+                    and discovered.refused_exports is not None
+                ):
+                    discovered.refused_exports.append(message)
+            else:
+                raise
+            if discovered is None:
+                raise FileNotDownloadableError(message) from exc
+            logger.warning("Skipping %s: %s", download.path, message)
+            raise _SkippedDownload from exc
 
     def _forget_new_ids(self):
         self._new_ids: dict[str, deque[str]] = {
@@ -1502,6 +1566,8 @@ class GDriveFileSystem(AbstractFileSystem):
         recursive=False,
         callback=DEFAULT_CALLBACK,
         maxdepth=None,
+        *,
+        on_error="raise",
         **kwargs,
     ):
         """Copy files to local paths, exporting Google files as rclone does.
@@ -1512,15 +1578,20 @@ class GDriveFileSystem(AbstractFileSystem):
         files and skips what Drive has no download for, such as a Google
         Form or a shortcut to a folder. When two items get the same local
         name, the first one is kept and the other is skipped with a warning.
+        Refused exports found during recursion are reported together after
+        the copy. Set on_error="ignore" to log and skip those exports.
         """
+        if on_error not in ("raise", "ignore"):
+            raise ValueError("on_error must be 'raise' or 'ignore'")
         sources = [rpath] if isinstance(rpath, (str, os.PathLike)) else rpath
         call = _GetCall(
             recursive,
             {self._strip_protocol(os.fspath(p)).rstrip("/") for p in sources}
             if recursive
             else set(),
+            [] if on_error == "raise" else None,
         )
-        return super().get(
+        super().get(
             rpath,
             lpath,
             recursive,
@@ -1529,26 +1600,32 @@ class GDriveFileSystem(AbstractFileSystem):
             _get_call=call,
             **kwargs,
         )
+        if call.refused_exports:
+            raise FileNotDownloadableError("\n".join(call.refused_exports))
 
     def get_file(self, rpath, lpath, callback=None, block_size=None, **kwargs):
         call = kwargs.get("_get_call")
-        try:
-            with _translate_not_found(rpath):
-                self._get_readable_file(
-                    rpath, os.fspath(lpath), callback, block_size, call
-                )
-        except FileNotDownloadableError as exc:
-            if (
-                not (call and call.recursive)
-                or self._strip_protocol(os.fspath(rpath)).rstrip("/")
-                in call.explicit_sources
-            ):
-                raise
-            logger.warning("Skipping %s: %s", rpath, exc)
+        with _translate_not_found(rpath), suppress(_SkippedDownload):
+            self._get_readable_file(
+                rpath, os.fspath(lpath), callback, block_size, call
+            )
 
     def _get_readable_file(self, rpath, lpath, callback, block_size, call):
+        discovered = (
+            call
+            if call
+            and call.recursive
+            and self._strip_protocol(os.fspath(rpath)).rstrip("/")
+            not in call.explicit_sources
+            else None
+        )
         try:
             download = self._readable(rpath)
+        except FileNotDownloadableError as exc:
+            if discovered is None:
+                raise
+            logger.warning("Skipping %s: %s", rpath, exc)
+            return
         except IsADirectoryError:
             os.makedirs(lpath, exist_ok=True)
             return
@@ -1579,43 +1656,53 @@ class GDriveFileSystem(AbstractFileSystem):
         parent = os.path.dirname(lpath)
         if parent:
             os.makedirs(parent, exist_ok=True)
-        with self._missing_target(download):
-            self._gdrive_get_file(
-                download, lpath, callback=callback, block_size=block_size
-            )
-        if call is not None:
-            call.written.add(local_key)
-            saved = os.stat(lpath)
-            if saved.st_ino:
-                call.file_ids.add((saved.st_dev, saved.st_ino))
-
-    def _gdrive_get_file(
-        self, download, lpath, callback=None, block_size=None
-    ):
-        gdrive_file = self._download_file(download)
-
-        options = {
-            "acknowledge_abuse": self._acknowledge_abuse,
-            "mimetype": download.export_type,
-        }
-        if block_size:
-            options["chunksize"] = block_size
-
-        # Each chunk is retried by itself, so a failure resumes the download.
-        stream = _gdrive_retry_repeatable(gdrive_file.GetContentIOBuffer)(
-            **options
+        stream, chunks = self._download_stream(
+            download, block_size, discovered
+        )
+        destination = (
+            _local_download(lpath)
+            if download.export_type
+            else nullcontext(lpath)
         )
         reported_size = None
-        with open(lpath, "wb") as fd:
-            for chunk in iter(_gdrive_retry_repeatable(stream.read), None):
+        with destination as output, open(output, "wb") as fd:
+            for chunk in chunks:
                 fd.write(chunk)
-                # Release the response body before the next HTTP request.
                 del chunk
                 if callback:
                     if stream.size not in (None, reported_size):
                         callback.set_size(stream.size)
                         reported_size = stream.size
                     callback.absolute_update(stream.progress)
+        if call is not None:
+            call.written.add(local_key)
+            saved = os.stat(lpath)
+            if saved.st_ino:
+                call.file_ids.add((saved.st_dev, saved.st_ino))
+
+    def _download_stream(self, download, block_size, discovered=None):
+        gdrive_file = self._download_file(download)
+
+        options = {
+            "acknowledge_abuse": self._acknowledge_abuse,
+            "mimetype": download.export_type,
+        }
+        if block_size not in (None, "default") and block_size > 0:
+            options["chunksize"] = block_size
+
+        # Each chunk is retried by itself, so a failure resumes the download.
+        with self._download_errors(download, discovered):
+            stream = _gdrive_retry_repeatable(gdrive_file.GetContentIOBuffer)(
+                **options
+            )
+
+        read = _gdrive_retry_repeatable(stream.read)
+
+        def read_chunk():
+            with self._download_errors(download, discovered):
+                return read()
+
+        return stream, iter(read_chunk, None)
 
     def _open(self, path, mode, block_size=None, **kwargs):
         if mode not in {"rb", "wb"}:
@@ -1628,18 +1715,8 @@ class GDriveFileSystem(AbstractFileSystem):
         with _translate_not_found(path):
             # Drive serves a trashed file by its ID, so a read by ID does too.
             download = self._readable(path, allow_trashed=True)
-            with self._missing_target(download):
-                return self._gdrive_open_file(download, block_size)
-
-    def _gdrive_open_file(self, download, block_size=None):
-        gdrive_file = self._download_file(download)
-        options = {"mimetype": download.export_type}
-        if block_size not in (None, "default") and block_size > 0:
-            options["chunksize"] = block_size
-        fd = _gdrive_retry_repeatable(gdrive_file.GetContentIOBuffer)(
-            acknowledge_abuse=self._acknowledge_abuse, **options
-        )
-        return IterStream(iter(_gdrive_retry_repeatable(fd.read), None))
+            _, chunks = self._download_stream(download, block_size)
+            return IterStream(chunks)
 
     def rmdir(self, path):
         """Remove one empty Drive folder, honoring the trash_only setting."""

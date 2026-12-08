@@ -4207,8 +4207,8 @@ def test_recursive_get_raises_for_an_explicit_form(mock_drive, tmp_path):
         )
 
 
-def test_get_preserves_the_first_download_when_destinations_are_hard_links(
-    mock_drive, tmp_path, caplog
+def test_exports_can_replace_two_distinct_hard_link_names(
+    mock_drive, tmp_path
 ):
     first, second = (tmp_path / n for n in ("first", "second"))
     first.write_bytes(b"old")
@@ -4217,8 +4217,128 @@ def test_get_preserves_the_first_download_when_destinations_are_hard_links(
     except OSError as error:
         pytest.skip(f"hard links unavailable: {error}")
     drive, _ = mock_drive(
-        listing(GOOGLE_DOC), ({"status": "200"}, b"first"), listing(GOOGLE_DOC)
+        listing(GOOGLE_DOC),
+        ({"status": "200"}, b"first"),
+        listing(GOOGLE_DOC),
+        ({"status": "200"}, b"second"),
     )
     filesystem(drive).get(["root/doc", "root/doc"], [str(first), str(second)])
-    assert first.read_bytes() == second.read_bytes() == b"first"
-    assert any("another item was saved" in m for m in caplog.messages)
+    assert first.read_bytes() == b"first"
+    assert second.read_bytes() == b"second"
+
+
+@pytest.mark.parametrize("ignore", [False, True])
+def test_recursive_get_finishes_after_refused_exports(
+    mock_drive, tmp_path, caplog, ignore
+):
+    large = dict(GOOGLE_DOC, name="large")
+    locked = dict(GOOGLE_DOC, name="locked", id="locked-id")
+    drive, _ = mock_drive(
+        listing(large, locked, NOTE),
+        listing(large),
+        TWO_CHUNKS[0],
+        error_response(403, "exportSizeLimitExceeded"),
+        listing(locked),
+        error_response(403, "cannotDownloadFile"),
+        listing(NOTE),
+        DOWNLOAD,
+    )
+    fs = filesystem(drive)
+    out = str(tmp_path / "out")
+    if ignore:
+        fs.get("root", out, recursive=True, on_error="ignore")
+    else:
+        with pytest.raises(FileNotDownloadableError) as exc:
+            fs.get("root", out, recursive=True)
+        assert re.search(
+            r"root/large.*exportSizeLimitExceeded", str(exc.value)
+        )
+        assert re.search(r"root/locked.*cannotDownloadFile", str(exc.value))
+    assert os.listdir(out) == ["note"]
+    assert (tmp_path / "out" / "note").read_bytes() == DOWNLOAD[1]
+    assert any(
+        "root/large" in msg and "exportSizeLimitExceeded" in msg
+        for msg in caplog.messages
+    )
+    assert any(
+        "root/locked" in msg and "cannotDownloadFile" in msg
+        for msg in caplog.messages
+    )
+
+
+def test_failed_export_preserves_existing_local_file(mock_drive, tmp_path):
+    drive, _ = mock_drive(
+        listing(GOOGLE_DOC),
+        TWO_CHUNKS[0],
+        error_response(403, "cannotExportFile"),
+    )
+    old = tmp_path / "doc.docx"
+    old.write_bytes(b"previous export")
+    with pytest.raises(
+        FileNotDownloadableError, match=r"root/doc.*cannotExportFile"
+    ) as exc:
+        filesystem(drive).get(
+            ["root/doc"], [str(old)], recursive=True, on_error="ignore"
+        )
+    assert isinstance(exc.value.__cause__, ApiRequestError)
+    assert old.read_bytes() == b"previous export"
+    assert os.listdir(tmp_path) == ["doc.docx"]
+
+
+@pytest.mark.parametrize(
+    "reason",
+    ["conversionUnsupported", "exportFormatNotFound", "fileNotExportable"],
+)
+def test_read_translates_refused_exports_after_open(mock_drive, reason):
+    drive, _ = mock_drive(
+        listing(GOOGLE_DOC), TWO_CHUNKS[0], error_response(400, reason)
+    )
+    with filesystem(drive).open("root/doc", block_size=2) as stream:
+        assert stream.read(2) == b"xy"
+        with pytest.raises(FileNotDownloadableError, match=reason) as exc:
+            stream.read()
+    assert isinstance(exc.value.__cause__, ApiRequestError)
+
+
+@pytest.mark.parametrize(
+    "reason, attempts",
+    [("insufficientPermissions", 1), ("rateLimitExceeded", 16)],
+)
+def test_recursive_ignore_propagates_other_drive_errors(
+    mock_drive, mocker, tmp_path, reason, attempts
+):
+    mocker.patch("time.sleep")
+    drive, _ = mock_drive(
+        listing(GOOGLE_DOC),
+        listing(GOOGLE_DOC),
+        *[error_response(403, reason)] * attempts,
+    )
+    with pytest.raises(ApiRequestError) as exc:
+        filesystem(drive).get(
+            "root", str(tmp_path / "out"), recursive=True, on_error="ignore"
+        )
+    assert exc.value.GetField("reason") == reason
+
+
+def test_get_rejects_unknown_error_policy_before_download(
+    mock_drive, tmp_path
+):
+    drive, requests = mock_drive()
+    with pytest.raises(ValueError, match="on_error"):
+        filesystem(drive).get(
+            "root", str(tmp_path), recursive=True, on_error="typo"
+        )
+    assert not requests
+
+
+def test_recursive_ignore_still_raises_for_a_refused_binary_download(
+    mock_drive, tmp_path
+):
+    drive, _ = mock_drive(
+        listing(NOTE), listing(NOTE), error_response(403, "cannotDownloadFile")
+    )
+    with pytest.raises(ApiRequestError) as exc:
+        filesystem(drive).get(
+            "root", str(tmp_path / "out"), recursive=True, on_error="ignore"
+        )
+    assert exc.value.GetField("reason") == "cannotDownloadFile"

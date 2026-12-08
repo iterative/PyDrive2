@@ -93,7 +93,10 @@ Docs, Sheets, Slides and Drawings have no stored file on Drive. Reads
 export them the way Drive's web app and rclone do: Docs as ``.docx``,
 Sheets as ``.xlsx``, Slides as ``.pptx`` and Drawings as ``.svg``.
 ``cat_file()``, ``open()`` and ``get()`` all return the exported bytes.
-Drive exports files up to 10 MB.
+Drive limits the exported content to 10 MB. If Drive refuses an export
+because it is too large, the requested format is unavailable, or downloading
+that item is restricted, a direct read raises
+:class:`~pydrive2.files.FileNotDownloadableError`.
 
 Listings show Drive's names, so ``cat_file()`` reads every path that
 ``ls()`` or ``find()`` returns. When ``get()`` names a local file after
@@ -107,6 +110,14 @@ local basename is used as given.
     # local/reports/budget.xlsx, local/reports/summary.docx, ...
 
     fs.get("root/reports/summary", "local/notes")  # writes local/notes
+
+A recursive download logs each refused export, finishes copying the other
+files, then raises ``FileNotDownloadableError`` with the omitted paths and
+Drive's reasons. A failed export preserves any existing local copy. To keep
+the warnings and return normally when such exports are omitted, use
+``fs.get("root/reports", "local/", recursive=True, on_error="ignore")``.
+This applies to files discovered in the folder. Explicitly requested files,
+quota or sign-in failures, and local write errors still raise.
 
 If two items get the same local name, such as a Doc named ``summary`` and
 a file named ``summary.docx``, ``get()`` keeps the first and skips the
