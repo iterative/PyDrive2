@@ -69,9 +69,16 @@ which the removal deletes too. Like ``rmdir``, it needs credentials that
 can list everything in the folder, and it raises ``FileExistsError`` for a
 path that two folders share. Drive checks and removes in separate
 requests, so coordinate concurrent writers here too. A Drive root cannot
-be removed. With ``recursive=True`` and a finite ``maxdepth``, removal is
-item by item. A nonempty folder at the depth limit can raise ``ENOTEMPTY``
-after other items have already been removed.
+be removed.
+
+With ``recursive=True`` and a finite ``maxdepth``, the starting folder is
+at depth zero. PyDrive2 removes files through the requested depth, then
+removes each folder that becomes empty, including the starting folder.
+For example, given ``dir/a.txt``, ``dir/empty/``, and ``dir/sub/b.txt``,
+``fs.rm("root/dir", recursive=True, maxdepth=1)`` removes ``a.txt`` and
+``empty/`` and returns successfully. It leaves ``sub/b.txt`` and both its
+parent folders in place. Permission, listing, and deletion errors still
+raise, and earlier removals may already have taken effect.
 
 One root per filesystem
 -----------------------

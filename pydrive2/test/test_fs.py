@@ -1011,6 +1011,38 @@ def state_on_drive(service_auth, file_id):
     return "is in the trash" if item["trashed"] else "is in place"
 
 
+@pytest.mark.parametrize("trash_only", [True, False], ids=["trash", "delete"])
+def test_bounded_rm_removes_shallow_siblings_and_keeps_deeper_contents(
+    service_auth, remote_dir_id, same_name_files, trash_only
+):
+    fs = GDriveFileSystem(remote_dir_id, service_auth, trash_only=trash_only)
+    # "mid" sorts between "a.txt" and "same.txt".
+    create_on_drive(service_auth, remote_dir_id, "a.txt", "a")
+    create_on_drive(service_auth, remote_dir_id, "empty")
+    sub = create_on_drive(service_auth, remote_dir_id, "mid")
+    deep = create_on_drive(service_auth, sub["id"], "deep.txt", "deep")
+
+    fs.rm(remote_dir_id, recursive=True, maxdepth=1)
+
+    reader = GDriveFileSystem(
+        remote_dir_id, service_auth, skip_instance_cache=True
+    )
+    assert reader.find(remote_dir_id, withdirs=True) == [
+        remote_dir_id,
+        f"{remote_dir_id}/mid",
+        f"{remote_dir_id}/mid/deep.txt",
+    ]
+    removed = "is in the trash" if trash_only else "is gone"
+    assert [state_on_drive(service_auth, i) for i in same_name_files] == [
+        removed,
+        removed,
+    ]
+    assert state_on_drive(service_auth, deep["id"]) == "is in place"
+
+    fs.rm(remote_dir_id, recursive=True, maxdepth=2)
+    assert state_on_drive(service_auth, remote_dir_id) == removed
+
+
 def test_rm_recursive_of_a_path_two_folders_share_raises_and_keeps_both(
     service_auth, fs_factory
 ):

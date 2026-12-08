@@ -69,7 +69,9 @@ Non-recursive ``rm()`` and ``rm_file()`` now require folders to be empty.
 An unbounded recursive removal checks the entire subtree before removing
 a folder. Insufficient capabilities or scopes that cannot list all children
 raise ``PermissionError``. A path shared by two folders raises
-``FileExistsError``. See :doc:`fsspec` for bounded removal.
+``FileExistsError``. A finite ``maxdepth`` removes files and empty folders
+through the limit and returns successfully even if deeper contents keep
+the starting folder in place. See :doc:`fsspec` for an example.
 
 The :doc:`fsspec filesystem <fsspec>` now caches folders returned by
 ``ls()``. For a known named folder, ``exists()``, ``isdir()``, and ``info()``

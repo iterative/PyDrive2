@@ -315,6 +315,10 @@ class _NotRetried(Exception):
     """Carries an error out of a retry loop that must not repeat it."""
 
 
+class _DirectoryNotEmpty(OSError):
+    """Drive listed a child during the emptiness check for removal."""
+
+
 @contextmanager
 def _unwrap_not_retried():
     try:
@@ -1489,12 +1493,12 @@ class GDriveFileSystem(AbstractFileSystem):
         )
         get_page = _gdrive_retry_repeatable(lambda: next(pages, None))
         for page in iter(get_page, None):
-            if page:
-                raise OSError(
-                    errno.ENOTEMPTY, os.strerror(errno.ENOTEMPTY), path
-                )
             if pages.metadata.get("incompleteSearch"):
                 raise OSError(errno.EIO, "Incomplete Drive listing", path)
+            if page:
+                raise _DirectoryNotEmpty(
+                    errno.ENOTEMPTY, os.strerror(errno.ENOTEMPTY), path
+                )
         self._require_scopes_that_list_everything(path)
 
     def _require_scopes_that_list_everything(self, path):
@@ -1519,8 +1523,9 @@ class GDriveFileSystem(AbstractFileSystem):
     def rm(self, path, recursive=False, maxdepth=None):
         """Remove files, and with recursive=True whole folders.
 
-        A folder is removed with one request, after a listing checks that
-        this account can remove everything in it.
+        Without a depth limit, check the subtree and remove the folder in
+        one request. With a limit, remove files and empty folders through
+        that depth and leave folders that still contain children.
         """
         operands = (
             [path] if isinstance(path, (str, os.PathLike)) else list(path)
@@ -1537,8 +1542,11 @@ class GDriveFileSystem(AbstractFileSystem):
             # A glob can match a root too, so check them all before removing.
             for item in items:
                 self._refuse_drive_root(item)
-            for item in reversed(items):
-                self.rm_file(item)
+            if recursive:
+                self._rm_bounded(items)
+            else:
+                for item in reversed(items):
+                    self.rm_file(item)
             return
         targets = []
         folders: set[str] = set()
@@ -1559,6 +1567,51 @@ class GDriveFileSystem(AbstractFileSystem):
                 self._check_removable_folder(item_id, item)
         for item, item_id, is_folder in targets:
             self._remove(item_id, item, is_folder=is_folder)
+
+    def _rm_bounded(self, paths):
+        folders = set()
+        targets: dict[str, tuple[str, bool]] = {}
+        for path in paths:  # expand_path sorts parents before their children.
+            if posixpath.dirname(path) in folders:
+                # expand_path collapses duplicate names. Inside a selected
+                # folder each same-name file is part of its contents.
+                _, base = self._split_mounted_path(path)
+                match, _ = self._lookup_path(base)
+                if not match:
+                    raise FileNotFoundError(
+                        errno.ENOENT, os.strerror(errno.ENOENT), path
+                    )
+                if len(match.folders) > 1:
+                    raise FileExistsError(
+                        errno.EEXIST,
+                        "Ambiguous Drive path; use the folder ID",
+                        path,
+                    )
+                for entry in match.files:
+                    targets[entry.id] = (path, False)
+                if not match.folders:
+                    continue
+                item_id, is_folder = match.folders[0], True
+            else:
+                item_id, is_folder = self._lookup_item(
+                    path, refuse_shared_folder_name=True
+                )
+            if is_folder:
+                self._require_scopes_that_list_everything(path)
+                folders.add(path)
+            targets[item_id] = (path, is_folder)
+
+        for item_id, (path, is_folder) in reversed(targets.items()):
+            try:
+                self._remove(
+                    item_id,
+                    path,
+                    is_folder=is_folder,
+                    empty_directory=path if is_folder else None,
+                )
+            except _DirectoryNotEmpty:
+                # Its remaining children and their ancestors stay in place.
+                continue
 
     def _refuse_drive_root(self, path, *, fresh=False):
         """Raise for a Drive root, else return the metadata of a mount root."""

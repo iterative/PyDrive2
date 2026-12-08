@@ -3473,6 +3473,25 @@ def test_rm_file_refuses_two_folders_with_the_same_name(mock_drive):
     assert [request[1] for request in requests] == ["GET"]
 
 
+@pytest.mark.parametrize(
+    ("reply", "error"),
+    [
+        (
+            response({"files": [{"id": "child"}], "incompleteSearch": True}),
+            OSError,
+        ),
+        (error_response(403, "insufficientFilePermissions"), ApiRequestError),
+    ],
+)
+def test_bounded_rm_propagates_folder_listing_errors(mock_drive, reply, error):
+    drive, requests = mock_drive(listing(folder("dir", "D")), listing(), reply)
+    with pytest.raises(error) as exc:
+        filesystem(drive).rm("root/dir", recursive=True, maxdepth=1)
+    if error is OSError:
+        assert exc.value.errno == errno.EIO
+    assert all(method == "GET" for _, method, *_ in requests)
+
+
 def test_rm_of_a_folder_this_account_cannot_trash_lists_nothing(mock_drive):
     drive, requests = mock_drive(
         listing(folder("dir", "D")),
