@@ -1380,7 +1380,8 @@ class GDriveFileSystem(AbstractFileSystem):
         with self._creation_lock(parent_id, name):
             replaced = None
             target_files = []
-            if self._known_files.get(parents, name) is not None:
+            observed = self._dirs.known_files.removal_state
+            if self._dirs.known_files.get(parents, name) is not None:
                 # Look again, so only a file still at the path is removed.
                 match, _ = self._lookup_path(base)
                 if not match.folders:
@@ -1394,35 +1395,39 @@ class GDriveFileSystem(AbstractFileSystem):
             self._dirs.file_added(parent_id, name)
             try:
                 if replaced is not None:
-                    self._remove_replaced(replaced, target_files)
+                    self._remove_replaced(
+                        base, replaced, target_files, observed
+                    )
             finally:
                 # A copy that a failed removal left beside the old file counts too.
                 self._known_files.add(
                     parent_id, name, item["id"], item.get("mimeType")
                 )
 
-    def _remove_replaced(self, replaced, target_files):
+    def _remove_replaced(self, path, replaced, target_files, observed):
         """Remove the file a copy or move replaced, as rm_file would."""
         try:
             self._gdrive_delete_file(replaced.id)
         except ApiRequestError as error:
             if not _is_not_found(error):
                 raise
-        self._known_files.discard(replaced.parent, replaced.name)
-        # Reads now return the lowest ID left at the path, so writes must too.
-        left = [
-            item
-            for item in target_files
-            if item.id != replaced.id and item.parent == replaced.parent
-        ]
-        if left:
-            first = min(left, key=attrgetter("id"))
-            self._known_files.add(
-                first.parent,
-                first.name,
-                first.id,
-                first.mime_type,
+        with self._dirs.lock:
+            known = self._dirs.known_files
+            if known.discard_item(replaced, observed=observed) is None:
+                return
+            # Only an uninterrupted destination lookup can supply a surviving ID.
+            first = min(
+                (
+                    item
+                    for item in target_files
+                    if item.id != replaced.id
+                    and item.parent == replaced.parent
+                ),
+                key=attrgetter("id"),
+                default=None,
             )
+            if first is not None:
+                known.add(first.parent, path, first.id, first.mime_type)
 
     def _gdrive_copy_file(self, source_id, parent_id, name):
         source = self.client.CreateFile({"id": source_id})
@@ -1449,6 +1454,7 @@ class GDriveFileSystem(AbstractFileSystem):
         src_parent = self._parent(path1)
 
         _, target = self._split_mounted_path(path2)
+        observed = self._dirs.known_files.removal_state
         target_files = []
         if target and not self._dirs.has_directory(target, self.base):
             target_match, _ = self._lookup_path(target)
@@ -1527,11 +1533,15 @@ class GDriveFileSystem(AbstractFileSystem):
                 destination_parent, dst_name, parent_path=parent_path
             )
             moved = next(item for item in match.files if item.id == file1_id)
-            self._known_files.discard(moved.parent, moved.name)
+            observed = self._dirs.known_files.discard_item(
+                moved, observed=observed
+            )
             try:
                 # The old target goes only after the move has succeeded.
                 if replaced is not None:
-                    self._remove_replaced(replaced, target_files)
+                    self._remove_replaced(
+                        target, replaced, target_files, observed
+                    )
             finally:
                 if (parent := destination_parent or moved.parent) is not None:
                     self._known_files.add(

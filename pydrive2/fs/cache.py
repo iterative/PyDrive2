@@ -551,16 +551,23 @@ class KnownFiles:
                     found.append((file_id, mime_type, parent))
         return min(found, default=None)
 
-    def discard_item(self, item):
-        self.discard(
+    @property
+    def removal_state(self):
+        """Identify the last invalidation and removal seen by a replacement."""
+        return self._dirs.generation, self._last_removal
+
+    def discard_item(self, item, *, observed=None):
+        return self.discard(
             item.parent,
             item.name,
             aliases_of=item.id if item.ambiguous else None,
+            observed=observed,
         )
 
-    def discard(self, parent, name, *, aliases_of=None):
-        """Forget the target even when its lookup is still in flight."""
+    def discard(self, parent, name, *, aliases_of=None, observed=None):
+        """Forget a target and advance a current observation past our own removal."""
         with self._dirs.lock:
+            current = observed is not None and observed == self.removal_state
             self._forget((parent, name))
             if aliases_of is not None:
                 # Only legacy multi-parent files can have another cached path.
@@ -572,6 +579,7 @@ class KnownFiles:
                     self._forget(key)
             self.revision += 1
             self._last_removal = self.revision
+            return self.removal_state if current else None
 
     def clear(self):
         # DirectoryCache holds the lock and advances its generation.

@@ -2736,6 +2736,49 @@ def test_write_after_cp_file_replaced_the_lower_of_two_files_updates_the_other(
     ]
 
 
+@pytest.mark.parametrize("operation", ["cp_file", "mv"])
+def test_concurrent_removal_during_replacement_cannot_restore_a_sibling(
+    mock_drive, operation
+):
+    a = {"id": "A", "name": "item", "parents": ["D"], "mimeType": "text/plain"}
+    b, c = dict(a, id="B"), dict(a, id="C")
+    src = dict(c, name="source")
+    lookups = (
+        [listing(src), listing(a, b)]
+        if operation == "cp_file"
+        else [listing(a, b), listing(src)]
+    )
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        listing(a, b),
+        *lookups,
+        response(c),
+        response(dict(a, trashed=True)),
+        response(c),
+    )
+    remover, _ = mock_drive(listing(b, c), response(dict(b, trashed=True)))
+    fs = filesystem(drive)
+    assert fs.exists("root/dir/item")
+    threads = drive.auth.thread_local
+    replacing_http = threads.http
+
+    def remove_b_while_a_is_being_trashed(request):
+        if request[1] == "PATCH" and urlsplit(request[0]).path.endswith(
+            "/files/A"
+        ):
+            threads.http = remover.auth.thread_local.http
+            try:
+                fs.rm_file("root/dir/item")
+            finally:
+                threads.http = replacing_http
+
+    replacing_http.on_request = remove_b_while_a_is_being_trashed
+    getattr(fs, operation)("root/dir/source", "root/dir/item")
+    before = len(requests)
+    fs.pipe_file("root/dir/item", b"overwrite")
+    assert sent(requests[before:]) == [("PATCH", "C")]
+
+
 def test_write_after_cp_file_failed_to_trash_the_old_file_updates_the_lower_copy(
     mock_drive,
 ):
