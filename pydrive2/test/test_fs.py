@@ -392,6 +392,40 @@ def test_move_from_app_data_subfolder_to_its_root(app_data_auth, app_data_dir):
         pydrive_retry(file.Delete)
 
 
+def test_default_rm_file_in_app_data_preserves_the_file(
+    app_data_auth, app_data_dir, capsys
+):
+    fs = app_data_fs(app_data_auth)
+    path = f"{app_data_dir}/state.bin"
+    data = b"app-data state"
+    file = fs.upload_fobj(BytesIO(data), path)
+    by_id = GoogleDrive(app_data_auth).CreateFile({"id": file["id"]})
+    pydrive_retry(by_id.FetchMetadata, fields="spaces,trashed")
+    assert "appDataFolder" in by_id["spaces"]
+    assert by_id["trashed"] is False
+
+    try:
+        fs.rm_file(path)
+    except ApiRequestError as exc:
+        if (
+            exc.error["code"] != 403
+            or exc.GetField("reason") != "notSupportedForAppDataFolderFiles"
+        ):
+            raise
+        outcome = "Drive refused trash (notSupportedForAppDataFolderFiles)"
+    else:
+        pydrive_retry(by_id.FetchMetadata, fields="trashed")
+        assert by_id["trashed"] is True
+        pydrive_retry(file.UnTrash)
+        outcome = "trash and restore succeeded"
+
+    pydrive_retry(by_id.FetchMetadata, fields="trashed")
+    assert by_id["trashed"] is False
+    assert app_data_fs(app_data_auth).cat_file(path) == data
+    with capsys.disabled():
+        print(f"\nappDataFolder rm_file: {outcome}")
+
+
 def test_rmdir_for_good_in_app_data_refuses_a_folder_until_it_is_empty(
     app_data_auth, app_data_dir
 ):
