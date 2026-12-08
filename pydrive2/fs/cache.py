@@ -551,10 +551,25 @@ class KnownFiles:
                     found.append((file_id, mime_type, parent))
         return min(found, default=None)
 
-    def discard(self, parent, name):
+    def discard_item(self, item):
+        self.discard(
+            item.parent,
+            item.name,
+            aliases_of=item.id if item.ambiguous else None,
+        )
+
+    def discard(self, parent, name, *, aliases_of=None):
         """Forget the target even when its lookup is still in flight."""
         with self._dirs.lock:
             self._forget((parent, name))
+            if aliases_of is not None:
+                # Only legacy multi-parent files can have another cached path.
+                for key in [
+                    k
+                    for k, (file_id, _, _) in self._files.items()
+                    if k[1] == name and file_id == aliases_of
+                ]:
+                    self._forget(key)
             self.revision += 1
             self._last_removal = self.revision
 

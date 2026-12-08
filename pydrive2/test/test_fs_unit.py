@@ -2551,6 +2551,48 @@ def test_write_after_exists_found_a_lower_id_file_with_two_parents_replaces_it(
     assert urlsplit(requests[-1][0]).path.endswith("/files/A")
 
 
+@pytest.mark.parametrize("operation", ["trash", "delete", "rename"])
+def test_removing_a_two_parent_file_forgets_its_other_path(
+    mock_drive, operation
+):
+    item = {
+        "id": "F",
+        "name": "item",
+        "mimeType": "text/plain",
+        "parents": ["L", "R"],
+    }
+    other = dict(item, id="U", parents=["S"])
+    mutation = (
+        [listing(), listing(item), response(dict(item, name="new"))]
+        if operation == "rename"
+        else [listing(item), response({})]
+    )
+    drive, requests = mock_drive(
+        listing(folder("left", "L")),
+        listing(item),
+        listing(folder("right", "R")),
+        listing(item),
+        listing(folder("sibling", "S")),
+        listing(other),
+        *mutation,
+        response(dict(item, id="G", parents=["R"])),
+        response(other),
+    )
+    fs = filesystem(drive, trash_only=operation != "delete")
+    for parent in ("left", "right", "sibling"):
+        assert fs.exists(f"root/{parent}/item")
+    if operation == "rename":
+        fs.mv("root/left/item", "root/left/new")
+    else:
+        fs.rm_file("root/left/item")
+
+    before = len(requests)
+    fs.pipe_file("root/right/item", b"new file")
+    fs.pipe_file("root/sibling/item", b"overwrite")
+    assert [r[1] for r in requests[before:]] == ["POST", "PATCH"]
+    assert urlsplit(requests[-1][0]).path.endswith("/files/U")
+
+
 def test_write_after_mv_renamed_a_file_with_two_parents_replaces_it(
     mock_drive,
 ):

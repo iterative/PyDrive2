@@ -1463,7 +1463,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 destination_parent, dst_name, parent_path=parent_path
             )
             moved = next(item for item in match.files if item.id == file1_id)
-            self._dirs.known_files.discard(moved.parent, moved.name)
+            self._dirs.known_files.discard_item(moved)
             # A rename keeps every parent, including the one it was found in.
             if (parent := destination_parent or moved.parent) is not None:
                 self._dirs.known_files.add(
@@ -1631,7 +1631,7 @@ class GDriveFileSystem(AbstractFileSystem):
         self._gdrive_delete_file(item_id)
         for item in match.files:
             if item.id == item_id:
-                self._dirs.known_files.discard(item.parent, item.name)
+                self._dirs.known_files.discard_item(item)
         self._invalidate_folder(item_id, path, known_folder=known_folder)
 
     def _gdrive_delete_file(self, item_id, *, empty_directory=None):
