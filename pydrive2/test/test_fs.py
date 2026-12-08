@@ -934,13 +934,14 @@ def ids_in(service_auth, folder_id, name=None):
 
 @pytest.fixture
 def drive_methods(monkeypatch):
-    """The Drive API methods of the requests sent from here on."""
+    """The Drive API methods that succeeded during the operation."""
     sent = []
     execute = HttpRequest.execute
 
     def record(request, *args, **kwargs):
+        result = execute(request, *args, **kwargs)
         sent.append(request.methodId)
-        return execute(request, *args, **kwargs)
+        return result
 
     monkeypatch.setattr(HttpRequest, "execute", record)
     return sent
