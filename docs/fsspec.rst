@@ -105,8 +105,8 @@ given one glob, downloads or copies each file by the Drive ID its listing
 returned, without looking the file up again. The temporary ID index grows
 with the number of listed paths and folders and is released when the call
 returns. If another client trashes a listed file or puts a new file at its
-path during the call, the call still reads the listed file, because Drive
-serves a trashed file by its ID. A listed file deleted for good makes
+path during a download, ``get()`` still reads the listed file, because
+Drive serves a trashed file by its ID. A listed file deleted for good makes
 ``get()`` raise ``FileNotFoundError``. A recursive ``copy()`` skips it,
 because fsspec ignores missing files there unless ``on_error="raise"`` is
 passed. If the listing cannot place an item, for example one with more than

@@ -1379,6 +1379,13 @@ class GDriveFileSystem(AbstractFileSystem):
         return paths, listed
 
     def _is_listed_dir(self, path, listed):
+        if (
+            type(self).isdir is not GDriveFileSystem.isdir
+            or type(self).info is not GDriveFileSystem.info
+            or "isdir" in vars(self)
+            or "info" in vars(self)
+        ):
+            return self.isdir(path)
         known = listed.lookup(path)
         return self.isdir(path) if known is None else known[1]
 

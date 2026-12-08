@@ -4859,3 +4859,72 @@ def test_one_request_for_ids_covers_many_new_folders(mock_drive):
     fs.mkdir("root/b")
     fs.mkdir("root/c")
     assert asked.count(True) == 1
+
+
+def test_get_glob_honors_subclass_directory_types(mock_drive, tmp_path):
+    class PackagesFileSystem(GDriveFileSystem):
+        def info(self, path, **kwargs):
+            if path.endswith(".pkg"):
+                return {"name": path, "type": "directory", "size": 0}
+            return super().info(path, **kwargs)
+
+    drive, calls = mock_drive(listing(dict(TEXT_FILE, name="bundle.pkg")))
+    fs = PackagesFileSystem(
+        "root", google_auth=drive.auth, skip_instance_cache=True
+    )
+    fs.get("root/*.pkg", str(tmp_path))
+    assert list(tmp_path.iterdir()) == []
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("operation", ["get", "copy"])
+@pytest.mark.parametrize(
+    "source,recursive,depth,existing",
+    [
+        ("root/dir", True, None, False),
+        ("root/dir/", True, None, True),
+        ("root/dir/*", False, None, True),
+        (PurePosixPath("root/dir"), True, 1, False),
+    ],
+)
+def test_transfer_destinations_match_installed_fsspec(
+    mock_drive,
+    tmp_path,
+    monkeypatch,
+    operation,
+    source,
+    recursive,
+    depth,
+    existing,
+):
+    drive, _ = mock_drive()
+    fs = filesystem(drive)
+    target = str(tmp_path / "out") if operation == "get" else "root/out"
+    if existing and operation == "get":
+        (tmp_path / "out").mkdir()
+    candidates = ["root/dir/sub", "root/dir/sub/x", "root/dir/y"]
+    if recursive:
+        candidates.insert(0, "root/dir")
+    monkeypatch.setattr(
+        fs, "expand_path", lambda *args, **kwargs: candidates.copy()
+    )
+    monkeypatch.setattr(
+        fs,
+        "isdir",
+        lambda p: (
+            p in {"root/dir", "root/dir/sub"} or (p == target and existing)
+        ),
+    )
+    pairs = []
+    monkeypatch.setattr(
+        fs,
+        "get_file" if operation == "get" else "cp_file",
+        lambda a, b, **kwargs: pairs.append((a, b)),
+    )
+    getattr(AbstractFileSystem, operation)(
+        fs, source, target, recursive=recursive, maxdepth=depth
+    )
+    expected = pairs.copy()
+    pairs.clear()
+    getattr(fs, operation)(source, target, recursive=recursive, maxdepth=depth)
+    assert pairs == expected
