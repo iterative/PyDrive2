@@ -143,9 +143,13 @@ file ID. Metadata fields such as ``file["name"]`` work as before.
 
 ``GoogleDriveFile`` no longer inherits from ``ApiAttributeMixin``. Code that
 accessed its internal ``attr`` or ``dirty`` dictionaries should use file
-attributes and metadata directly. Save Drive file IDs before upgrading if
-you have pickled 1.x file objects. Recreate each file in 2.0 with
-``drive.CreateFile({"id": file_id})`` instead of loading the old pickle.
+attributes and metadata directly.
+
+PyDrive2 2.0 cannot load ``GoogleDriveFile`` objects pickled by 1.x.
+If you cached a listing this way, rebuild it in 2.0. To reopen individual
+files already on Drive, save their IDs under 1.x and use
+``drive.CreateFile({"id": file_id})`` in 2.0. Before upgrading, upload or
+save any pending metadata edits and local-only content separately.
 
 Removed names
 -------------
