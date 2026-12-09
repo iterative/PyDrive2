@@ -85,6 +85,20 @@ overwrite keeps the previous copy. A successful overwrite replaces a
 destination symlink itself and leaves other hard links to the old file
 intact. See :doc:`fsspec` for permission handling.
 
+Content download errors
+-----------------------
+
+``GetContentFile()`` and ``GetContentIOBuffer()`` can now raise
+``FileNotDownloadableError`` for folders, shortcuts and refused Workspace
+exports. Catch this ``RuntimeError`` subclass explicitly if your code
+previously caught only ``ApiRequestError`` or ``OSError``.
+
+The same change applies to filesystem reads with ``open()``, ``cat_file()``,
+``cat()``, ``get_file()`` and ``get()``. Opening a folder for reading, by
+name or by ID, raises ``IsADirectoryError``. Downloading a folder with
+``get_file()`` still creates the corresponding local directory. To export
+a Google Sheet as CSV, use ``GoogleDriveFile.GetContentString(mimetype="text/csv")``.
+
 Drive API fields and requests
 -----------------------------
 
