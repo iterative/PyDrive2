@@ -4309,3 +4309,42 @@ def test_one_request_for_ids_covers_many_new_folders(mock_drive):
     fs.mkdir("root/b")
     fs.mkdir("root/c")
     assert asked.count(True) == 1
+
+
+@pytest.mark.parametrize("folder_id", ["0", "Z"])
+def test_recursive_rm_refuses_a_file_and_folder_with_one_name(
+    mock_drive, folder_id
+):
+    drive, requests = mock_drive(
+        listing(dict(TEXT_FILE, name="dup"), folder("dup", folder_id))
+    )
+    with pytest.raises(FileExistsError):
+        filesystem(drive).rm("root/dup", recursive=True)
+    assert [r[1] for r in requests] == ["GET"]
+
+
+def test_recursive_rm_evicts_a_folder_trashed_by_another_client(mock_drive):
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        response({"trashed": True, "capabilities": {"canDelete": True}}),
+        listing(),
+    )
+    fs = filesystem(drive, trash_only=False)
+    fs.ls("root")
+    with pytest.raises(FileNotFoundError):
+        fs.rm("root/dir", recursive=True)
+    assert not fs.exists("root/dir")
+    assert all(r[1] == "GET" for r in requests)
+
+
+def test_recursive_rm_coalesces_alternate_spellings(mock_drive):
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        response({"capabilities": {"canDelete": True}}),
+        listing(),
+        response({}),
+    )
+    filesystem(drive, trash_only=False).rm(
+        ["gdrive:///dir", "root//dir", "root/dir/a.txt"], recursive=True
+    )
+    assert [r[1] for r in requests] == ["GET", "GET", "GET", "DELETE"]

@@ -916,15 +916,15 @@ class GDriveFileSystem(AbstractFileSystem):
         match, _ = self._lookup_path(base)
         return _select_item_id(path, match.ids)
 
-    def _lookup_item(self, path, *, refuse_shared_folder_name=False):
+    def _lookup_item(self, path, *, removing=False, recursive=False):
         """Return the ID at a path and whether it is a folder."""
         _, base = self._split_mounted_path(path)
         match, _ = self._lookup_path(base)
         item_id = _select_item_id(path, match.ids)
         if (
-            refuse_shared_folder_name
-            and item_id in match.folders
+            removing
             and len(match.ids) > 1
+            and (item_id in match.folders or (recursive and match.folders))
         ):
             raise FileExistsError(
                 errno.EEXIST, "Ambiguous Drive path; use the folder ID", path
@@ -1560,24 +1560,28 @@ class GDriveFileSystem(AbstractFileSystem):
                 for item in reversed(items):
                     self.rm_file(item)
             return
-        targets = []
+        targets: dict[str, tuple[str, bool]] = {}
         folders: set[str] = set()
         # A folder sorts before what is in it, which goes with the folder.
-        for item in sorted(self.expand_path(operands)):
+        paths = {
+            posixpath.join(*self._split_mounted_path(item)).rstrip("/")
+            for item in self.expand_path(operands)
+        }
+        for item in sorted(paths):
             if not folders.isdisjoint(_ancestors(item)):
                 continue
             self._refuse_drive_root(item)
             # Like rmdir, refuse a path that two folders share.
             item_id, is_folder = self._lookup_item(
-                item, refuse_shared_folder_name=True
+                item, removing=True, recursive=True
             )
-            targets.append((item, item_id, is_folder))
+            targets.setdefault(item_id, (item, is_folder))
             if is_folder:
                 folders.add(item.rstrip("/"))
-        for item, item_id, is_folder in targets:
+        for item_id, (item, is_folder) in targets.items():
             if is_folder:
                 self._check_removable_folder(item_id, item)
-        for item, item_id, is_folder in targets:
+        for item_id, (item, is_folder) in targets.items():
             self._remove(item_id, item, is_folder=is_folder)
 
     def _rm_bounded(self, paths):
@@ -1606,7 +1610,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 item_id, is_folder = match.folders[0], True
             else:
                 item_id, is_folder = self._lookup_item(
-                    path, refuse_shared_folder_name=True
+                    path, removing=True, recursive=True
                 )
             if is_folder:
                 self._require_scopes_that_list_everything(path)
@@ -1643,8 +1647,12 @@ class GDriveFileSystem(AbstractFileSystem):
         folder = self.client.CreateFile({"id": item_id})
         with self._forget_if_gone(item_id, path, is_folder=True):
             _gdrive_retry_repeatable(folder.FetchMetadata)(
-                fields=f"capabilities/{capability}"
+                fields=f"trashed,capabilities/{capability}"
             )
+            if folder.get("trashed"):
+                raise FileNotFoundError(
+                    errno.ENOENT, os.strerror(errno.ENOENT), path
+                )
         if not folder.get("capabilities", {}).get(capability):
             raise PermissionError(
                 errno.EACCES, f"This account cannot have it {action}", path
@@ -1688,9 +1696,7 @@ class GDriveFileSystem(AbstractFileSystem):
 
     def rm_file(self, path):
         self._refuse_drive_root(path, fresh=True)
-        item_id, is_folder = self._lookup_item(
-            path, refuse_shared_folder_name=True
-        )
+        item_id, is_folder = self._lookup_item(path, removing=True)
         # Like rmdir, a folder is removed only when it is empty.
         self._remove(
             item_id,

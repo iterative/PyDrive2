@@ -67,7 +67,7 @@ some of them, such as files that other people own. With
 ``trash_only=False`` the listing includes files already in the trash,
 which the removal deletes too. Like ``rmdir``, it needs credentials that
 can list everything in the folder, and it raises ``FileExistsError`` for a
-path that two folders share. Drive checks and removes in separate
+path where a folder shares its name with any other item. Drive checks and removes in separate
 requests, so coordinate concurrent writers here too. A Drive root cannot
 be removed.
 
