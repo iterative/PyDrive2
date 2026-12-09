@@ -947,18 +947,16 @@ def test_folder_id_root_trashed_by_another_client_is_missing_with_or_without_cac
 
 
 @pytest.fixture
-def google_files(fs, remote_dir):
+def google_files(fs, remote_dir, remote_dir_id):
     """A folder of Google files, a plain file and shortcuts."""
     fs.pipe_file(remote_dir + "/data.txt", b"data")
-    name = posixpath.basename(remote_dir)
-    (folder,) = fs.client.ListFile({"q": f"name = '{name}'"}).GetList()
 
     def create(name, kind, **metadata):
         item = fs.client.CreateFile(
             {
                 "name": name,
                 "mimeType": f"application/vnd.google-apps.{kind}",
-                "parents": [folder["id"]],
+                "parents": [remote_dir_id],
                 **metadata,
             }
         )
@@ -975,7 +973,7 @@ def google_files(fs, remote_dir):
     )
     # The shortcut points at the folder it is in.
     create(
-        "folder-link", "shortcut", shortcutDetails={"targetId": folder["id"]}
+        "folder-link", "shortcut", shortcutDetails={"targetId": remote_dir_id}
     )
     return remote_dir
 
