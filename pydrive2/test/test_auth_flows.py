@@ -43,6 +43,7 @@ from pydrive2.drive import GoogleDrive
 from pydrive2.fs import GDriveFileSystem
 from pydrive2.fs.spec import GDriveAuthError
 from pydrive2.settings import InvalidConfigError, SettingsError
+from pydrive2.test import test_util
 from pydrive2.test.test_util import pydrive_retry
 
 TOKEN_URI = "https://oauth2.googleapis.com/token"
@@ -1778,6 +1779,36 @@ def test_empty_settings_file_gives_the_default_settings(tmp_path):
     path = tmp_path / "settings.yaml"
     path.write_text("")
     assert GoogleAuth(path).settings["client_config_backend"] == "file"
+
+
+@pytest.mark.parametrize("contents", ["", "# local settings\n"])
+def test_empty_local_test_settings_use_auth_defaults(
+    tmp_path, monkeypatch, contents
+):
+    monkeypatch.setattr(test_util, "LOCAL_PATH", tmp_path)
+    (tmp_path / "local.yaml").write_text(contents)
+
+    assert test_util.auth_test_settings("local.yaml", tmp_path) == {}
+
+
+@pytest.mark.parametrize(
+    "field", ["client_json_file_path", "client_pkcs12_file_path"]
+)
+def test_local_service_key_is_relative_to_test_directory(
+    tmp_path, monkeypatch, field
+):
+    monkeypatch.delenv(test_util.GDRIVE_USER_CREDENTIALS_DATA, raising=False)
+    monkeypatch.setattr(test_util, "LOCAL_PATH", tmp_path)
+    monkeypatch.setattr(test_util, "TESTS_ROOTDIR", tmp_path / "test")
+    (tmp_path / "local.yaml").write_text(
+        f"service_config:\n  {field}: credentials/key\n"
+    )
+
+    settings = test_util.auth_test_settings("local.yaml", tmp_path)
+    assert (
+        Path(settings["service_config"][field])
+        == tmp_path / "test/credentials/key"
+    )
 
 
 def test_settings_file_passed_by_path_is_used(tmp_path):

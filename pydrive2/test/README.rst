@@ -28,8 +28,8 @@ For the noninteractive suite, set ``GDRIVE_USER_CREDENTIALS_DATA`` to the
 directly. File-based tests write the key and saved tokens under pytest’s
 temporary directory, which pytest can retain for several runs. A file under
 ``pydrive2/test/settings/local/`` overrides the matching settings template.
-When set, the environment key takes precedence over the service key path
-in either settings file.
+Relative service-key paths in either settings file start at ``pydrive2/test/``.
+When set, the environment key takes precedence over the service key path.
 
 .. code-block:: sh
 

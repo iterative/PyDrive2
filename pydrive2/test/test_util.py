@@ -26,9 +26,8 @@ LOCAL_PATH = posixpath.join(TESTS_ROOTDIR, "settings/local/")
 def auth_test_settings(filename, tmp_path):
     """Use local test settings if present and isolate credentials for this test."""
     local = Path(LOCAL_PATH, filename)
-    settings = LoadSettingsFile(
-        local if local.exists() else Path(SETTINGS_PATH, filename)
-    )
+    settings_path = local if local.exists() else Path(SETTINGS_PATH, filename)
+    settings = LoadSettingsFile(settings_path) or {}
     if settings.get("save_credentials_backend") == "file":
         settings["save_credentials_file"] = str(tmp_path / "saved.json")
     if client_file := settings.get("client_config_file"):
@@ -39,6 +38,11 @@ def auth_test_settings(filename, tmp_path):
         keyfile = tmp_path / "service.json"
         keyfile.write_text(data, encoding="utf-8")
         service["client_json_file_path"] = str(keyfile)
+    elif isinstance(service, dict):
+        for field in ("client_json_file_path", "client_pkcs12_file_path"):
+            path = service.get(field)
+            if isinstance(path, str) and path:
+                service[field] = str(Path(TESTS_ROOTDIR, path))
     return settings
 
 
