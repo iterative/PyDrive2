@@ -199,7 +199,9 @@ class _GetCall:
     file_ids: set[tuple[int, int]] = field(default_factory=set)
     # Aliases belong to this download. Never publish them in the directory
     # cache used to resolve uploads, moves and deletes.
-    linked_dirs: dict[str, _LinkedDirectory] = field(default_factory=dict)
+    linked_dirs: dict[str, dict[str, _LinkedDirectory]] = field(
+        default_factory=dict
+    )
     linked_files: dict[str, _ListedChild] = field(default_factory=dict)
     targets: dict[str, "GDriveFileSystem | None"] = field(default_factory=dict)
     root_ids: dict[str, str] = field(default_factory=dict)
@@ -234,49 +236,62 @@ class _GetCall:
             logger.warning("Skipping %s: %s", path, message)
             return None
         branch = _LinkedDirectory(mount, target, ancestors)
-        self.linked_dirs[path] = branch
+        self.linked_dirs.setdefault(path, {})[branch.id] = branch
         return branch
 
     def resolve_link_child(self, fs, root, base, last, match):
         """Resolve a source such as root/link/subdir without caching alias paths."""
-        item = min(match.files, key=attrgetter("id"), default=None)
-        if item is None or not item.folder_target:
+        link = min(
+            (item for item in match.files if item.folder_target),
+            key=attrgetter("id"),
+            default=None,
+        )
+        if link is None:
             return _PathMatch([])
         path = posixpath.join(root, last)
-        branch = self.link_folder(fs, path, item.folder_target, frozenset())
+        if not self.link_folder(fs, path, link.folder_target, frozenset()):
+            return _PathMatch([])
         for name in base[len(last) + 1 :].split("/"):
-            if branch is None:
-                return _PathMatch([])
-            mount = branch.fs
-            with mount._dirs.listing(
-                mount._dirs.generation, [branch.id], name=name
-            ) as listing:
-                item = min(
-                    mount._list_children(listing),
-                    key=attrgetter("id"),
-                    default=None,
-                )
-            if item is None:
-                return _PathMatch([])
+            children: list[tuple[_ListedChild, _LinkedDirectory]] = []
+            for branch in self.linked_dirs.get(path, {}).values():
+                mount = branch.fs
+                with mount._dirs.listing(
+                    mount._dirs.generation, [branch.id], name=name
+                ) as listing:
+                    children.extend(
+                        (item, branch)
+                        for item in mount._list_children(listing)
+                    )
             path = posixpath.join(path, name)
-            ancestors = branch.ancestors | {branch.id}
+            for item, branch in children:
+                if item.is_folder:
+                    ancestors = self.ancestors(
+                        branch.fs, branch.id, branch.parents, branch.ancestors
+                    )
+                    self.linked_dirs.setdefault(path, {})[item.id] = (
+                        _LinkedDirectory(branch.fs, item.id, ancestors)
+                    )
+            if path in self.linked_dirs:
+                continue
+            if not children:
+                return _PathMatch([])
+            # A folder shortcut, like a folder, can supply the next segment.
+            item, branch = min(
+                children, key=lambda row: (not row[0].folder_target, row[0].id)
+            )
             if item.folder_target:
-                branch = self.link_folder(
-                    mount, path, item.folder_target, ancestors
+                ancestors = self.ancestors(
+                    branch.fs, branch.id, branch.parents, branch.ancestors
                 )
-            elif item.is_folder:
-                branch = _LinkedDirectory(mount, item.id, ancestors)
-                self.linked_dirs[path] = branch
+                if not self.link_folder(
+                    branch.fs, path, item.folder_target, ancestors
+                ):
+                    return _PathMatch([])
             else:
                 self.linked_files[path] = item
-                branch = None
-        if branch is not None:
-            return _PathMatch([branch.id])
-        return (
-            _PathMatch([], [item])
-            if path in self.linked_files
-            else _PathMatch([])
-        )
+        if path in self.linked_dirs:
+            return _PathMatch(list(self.linked_dirs[path]))
+        return _PathMatch([], [self.linked_files[path]])
 
     def ancestors(self, fs, parent, parents, inherited):
         ids = set(inherited)
@@ -290,17 +305,24 @@ class _GetCall:
         return frozenset(ids)
 
     def walk(self, fs, start, ids, generation, maxdepth, fields):
-        inherited = frozenset[str]()
-        if branch := self.linked_dirs.get(start):
-            fs, ids = branch.fs, [branch.id]
-            generation = fs._dirs.generation
-            inherited = self.ancestors(
-                fs,
-                branch.parents.get(branch.id),
-                branch.parents,
-                branch.ancestors,
-            )
-        pending = [(fs, start, ids, generation, maxdepth, inherited)]
+        pending = [(fs, start, ids, generation, maxdepth, frozenset[str]())]
+        if start in self.linked_dirs:
+            pending = [
+                (
+                    branch.fs,
+                    start,
+                    [branch.id],
+                    branch.fs._dirs.generation,
+                    maxdepth,
+                    self.ancestors(
+                        branch.fs,
+                        branch.parents.get(branch.id),
+                        branch.parents,
+                        branch.ancestors,
+                    ),
+                )
+                for branch in self.linked_dirs[start].values()
+            ]
         while pending:
             mount, prefix, ids, generation, limit, inherited = pending.pop()
             parents: dict[str, str | None] = {}
@@ -337,8 +359,10 @@ class _GetCall:
                     path = posixpath.join(parent, item.name)
                     if item.is_folder:
                         parents[item.id] = item.parent
-                        self.linked_dirs[path] = _LinkedDirectory(
-                            mount, item.id, inherited, parents
+                        self.linked_dirs.setdefault(path, {})[item.id] = (
+                            _LinkedDirectory(
+                                mount, item.id, inherited, parents
+                            )
                         )
                     elif item.folder_target:
                         chain = self.ancestors(
@@ -388,6 +412,7 @@ class _RecursiveDownload(AbstractFileSystem):
         return self.fs.expand_path(path, recursive, maxdepth, **kwargs)
 
     def isdir(self, path):
+        path = self.fs._canonical_path(path)
         if path in self.call.linked_dirs:
             return True
         if path in self.call.linked_files:
@@ -1021,6 +1046,11 @@ class GDriveFileSystem(AbstractFileSystem):
             )
         return root, base
 
+    def _canonical_path(self, path):
+        return posixpath.join(
+            *self._split_mounted_path(os.fspath(path))
+        ).rstrip("/")
+
     def _split_file_path(self, path):
         root, base = self._split_mounted_path(path)
         if not base:
@@ -1638,12 +1668,12 @@ class GDriveFileSystem(AbstractFileSystem):
         call = kwargs.get("_get_call")
         if call is not None and not call.recursive:
             call = None
-        if call and start in call.linked_files:
+        if call and start in call.linked_dirs:
+            match = _PathMatch(list(call.linked_dirs[start]))
+            generation = None
+        elif call and start in call.linked_files:
             item = call.linked_files[start]
             return {start: item.entry(start)} if detail else [start]
-        if call and start in call.linked_dirs:
-            match = _PathMatch([call.linked_dirs[start].id])
-            generation = None
         else:
             resolver = self._resolver()
             try:
@@ -1903,12 +1933,15 @@ class GDriveFileSystem(AbstractFileSystem):
         """
         if on_error not in ("raise", "ignore"):
             raise ValueError("on_error must be 'raise' or 'ignore'")
-        sources = [rpath] if isinstance(rpath, (str, os.PathLike)) else rpath
+        if isinstance(rpath, (str, os.PathLike)):
+            rpath = os.fspath(rpath)
+            sources = [rpath]
+        else:
+            rpath = list(rpath)
+            sources = rpath
         call = _GetCall(
             recursive,
-            {self._strip_protocol(os.fspath(p)).rstrip("/") for p in sources}
-            if recursive
-            else set(),
+            {self._canonical_path(p) for p in sources} if recursive else set(),
             [] if on_error == "raise" else None,
         )
         get = _RecursiveDownload(self, call).get if recursive else super().get
@@ -1932,12 +1965,11 @@ class GDriveFileSystem(AbstractFileSystem):
             )
 
     def _get_readable_file(self, rpath, lpath, callback, block_size, call):
+        if call:
+            rpath = self._canonical_path(rpath)
         discovered = (
             call
-            if call
-            and call.recursive
-            and self._strip_protocol(os.fspath(rpath)).rstrip("/")
-            not in call.explicit_sources
+            if call and call.recursive and rpath not in call.explicit_sources
             else None
         )
         try:
@@ -1977,7 +2009,11 @@ class GDriveFileSystem(AbstractFileSystem):
             collision = local_key in call.written
             if not collision and call.file_ids:
                 with suppress(FileNotFoundError):
-                    existing = os.stat(lpath)
+                    existing = (
+                        os.lstat(lpath)
+                        if download.export_type
+                        else os.stat(lpath)
+                    )
                     collision = (
                         existing.st_dev,
                         existing.st_ino,

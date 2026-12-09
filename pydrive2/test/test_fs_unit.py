@@ -4436,24 +4436,26 @@ def test_get_callback_can_download_an_independent_file(mock_drive, tmp_path):
     assert (tmp_path / "outer").read_bytes() == b"outer"
 
 
-def test_recursive_get_raises_for_an_explicit_form(mock_drive, tmp_path):
+@pytest.mark.parametrize("path", ["root/doc", "root//doc", "gdrive:///doc"])
+def test_recursive_get_raises_for_an_explicit_form(mock_drive, tmp_path, path):
     form = dict(GOOGLE_DOC, mimeType="application/vnd.google-apps.form")
     drive, _ = mock_drive(listing(form))
     with pytest.raises(FileNotDownloadableError):
         filesystem(drive).get(
-            ["root/doc"], [str(tmp_path / "doc")], recursive=True
+            iter([path]), [str(tmp_path / "doc")], recursive=True
         )
 
 
-def test_exports_can_replace_two_distinct_hard_link_names(
-    mock_drive, tmp_path
-):
+@pytest.mark.parametrize(
+    "link", [os.link, os.symlink], ids=["hardlink", "symlink"]
+)
+def test_exports_replace_distinct_link_names(mock_drive, tmp_path, link):
     first, second = (tmp_path / n for n in ("first", "second"))
     first.write_bytes(b"old")
     try:
-        os.link(first, second)
+        link(first, second)
     except OSError as error:
-        pytest.skip(f"hard links unavailable: {error}")
+        pytest.skip(f"links unavailable: {error}")
     drive, _ = mock_drive(
         listing(GOOGLE_DOC),
         ({"status": "200"}, b"first"),
@@ -4463,6 +4465,7 @@ def test_exports_can_replace_two_distinct_hard_link_names(
     filesystem(drive).get(["root/doc", "root/doc"], [str(first), str(second)])
     assert first.read_bytes() == b"first"
     assert second.read_bytes() == b"second"
+    assert not second.is_symlink()
 
 
 @pytest.mark.parametrize("ignore", [False, True])
@@ -4580,3 +4583,40 @@ def test_recursive_ignore_still_raises_for_a_refused_binary_download(
             "root", str(tmp_path / "out"), recursive=True, on_error="ignore"
         )
     assert exc.value.GetField("reason") == "cannotDownloadFile"
+
+
+def test_recursive_get_below_shortcut_reads_both_same_name_folders(
+    mock_drive, tmp_path
+):
+    shadow = dict(NOTE, id="0", name="sub")
+    drive, _ = mock_drive(
+        listing(folder_link("portal", "A")),
+        response({"mimeType": FOLDER_MIME_TYPE}),
+        listing(shadow, folder("sub", "B"), folder("sub", "C")),
+        listing(dict(NOTE, id="c", name="right")),
+        listing(dict(NOTE, id="b", name="left")),
+        DOWNLOAD,
+        DOWNLOAD,
+    )
+    out = tmp_path / "out"
+    filesystem(drive).get("root/portal/sub", str(out), recursive=True)
+    assert {p.name: p.read_bytes() for p in out.iterdir()} == {
+        "left": DOWNLOAD[1],
+        "right": DOWNLOAD[1],
+    }
+
+
+def test_binary_download_skips_a_symlink_to_an_output_from_this_call(
+    mock_drive, tmp_path, caplog
+):
+    first, alias = tmp_path / "first", tmp_path / "alias"
+    try:
+        alias.symlink_to(first)
+    except OSError as error:
+        pytest.skip(f"symlinks unavailable: {error}")
+    drive, requests = mock_drive(listing(NOTE), DOWNLOAD, listing(NOTE))
+    filesystem(drive).get(["root/note", "root/note"], [str(first), str(alias)])
+    assert first.read_bytes() == DOWNLOAD[1]
+    assert alias.is_symlink()
+    assert len(requests) == 3
+    assert "another item was saved" in caplog.text
