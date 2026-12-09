@@ -1,6 +1,7 @@
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
 import pytest
@@ -9,6 +10,68 @@ from googleapiclient.http import HttpMockSequence
 from pydrive2.drive import GoogleDrive
 from pydrive2.files import ApiRequestError
 from pydrive2.test.http_mock import error_response, query, response
+from pydrive2.test.test_util import (
+    new_app_data_test_name,
+    remove_old_app_data_items,
+)
+
+
+def test_app_data_cleanup_only_deletes_old_marked_root_items(
+    mock_drive, mocker
+):
+    clock = mocker.patch("pydrive2.test.test_util.datetime")
+    clock.now.return_value = datetime(2026, 1, 2, 12, tzinfo=UTC)
+    folder_name, file_name = new_app_data_test_name(), new_app_data_test_name()
+    drive, requests = mock_drive(
+        response(
+            {
+                "nextPageToken": "more",
+                "files": [
+                    {"id": "folder", "name": folder_name},
+                    {
+                        "id": "legacy",
+                        "name": folder_name.removeprefix(
+                            "pydrive2-ci-appdata-"
+                        ),
+                    },
+                    {"id": "partial", "name": "backup-" + file_name},
+                    {"id": "suffix", "name": file_name + ".bak"},
+                    {"id": "other", "name": "pydrive2-ci-appdata-" + "a" * 32},
+                ],
+            }
+        ),
+        response({"files": [{"id": "loose-file", "name": file_name}]}),
+        error_response(404, "notFound"),  # Another CI job removed the folder.
+        response({}),
+    )
+    remove_old_app_data_items(drive)
+
+    first, second, *deletes = requests
+    for page in (first, second):
+        assert page[1] == "GET"
+        assert query(page)["spaces"] == ["appDataFolder"]
+        assert query(page)["q"][0] == (
+            "'appDataFolder' in parents and trashed = false"
+            " and name contains 'pydrive2-ci-appdata-'"
+            " and createdTime < '2026-01-01T12:00:00Z'"
+        )
+    assert query(second)["pageToken"] == ["more"]
+    assert [(r[1], urlsplit(r[0]).path) for r in deletes] == [
+        ("DELETE", "/drive/v3/files/folder"),
+        ("DELETE", "/drive/v3/files/loose-file"),
+    ]
+
+
+def test_app_data_cleanup_reports_failed_deletions(mock_drive):
+    drive, _ = mock_drive(
+        response(
+            {"files": [{"id": "stale", "name": new_app_data_test_name()}]}
+        ),
+        error_response(400, "badRequest"),
+    )
+    with pytest.raises(ApiRequestError) as error:
+        remove_old_app_data_items(drive)
+    assert error.value.error["code"] == 400
 
 
 def test_list_retains_next_page_token(mock_drive):
