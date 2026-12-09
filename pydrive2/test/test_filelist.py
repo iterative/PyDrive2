@@ -2,11 +2,13 @@
 Equivalent to Files.list in Google Drive API.
 """
 
+import json
+
 import pytest
 
 from pydrive2.drive import GoogleDrive
 from pydrive2.test import test_util
-from pydrive2.test.test_util import pydrive_list_item, pydrive_retry
+from pydrive2.test.test_util import pydrive_retry
 
 pytestmark = pytest.mark.drive
 
@@ -71,16 +73,24 @@ def test_get_list_from_a_given_page_returns_the_same_files_each_time(
     assert second == first
 
 
-def test_iteration_returns_files_across_pages(service_auth, title, file_list):
+def test_iteration_with_a_field_mask_returns_files_across_pages(
+    service_auth, title, file_list
+):
     drive = GoogleDrive(service_auth)
-    query = f"name = '{title}' and trashed = false"
-    files = list(pydrive_list_item(drive, query, 2))
-    for file1 in file_list:
-        found = False
-        for file2 in files:
-            if file1["id"] == file2["id"]:
-                found = True
-        assert found
+    listing = drive.ListFile(
+        {
+            "q": f"name = '{title}' and trashed = false",
+            "fields": "files(id,name)",
+            "pageSize": 3,
+        }
+    )
+    pages = list(iter(lambda: pydrive_retry(next, listing, None), None))
+    files = [file for page in pages for file in page]
+    assert len(pages) > 1
+    assert sorted(file["id"] for file in files) == sorted(
+        file["id"] for file in file_list
+    )
+    assert all(set(file) == {"id", "name"} for file in files)
 
 
 def test_get_list_with_page_size_returns_successive_pages(
@@ -127,3 +137,32 @@ def test_get_list_returns_a_folder_with_the_files(
     finally:
         # The other tests here expect only the files under this name.
         pydrive_retry(folder1.Delete)
+
+
+def test_upload_after_editing_a_listed_file_sends_only_the_edited_field(
+    service_auth, new_file, monkeypatch
+):
+    drive = GoogleDrive(service_auth)
+    name = test_util.CreateRandomFileName()
+    created = new_file({"name": name, "description": "before"})
+    pydrive_retry(created.Upload)
+    ids_once_listed(drive, name, [created["id"]])
+    query = f"name = '{name}' and trashed = false"
+    (listed,) = pydrive_retry(drive.ListFile({"q": query}).GetList)
+    listed["description"] = "after"
+    http = service_auth.thread_local.http
+    send = http.request
+    bodies = []
+
+    def record(uri, method="GET", body=None, headers=None, **kwargs):
+        if method == "PATCH":
+            bodies.append(json.loads(body))
+        return send(uri, method, body=body, headers=headers, **kwargs)
+
+    monkeypatch.setattr(http, "request", record)
+    pydrive_retry(listed.Upload)
+    monkeypatch.undo()
+    assert bodies[-1] == {"description": "after"}
+    fetched = drive.CreateFile({"id": created["id"]})
+    pydrive_retry(fetched.FetchMetadata)
+    assert (fetched["name"], fetched["description"]) == (name, "after")
