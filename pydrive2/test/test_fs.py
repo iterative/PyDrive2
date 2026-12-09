@@ -18,6 +18,7 @@ from pydrive2.fs import GDriveFileSystem
 from pydrive2.test.test_util import (
     GDRIVE_USER_CREDENTIALS_DATA,
     PyDriveRetriableError,
+    auth_test_settings,
     pydrive_retry,
 )
 
