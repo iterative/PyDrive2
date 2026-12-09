@@ -14,7 +14,7 @@ import pytest
 from googleapiclient.http import HttpRequest
 
 from pydrive2.drive import GoogleDrive
-from pydrive2.files import ApiRequestError
+from pydrive2.files import FOLDER_MIME_TYPE, ApiRequestError
 from pydrive2.fs import GDriveFileSystem
 from pydrive2.test.test_util import (
     GDRIVE_USER_CREDENTIALS_DATA,
@@ -54,9 +54,6 @@ def fs_factory(base_remote_dir, service_auth, run_folder):
     yield _create_fs
 
     GDriveFileSystem.cachable = True
-    # Delete for good, so test runs do not fill the trash.
-    base_folder = GoogleDrive(service_auth).CreateFile({"id": base_item["id"]})
-    pydrive_retry(base_folder.Delete)
 
 
 @pytest.fixture

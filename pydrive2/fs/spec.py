@@ -1466,10 +1466,6 @@ class GDriveFileSystem(AbstractFileSystem):
             item_id = match.folders[0]
         else:
             item = self._refuse_drive_root(path, fresh=True)
-            if item.get("trashed"):
-                raise FileNotFoundError(
-                    errno.ENOENT, os.strerror(errno.ENOENT), path
-                )
             if item.get("mimeType") != FOLDER_MIME_TYPE:
                 raise NotADirectoryError(
                     errno.ENOTDIR, os.strerror(errno.ENOTDIR), path
@@ -1619,7 +1615,7 @@ class GDriveFileSystem(AbstractFileSystem):
         if base:
             return None
         if root not in _ROOT_ALIASES:
-            metadata = self._get_root_metadata(fresh=fresh)
+            metadata = self._get_root_metadata(path, fresh=fresh)
             if metadata.get("driveId") != root:
                 return metadata
         raise PermissionError(errno.EPERM, "Cannot remove a Drive root", path)
