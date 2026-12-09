@@ -85,10 +85,11 @@ the lookup still returns its answer and skips updating the overwrite cache.
 
 Writing to the path of a known folder raises ``IsADirectoryError``, and to
 the path of a known Google Docs file or shortcut ``PermissionError``. If
-another client has removed, trashed, moved or renamed the known file, the
-write sends the new content to that file and then creates a new file at the
-path. Threads that write one path through the same filesystem instance take
-turns. Other instances and other clients do not wait, so two of them can
+the known file was removed, trashed, moved or renamed, the write checks
+the remaining known targets at the path before creating a file. A moved,
+renamed or trashed file may already have received the new content when
+Drive reports its updated metadata. Threads that write one path through
+the same filesystem instance take turns. Other instances and other clients do not wait, so two of them can
 still create two files with the same name.
 
 Listings
