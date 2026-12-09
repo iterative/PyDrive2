@@ -117,6 +117,9 @@ client moves, trashes, or deletes a folder, call
 The next lookup checks Drive for all folders with that name, including any
 same-name folder that still exists.
 
+For a known named folder, ``info()`` and ``isdir()`` can answer from the
+cached ID without contacting Drive.
+
 Between calls the filesystem keeps folder IDs and the files that writes
 can replace (see `Writing files`_). ``invalidate_cache(path)`` forgets the
 named file and cached files below that path. Other known files can still
