@@ -1857,7 +1857,8 @@ def test_cp_file_of_a_file_onto_its_own_path_changes_nothing(
     assert [r[1] for r in requests] == ["GET"]
 
 
-def test_move_directory_to_implicit_root(mock_drive):
+@pytest.mark.parametrize("alias", ["root", "appDataFolder"])
+def test_move_directory_to_implicit_root(mock_drive, alias):
     moved = folder("dir", "dir-id")
     drive, requests = mock_drive(
         listing(folder("sub", "sub-id")),
@@ -1867,9 +1868,12 @@ def test_move_directory_to_implicit_root(mock_drive):
         response(moved),
         listing(),
     )
-    fs = filesystem(drive)
-    fs.mv("root/sub/dir", "gdrive://")
-    assert not fs.exists("root/sub/dir")
+    fs = filesystem(drive, alias)
+    fs.mv(f"{alias}/sub/dir", "gdrive://" if alias == "root" else alias)
+    assert any(
+        urlsplit(req[0]).path.endswith("/files/" + alias) for req in requests
+    )
+    assert not fs.exists(f"{alias}/sub/dir")
     (update,) = [r for r in requests if r[1] == "PATCH"]
     assert query(update)["addParents"] == ["my-drive"]
     assert query(update)["removeParents"] == ["sub-id"]
