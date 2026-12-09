@@ -3926,6 +3926,13 @@ def test_open_repeats_a_first_read_that_timed_out(mock_drive, mocker):
     assert len(attempts) == 3
 
 
+@pytest.mark.parametrize("size", [-1, -5, None])
+def test_head_with_an_unbounded_size_reads_the_whole_file(mock_drive, size):
+    drive, requests = mock_drive(note_of(b"data"), DOWNLOAD)
+    assert filesystem(drive).head("root/note", size) == b"data"
+    assert "range" not in {name.lower() for name in requests[-1][3]}
+
+
 # The answer ends early, as when the connection drops during the body.
 CUT_ANSWER = ({"status": "200", "content-length": "3"}, b"xy")
 REST = ({"status": "206", "content-range": "bytes 2-2/3"}, b"z")

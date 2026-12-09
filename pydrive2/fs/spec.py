@@ -1590,6 +1590,8 @@ class GDriveFileSystem(AbstractFileSystem):
         return self.root, size
 
     def head(self, path, size=1024):
+        if size is None or size < 0:
+            return self.cat_file(path)
         return self.cat_file(path, 0, size)
 
     def tail(self, path, size=1024):

@@ -1106,7 +1106,7 @@ class CutBody:
 
 @pytest.fixture
 def streamed(service_auth, monkeypatch):
-    """Send this thread's streamed downloads to Drive and record their ranges.
+    """Record the ranges of successful streamed Drive responses.
 
     With cut_after, the first body breaks off after that many bytes, and
     before_resume runs before the second request is sent.
@@ -1122,11 +1122,13 @@ def streamed(service_auth, monkeypatch):
         ranges = []
 
         def record(request, **kwargs):
+            nonlocal before_resume
             media = "alt=media" in request.url
             if media and len(ranges) == 1 and before_resume is not None:
                 before_resume()
+                before_resume = None
             response = send(request, **kwargs)
-            if media:
+            if media and 200 <= response.status_code < 300:
                 if cut_after is not None and not ranges:
                     response.raw = CutBody(response.raw, cut_after)
                 ranges.append(request.headers.get("range"))
