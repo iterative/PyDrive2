@@ -482,6 +482,19 @@ def test_child_list_errors_retain_drive_reason(mock_drive, operation):
     assert caught.value.GetField("reason") == "rateLimitExceeded"
 
 
+def test_refused_export_without_source_mime_type_preserves_drive_error(
+    mock_drive,
+):
+    drive, _ = mock_drive(
+        error_response(403, "fileNotDownloadable"),
+        error_response(400, "conversionUnsupported"),
+        response({"id": "file"}),
+    )
+    with pytest.raises(ApiRequestError) as caught:
+        drive.CreateFile({"id": "file"}).GetContentIOBuffer()
+    assert caught.value.GetField("reason") == "conversionUnsupported"
+
+
 def read_stream(file, tmp_path, **kwargs):
     return b"".join(file.GetContentIOBuffer(**kwargs))
 
@@ -923,6 +936,109 @@ def test_deleting_an_api_attribute_unsets_it(mock_drive):
 def test_api_attribute_can_be_read_from_the_class():
     assert isinstance(GoogleDriveFile.uploaded, ApiAttribute)
     assert isinstance(GoogleAuth.settings, ApiAttribute)
+
+
+@pytest.mark.parametrize(
+    "source,export_type,error_type,hint",
+    [
+        (
+            "application/vnd.google-apps.shortcut",
+            None,
+            FileNotDownloadableError,
+            "Folders and shortcuts",
+        ),
+        (
+            "application/vnd.google-apps.spreadsheet",
+            None,
+            FileNotDownloadableError,
+            r'GetContentString\(mimetype="text/csv"\)',
+        ),
+        (
+            "application/vnd.google-apps.document",
+            "text/csv",
+            FileNotDownloadableError,
+            "as text/csv",
+        ),
+        ("application/pdf", None, ApiRequestError, None),
+    ],
+)
+def test_refused_export_uses_the_source_type_from_drive(
+    mock_drive, source, export_type, error_type, hint
+):
+    drive, requests = mock_drive(
+        error_response(403, "fileNotDownloadable"),
+        error_response(400, "conversionUnsupported"),
+        response({"mimeType": source}),
+    )
+    with pytest.raises(error_type, match=hint) as error:
+        drive.CreateFile({"id": "file"}).GetContentIOBuffer(
+            mimetype=export_type
+        )
+    assert len(requests) == 3
+    if error_type is ApiRequestError:
+        assert error.value.GetField("reason") == "fileNotDownloadable"
+    if export_type == "text/csv":
+        assert "GetContentString" not in str(error.value)
+
+
+@pytest.mark.parametrize("reason", ["cannotExportFile", "fileNotExportable"])
+@pytest.mark.parametrize("known", [True, False])
+def test_refused_workspace_export_preserves_reason(mock_drive, reason, known):
+    mime = {"mimeType": "application/vnd.google-apps.document"}
+    refusal = error_response(403, reason)
+    replies = (
+        [refusal]
+        if known
+        else [
+            error_response(403, "fileNotDownloadable"),
+            refusal,
+            response(mime),
+        ]
+    )
+    drive, requests = mock_drive(*replies)
+    file = drive.CreateFile({"id": "doc", **(mime if known else {})})
+    with pytest.raises(FileNotDownloadableError) as exc:
+        file.GetContentIOBuffer()
+    assert exc.value.__cause__.GetField("reason") == reason
+    assert len(requests) == len(replies)
+
+
+@pytest.mark.parametrize("kind", ["folder", "shortcut"])
+def test_refused_id_only_read_preserves_lazy_metadata(mock_drive, kind):
+    drive, requests = mock_drive(
+        error_response(403, "fileNotDownloadable"),
+        error_response(403, "fileNotExportable"),
+        response({"mimeType": f"application/vnd.google-apps.{kind}"}),
+        response({"id": "file", "name": "example"}),
+    )
+    file = drive.CreateFile({"id": "file", "resourceKey": "key"})
+    with pytest.raises(
+        FileNotDownloadableError, match="Folders and shortcuts"
+    ):
+        file.GetContentIOBuffer()
+    assert not file.uploaded
+    assert file["name"] == "example"
+    assert query(requests[2])["fields"] == ["mimeType"]
+    assert requests[2][3]["X-Goog-Drive-Resource-Keys"] == "file/key"
+    assert query(requests[3])["fields"] == [DEFAULT_FILE_FIELDS]
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_refused_binary_preserves_the_original_download_error(
+    mock_drive, known
+):
+    metadata = {"mimeType": "application/pdf"}
+    responses = [error_response(403, "fileNotDownloadable")]
+    if not known:
+        responses.extend(
+            [error_response(403, "fileNotExportable"), response(metadata)]
+        )
+    drive, requests = mock_drive(*responses)
+    file = drive.CreateFile({"id": "file", **(metadata if known else {})})
+    with pytest.raises(ApiRequestError) as exc:
+        file.GetContentIOBuffer()
+    assert exc.value.GetField("reason") == "fileNotDownloadable"
+    assert len(requests) == len(responses)
 
 
 def test_set_unknown_attribute_after_listing_raises_attribute_error(
