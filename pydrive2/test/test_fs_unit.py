@@ -4199,7 +4199,6 @@ def test_get_after_a_google_doc_writes_docx_under_the_local_name(
 ):
     drive, requests = mock_drive(
         listing(GOOGLE_DOC),
-        response(GOOGLE_DOC),
         listing(GOOGLE_DOC),
         ({"status": "200"}, b"PK"),
     )
