@@ -341,6 +341,11 @@ account has access.</p>
 a rate limit. Every request is also repeated, up to three times, after a
 timeout or a lost connection. A download, or a read from a file opened with
 <code class="docutils literal notranslate"><span class="pre">open()</span></code>, resumes at the chunk that failed.</p>
+<p>Drive can return HTTP 409 with reason <code class="docutils literal notranslate"><span class="pre">conflict</span></code> when a file is
+permanently deleted just after a write. The filesystem retries the delete
+immediately on the same Drive ID, up to twice. If all three attempts
+return that conflict, the caller receives the third error. Moving a file
+to the trash returns the first conflict.</p>
 <p>A write may have reached Drive before the connection failed, so the
 filesystem makes it safe to send again:</p>
 <ul class="simple">
@@ -560,7 +565,7 @@ about and manipulating files, refer to fsspec docs on
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=f2cd9352"></script>
+</div><script src="../_static/documentation_options.js?v=677c2fa4"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>
