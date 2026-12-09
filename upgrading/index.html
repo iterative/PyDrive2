@@ -364,6 +364,21 @@ request, like every other call. It used to let
 <p>See <a class="reference internal" href="../filemanagement/"><span class="doc">File management made easy</span></a> for a Workspace import example and Google’s
 <a class="reference external" href="https://developers.google.com/workspace/drive/api/guides/v2-to-v3-reference">Drive v2 to v3 reference</a> for the full API mapping.</p>
 </section>
+<section id="file-objects">
+<h2>File objects<a class="headerlink" href="#file-objects" title="Link to this heading">¶</a></h2>
+<p>A <a class="reference internal" href="../pydrive2/#pydrive2.files.GoogleDriveFile" title="pydrive2.files.GoogleDriveFile"><code class="xref py py-class docutils literal notranslate"><span class="pre">GoogleDriveFile</span></code></a> no longer accepts attributes of
+your own: <code class="docutils literal notranslate"><span class="pre">file.note</span> <span class="pre">=</span> <span class="pre">&quot;x&quot;</span></code> raises <code class="docutils literal notranslate"><span class="pre">AttributeError</span></code>. This keeps each
+listed file about 30% smaller. Keep such values in a dictionary keyed by the
+file ID. Metadata fields such as <code class="docutils literal notranslate"><span class="pre">file[&quot;name&quot;]</span></code> work as before.</p>
+<p><code class="docutils literal notranslate"><span class="pre">GoogleDriveFile</span></code> no longer inherits from <code class="docutils literal notranslate"><span class="pre">ApiAttributeMixin</span></code>. Code that
+accessed its internal <code class="docutils literal notranslate"><span class="pre">attr</span></code> or <code class="docutils literal notranslate"><span class="pre">dirty</span></code> dictionaries should use file
+attributes and metadata directly.</p>
+<p>PyDrive2 2.0 cannot load <code class="docutils literal notranslate"><span class="pre">GoogleDriveFile</span></code> objects pickled by 1.x.
+If you cached a listing this way, rebuild it in 2.0. To reopen individual
+files already on Drive, save their IDs under 1.x and use
+<code class="docutils literal notranslate"><span class="pre">drive.CreateFile({&quot;id&quot;:</span> <span class="pre">file_id})</span></code> in 2.0. Before upgrading, upload or
+save any pending metadata edits and local-only content separately.</p>
+</section>
 <section id="removed-names">
 <h2>Removed names<a class="headerlink" href="#removed-names" title="Link to this heading">¶</a></h2>
 <p>The <code class="docutils literal notranslate"><span class="pre">pydrive2.files.LoadMetadata</span></code> decorator is removed. A subclass that
@@ -439,6 +454,7 @@ other fsspec filesystems do. Pass <code class="docutils literal notranslate"><sp
 <li><a class="reference internal" href="#credentials">Credentials</a></li>
 <li><a class="reference internal" href="#filesystem-directories">Filesystem directories</a></li>
 <li><a class="reference internal" href="#drive-api-fields-and-requests">Drive API fields and requests</a></li>
+<li><a class="reference internal" href="#file-objects">File objects</a></li>
 <li><a class="reference internal" href="#removed-names">Removed names</a></li>
 </ul>
 </li>
@@ -451,7 +467,7 @@ other fsspec filesystems do. Pass <code class="docutils literal notranslate"><sp
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=d6b9f419"></script>
+</div><script src="../_static/documentation_options.js?v=f2cd9352"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>

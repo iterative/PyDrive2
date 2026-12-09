@@ -266,6 +266,10 @@ next page token automatically so field selection preserves pagination.</p>
 </div>
 <p>To update a returned file, include <code class="docutils literal notranslate"><span class="pre">id</span></code> in any custom field mask, such as
 <code class="docutils literal notranslate"><span class="pre">files(id,name)</span></code>. The default listing already includes the ID.</p>
+<p><code class="docutils literal notranslate"><span class="pre">GetList()</span></code> keeps every returned file in memory, about 1.4 KB each with the
+default fields, so 100,000 files take about 140 MB. For a large folder,
+iterate page by page as shown below, or request fewer fields. The
+<a class="reference internal" href="../fsspec/"><span class="doc">fsspec filesystem</span></a> does not keep these objects.</p>
 </section>
 <section id="paginate-and-iterate-through-files">
 <h2>Paginate and iterate through files<a class="headerlink" href="#paginate-and-iterate-through-files" title="Link to this heading">¶</a></h2>
@@ -350,7 +354,7 @@ contains up to ten files.</p>
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=d6b9f419"></script>
+</div><script src="../_static/documentation_options.js?v=f2cd9352"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>

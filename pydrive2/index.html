@@ -288,6 +288,11 @@ Provides changed metadata elements to efficiently update api resources.</p>
 <dd><p>A data descriptor that sets and returns values.</p>
 </dd></dl>
 
+<dl class="py attribute">
+<dt class="sig sig-object py" id="pydrive2.apiattr.ApiResource.metadata">
+<span class="sig-name descname"><span class="pre">metadata</span></span><a class="headerlink" href="#pydrive2.apiattr.ApiResource.metadata" title="Link to this definition">¶</a></dt>
+<dd></dd></dl>
+
 </dd></dl>
 
 <dl class="py class">
@@ -319,8 +324,7 @@ update ‘pageToken’.</p>
 <dl class="py attribute">
 <dt class="sig sig-object py" id="pydrive2.apiattr.ApiResourceList.metadata">
 <span class="sig-name descname"><span class="pre">metadata</span></span><a class="headerlink" href="#pydrive2.apiattr.ApiResourceList.metadata" title="Link to this definition">¶</a></dt>
-<dd><p>A data descriptor that sets and returns values.</p>
-</dd></dl>
+<dd></dd></dl>
 
 </dd></dl>
 
@@ -750,7 +754,7 @@ this instance.</p>
 <dl class="py class">
 <dt class="sig sig-object py" id="pydrive2.files.GoogleDriveFile">
 <span class="property"><span class="k"><span class="pre">class</span></span><span class="w"> </span></span><span class="sig-prename descclassname"><span class="pre">pydrive2.files.</span></span><span class="sig-name descname"><span class="pre">GoogleDriveFile</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">auth</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">metadata</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">uploaded</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">False</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#pydrive2.files.GoogleDriveFile" title="Link to this definition">¶</a></dt>
-<dd><p>Bases: <a class="reference internal" href="#pydrive2.apiattr.ApiAttributeMixin" title="pydrive2.apiattr.ApiAttributeMixin"><code class="xref py py-class docutils literal notranslate"><span class="pre">ApiAttributeMixin</span></code></a>, <a class="reference internal" href="#pydrive2.apiattr.ApiResource" title="pydrive2.apiattr.ApiResource"><code class="xref py py-class docutils literal notranslate"><span class="pre">ApiResource</span></code></a></p>
+<dd><p>Bases: <a class="reference internal" href="#pydrive2.apiattr.ApiResource" title="pydrive2.apiattr.ApiResource"><code class="xref py py-class docutils literal notranslate"><span class="pre">ApiResource</span></code></a></p>
 <p>Google Drive File instance.</p>
 <p>Inherits ApiResource which inherits dict.
 Can access and modify metadata like dictionary.</p>
@@ -996,21 +1000,37 @@ set (means that we are uploading this file for the first time).</p>
 metadata and pass the source MIME type as media_mime_type.</p>
 </dd></dl>
 
+<dl class="py attribute">
+<dt class="sig sig-object py" id="pydrive2.files.GoogleDriveFile.auth">
+<span class="sig-name descname"><span class="pre">auth</span></span><a class="headerlink" href="#pydrive2.files.GoogleDriveFile.auth" title="Link to this definition">¶</a></dt>
+<dd><p>An API attribute kept in the state a file’s shallow copies share.</p>
+</dd></dl>
+
 <dl class="py property">
 <dt class="sig sig-object py" id="pydrive2.files.GoogleDriveFile.content">
 <span class="property"><span class="k"><span class="pre">property</span></span><span class="w"> </span></span><span class="sig-name descname"><span class="pre">content</span></span><a class="headerlink" href="#pydrive2.files.GoogleDriveFile.content" title="Link to this definition">¶</a></dt>
 <dd></dd></dl>
 
 <dl class="py attribute">
+<dt class="sig sig-object py" id="pydrive2.files.GoogleDriveFile.has_bom">
+<span class="sig-name descname"><span class="pre">has_bom</span></span><a class="headerlink" href="#pydrive2.files.GoogleDriveFile.has_bom" title="Link to this definition">¶</a></dt>
+<dd></dd></dl>
+
+<dl class="py attribute">
+<dt class="sig sig-object py" id="pydrive2.files.GoogleDriveFile.http">
+<span class="sig-name descname"><span class="pre">http</span></span><a class="headerlink" href="#pydrive2.files.GoogleDriveFile.http" title="Link to this definition">¶</a></dt>
+<dd></dd></dl>
+
+<dl class="py attribute">
 <dt class="sig sig-object py" id="pydrive2.files.GoogleDriveFile.metadata">
 <span class="sig-name descname"><span class="pre">metadata</span></span><a class="headerlink" href="#pydrive2.files.GoogleDriveFile.metadata" title="Link to this definition">¶</a></dt>
-<dd><p>A data descriptor that sets and returns values.</p>
+<dd><p>An API attribute kept in the state a file’s shallow copies share.</p>
 </dd></dl>
 
 <dl class="py attribute">
 <dt class="sig sig-object py" id="pydrive2.files.GoogleDriveFile.uploaded">
 <span class="sig-name descname"><span class="pre">uploaded</span></span><a class="headerlink" href="#pydrive2.files.GoogleDriveFile.uploaded" title="Link to this definition">¶</a></dt>
-<dd><p>A data descriptor that sets and returns values.</p>
+<dd><p>An API attribute kept in the state a file’s shallow copies share.</p>
 </dd></dl>
 
 </dd></dl>
@@ -1020,6 +1040,11 @@ metadata and pass the source MIME type as media_mime_type.</p>
 <span class="property"><span class="k"><span class="pre">class</span></span><span class="w"> </span></span><span class="sig-prename descclassname"><span class="pre">pydrive2.files.</span></span><span class="sig-name descname"><span class="pre">GoogleDriveFileList</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">auth</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">param</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#pydrive2.files.GoogleDriveFileList" title="Link to this definition">¶</a></dt>
 <dd><p>Bases: <code class="xref py py-class docutils literal notranslate"><span class="pre">_FileMetadataPages</span></code></p>
 <p>GoogleDriveFile objects returned by Drive’s files.list API.</p>
+<dl class="py attribute">
+<dt class="sig sig-object py" id="pydrive2.files.GoogleDriveFileList.metadata">
+<span class="sig-name descname"><span class="pre">metadata</span></span><a class="headerlink" href="#pydrive2.files.GoogleDriveFileList.metadata" title="Link to this definition">¶</a></dt>
+<dd></dd></dl>
+
 </dd></dl>
 
 <dl class="py class">
@@ -1197,6 +1222,7 @@ waits without a limit. A google_auth passed in keeps its own.</p></li>
 <li><a class="reference internal" href="#pydrive2.apiattr.ApiResource.GetChanges"><code class="docutils literal notranslate"><span class="pre">ApiResource.GetChanges()</span></code></a></li>
 <li><a class="reference internal" href="#pydrive2.apiattr.ApiResource.UpdateMetadata"><code class="docutils literal notranslate"><span class="pre">ApiResource.UpdateMetadata()</span></code></a></li>
 <li><a class="reference internal" href="#pydrive2.apiattr.ApiResource.auth"><code class="docutils literal notranslate"><span class="pre">ApiResource.auth</span></code></a></li>
+<li><a class="reference internal" href="#pydrive2.apiattr.ApiResource.metadata"><code class="docutils literal notranslate"><span class="pre">ApiResource.metadata</span></code></a></li>
 </ul>
 </li>
 <li><a class="reference internal" href="#pydrive2.apiattr.ApiResourceList"><code class="docutils literal notranslate"><span class="pre">ApiResourceList</span></code></a><ul>
@@ -1280,12 +1306,18 @@ waits without a limit. A google_auth passed in keeps its own.</p></li>
 <li><a class="reference internal" href="#pydrive2.files.GoogleDriveFile.UnTrash"><code class="docutils literal notranslate"><span class="pre">GoogleDriveFile.UnTrash()</span></code></a></li>
 <li><a class="reference internal" href="#pydrive2.files.GoogleDriveFile.UpdateMetadata"><code class="docutils literal notranslate"><span class="pre">GoogleDriveFile.UpdateMetadata()</span></code></a></li>
 <li><a class="reference internal" href="#pydrive2.files.GoogleDriveFile.Upload"><code class="docutils literal notranslate"><span class="pre">GoogleDriveFile.Upload()</span></code></a></li>
+<li><a class="reference internal" href="#pydrive2.files.GoogleDriveFile.auth"><code class="docutils literal notranslate"><span class="pre">GoogleDriveFile.auth</span></code></a></li>
 <li><a class="reference internal" href="#pydrive2.files.GoogleDriveFile.content"><code class="docutils literal notranslate"><span class="pre">GoogleDriveFile.content</span></code></a></li>
+<li><a class="reference internal" href="#pydrive2.files.GoogleDriveFile.has_bom"><code class="docutils literal notranslate"><span class="pre">GoogleDriveFile.has_bom</span></code></a></li>
+<li><a class="reference internal" href="#pydrive2.files.GoogleDriveFile.http"><code class="docutils literal notranslate"><span class="pre">GoogleDriveFile.http</span></code></a></li>
 <li><a class="reference internal" href="#pydrive2.files.GoogleDriveFile.metadata"><code class="docutils literal notranslate"><span class="pre">GoogleDriveFile.metadata</span></code></a></li>
 <li><a class="reference internal" href="#pydrive2.files.GoogleDriveFile.uploaded"><code class="docutils literal notranslate"><span class="pre">GoogleDriveFile.uploaded</span></code></a></li>
 </ul>
 </li>
-<li><a class="reference internal" href="#pydrive2.files.GoogleDriveFileList"><code class="docutils literal notranslate"><span class="pre">GoogleDriveFileList</span></code></a></li>
+<li><a class="reference internal" href="#pydrive2.files.GoogleDriveFileList"><code class="docutils literal notranslate"><span class="pre">GoogleDriveFileList</span></code></a><ul>
+<li><a class="reference internal" href="#pydrive2.files.GoogleDriveFileList.metadata"><code class="docutils literal notranslate"><span class="pre">GoogleDriveFileList.metadata</span></code></a></li>
+</ul>
+</li>
 <li><a class="reference internal" href="#pydrive2.files.IoBuffer"><code class="docutils literal notranslate"><span class="pre">IoBuffer</span></code></a><ul>
 <li><a class="reference internal" href="#pydrive2.files.IoBuffer.read"><code class="docutils literal notranslate"><span class="pre">IoBuffer.read()</span></code></a></li>
 <li><a class="reference internal" href="#pydrive2.files.IoBuffer.write"><code class="docutils literal notranslate"><span class="pre">IoBuffer.write()</span></code></a></li>
@@ -1322,7 +1354,7 @@ waits without a limit. A google_auth passed in keeps its own.</p></li>
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=d6b9f419"></script>
+</div><script src="../_static/documentation_options.js?v=f2cd9352"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>
