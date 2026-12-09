@@ -3194,25 +3194,21 @@ def test_readinto_releases_destination_on_download_error():
 
 def test_open_uses_requested_download_block_size(mock_drive):
     drive, requests = mock_drive(
-        response({"mimeType": "text/plain"}),
         ({"status": "206", "content-range": "bytes 0-1/3"}, b"xy"),
         ({"status": "206", "content-range": "bytes 2-2/3"}, b"z"),
     )
     with filesystem(drive, "FileID").open("FileID", block_size=2) as stream:
         assert stream.read() == b"xyz"
-    downloads = requests[1:]
-    assert [r[3]["range"] for r in downloads] == ["bytes=0-1", "bytes=2-3"]
+    assert [r[3]["range"] for r in requests] == ["bytes=0-1", "bytes=2-3"]
 
 
 @pytest.mark.parametrize("block_size", [None, "default"])
 def test_open_uses_default_download_block_size(mock_drive, block_size):
-    drive, requests = mock_drive(
-        response({"mimeType": "text/plain"}), ({"status": "200"}, b"data")
-    )
+    drive, requests = mock_drive(({"status": "200"}, b"data"))
     fs = filesystem(drive, "FileID")
     with fs.open("FileID", block_size=block_size) as stream:
         assert stream.read() == b"data"
-    _, request = requests
+    (request,) = requests
     assert request[3]["range"] == f"bytes=0-{DEFAULT_CHUNK_SIZE - 1}"
 
 
@@ -4266,14 +4262,58 @@ def test_recursive_get_after_a_dangling_shortcut_saves_a_file_of_its_name(
 
 def test_open_after_the_root_is_a_google_doc_exports_docx(mock_drive):
     drive, requests = mock_drive(
+        error_response(403, "fileNotDownloadable"),
         response({"mimeType": GOOGLE_DOC["mimeType"]}),
         ({"status": "200"}, b"PK"),
+        ({"status": "200"}, b"PK"),
     )
-    with filesystem(drive, "doc-ID").open("doc-ID") as stream:
-        assert stream.read() == b"PK"
-    _, export = requests
-    assert urlsplit(export[0]).path.endswith("/files/doc-ID/export")
-    assert query(export)["mimeType"] == [DOCX]
+    fs = filesystem(drive, "doc-ID")
+    for _ in range(2):
+        with fs.open("doc-ID") as stream:
+            assert stream.read() == b"PK"
+    media, metadata, first, second = requests
+    assert query(media)["alt"] == ["media"]
+    assert "mimeType" in query(metadata)["fields"][0]
+    for export in (first, second):
+        assert urlsplit(export[0]).path.endswith("/files/doc-ID/export")
+        assert query(export)["mimeType"] == [DOCX]
+
+
+@pytest.mark.parametrize(
+    ("code", "reason"),
+    [(403, "insufficientFilePermissions"), (400, "fileNotDownloadable")],
+)
+def test_open_by_id_propagates_other_media_errors(mock_drive, code, reason):
+    drive, requests = mock_drive(error_response(code, reason))
+    with pytest.raises(ApiRequestError) as exc:
+        filesystem(drive, "FileID").open("FileID")
+    assert exc.value.GetField("reason") == reason
+    (media,) = requests
+    assert query(media)["alt"] == ["media"]
+
+
+def test_open_by_id_preserves_refusal_for_an_uploaded_file(mock_drive):
+    drive, requests = mock_drive(
+        error_response(403, "fileNotDownloadable"),
+        response({"mimeType": "application/pdf"}),
+    )
+    with pytest.raises(ApiRequestError) as exc:
+        filesystem(drive, "FileID").open("FileID")
+    assert exc.value.GetField("reason") == "fileNotDownloadable"
+    assert [query(r)["alt"] for r in requests] == [["media"], ["json"]]
+
+
+def test_open_by_id_does_not_switch_formats_after_returning_bytes(mock_drive):
+    drive, requests = mock_drive(
+        ({"status": "206", "content-range": "bytes 0-1/4"}, b"ab"),
+        error_response(403, "fileNotDownloadable"),
+    )
+    with filesystem(drive, "FileID").open("FileID", block_size=2) as stream:
+        assert stream.read(2) == b"ab"
+        with pytest.raises(ApiRequestError) as exc:
+            stream.read()
+    assert exc.value.GetField("reason") == "fileNotDownloadable"
+    assert [query(r)["alt"] for r in requests] == [["media"], ["media"]]
 
 
 def test_cat_file_after_the_shortcut_target_is_gone_raises(mock_drive):

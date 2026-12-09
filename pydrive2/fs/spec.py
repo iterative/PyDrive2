@@ -174,7 +174,6 @@ class _Download:
 
     path: str
     item_id: str
-    mime_type: str | None
     export_type: str | None = None
     extension: str = ""
     shortcut: bool = False
@@ -417,14 +416,12 @@ def _download_of(path, item_id, mime_type, target_id=None, target_type=None):
         item_id, mime_type = target_id, target_type
     if mime_type in _EXPORT_FORMATS:
         extension, export_type = _EXPORT_FORMATS[mime_type]
-        return _Download(
-            path, item_id, mime_type, export_type, extension, shortcut
-        )
+        return _Download(path, item_id, export_type, extension, shortcut)
     if mime_type and mime_type.startswith(_GOOGLE_MIME_PREFIX):
         raise FileNotDownloadableError(
             f"Drive has no download for {path} ({mime_type})"
         )
-    return _Download(path, item_id, mime_type, shortcut=shortcut)
+    return _Download(path, item_id, shortcut=shortcut)
 
 
 @dataclass
@@ -1280,14 +1277,6 @@ class GDriveFileSystem(AbstractFileSystem):
             target.get("targetMimeType"),
         )
 
-    def _download_file(self, download):
-        # The known type sends a Google file straight to its export.
-        metadata = {"id": download.item_id}
-        if download.mime_type:
-            metadata["mimeType"] = download.mime_type
-        # it does not create a file on the remote
-        return self.client.CreateFile(metadata)
-
     @contextmanager
     def _download_errors(self, download, discovered):
         try:
@@ -2014,18 +2003,18 @@ class GDriveFileSystem(AbstractFileSystem):
                 call.file_ids.add((saved.st_dev, saved.st_ino))
 
     def _download_stream(self, download, block_size, discovered=None):
-        gdrive_file = self._download_file(download)
+        gdrive_file = self.client.CreateFile({"id": download.item_id})
 
         options = {
             "acknowledge_abuse": self._acknowledge_abuse,
-            "mimetype": download.export_type,
+            "export_type": download.export_type,
         }
         if block_size not in (None, "default") and block_size > 0:
             options["chunksize"] = block_size
 
         # Each chunk is retried by itself, so a failure resumes the download.
         with self._download_errors(download, discovered):
-            stream = _gdrive_retry_repeatable(gdrive_file.GetContentIOBuffer)(
+            stream = _gdrive_retry_repeatable(gdrive_file._OpenContentStream)(
                 **options
             )
 
@@ -2047,7 +2036,28 @@ class GDriveFileSystem(AbstractFileSystem):
             return GDriveBufferedWriter(self, path)
         with _translate_not_found(path):
             # Drive serves a trashed file by its ID, so a read by ID does too.
-            download = self._readable(path, allow_trashed=True)
+            root, base = self._split_mounted_path(path)
+            if (
+                base
+                or root in _ROOT_ALIASES
+                or self._root_metadata.get("mimeType")
+            ):
+                download = self._readable(path, allow_trashed=True)
+            else:
+                # An uploaded file needs only the media request. A refused
+                # first chunk lets us look up the export or shortcut target.
+                try:
+                    _, chunks = self._download_stream(
+                        _Download(path, root), block_size
+                    )
+                except ApiRequestError as exc:
+                    if not exc._is_media_refusal():
+                        raise
+                    download = self._readable(path, allow_trashed=True)
+                    if not download.export_type and not download.shortcut:
+                        raise
+                else:
+                    return IterStream(chunks)
             _, chunks = self._download_stream(download, block_size)
             return IterStream(chunks)
 

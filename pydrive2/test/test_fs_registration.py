@@ -67,13 +67,10 @@ def test_filesystem_factory(mock_drive):
 
 
 def test_open_by_file_id(mock_drive):
-    drive, requests = mock_drive(
-        response({"mimeType": "text/plain"}), ({"status": "200"}, b"contents")
-    )
+    drive, requests = mock_drive(({"status": "200"}, b"contents"))
     with fsspec.open("gdrive://FiLe_ID", google_auth=drive.auth) as stream:
         assert stream.read() == b"contents"
-    metadata, download = requests
-    assert "mimeType" in query(metadata)["fields"][0]
+    (download,) = requests
     assert urlsplit(download[0]).path == "/drive/v3/files/FiLe_ID"
     assert query(download)["alt"] == ["media"]
 

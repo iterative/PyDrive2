@@ -186,6 +186,12 @@ class ApiRequestError(IOError):
         details = self.error.get("errors") or [{}]
         return details[0].get(field, "")
 
+    def _is_media_refusal(self):
+        return (
+            self.error.get("code") == 403
+            and self.GetField("reason") == "fileNotDownloadable"
+        )
+
 
 class FileNotDownloadableError(RuntimeError):
     """Error trying to download file that is not downloadable."""
@@ -494,7 +500,6 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
                 if callback:
                     callback(stream.progress, stream.size)
 
-    @LoadAuth
     def GetContentIOBuffer(
         self,
         mimetype=None,
@@ -523,36 +528,46 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
         :raises: ApiRequestError, FileNotUploadedError
         """
 
-        def open_stream(request, content_type):
-            prefix = self._GetBOM(content_type) if remove_bom else b""
-            return MediaIoReadable(
-                self._WrapRequest(request),
-                encoding=encoding,
-                remove_prefix=prefix,
-                chunksize=chunksize,
-            )
+        source_type = self._SourceMimeType()
+        options = {"encoding": encoding, "chunksize": chunksize}
+        if source_type not in WORKSPACE_EXPORT_TYPES:
+            try:
+                return self._OpenContentStream(
+                    acknowledge_abuse=acknowledge_abuse,
+                    remove_prefix=(
+                        self._GetBOM(mimetype or source_type)
+                        if remove_bom
+                        else b""
+                    ),
+                    **options,
+                )
+            except ApiRequestError as error:
+                if not error._is_media_refusal():
+                    raise
 
+        export_type = mimetype or "text/plain"
+        return self._OpenContentStream(
+            export_type=export_type,
+            remove_prefix=self._GetBOM(export_type) if remove_bom else b"",
+            **options,
+        )
+
+    @LoadAuth
+    def _OpenContentStream(
+        self, export_type=None, *, acknowledge_abuse=False, **reader_options
+    ):
+        """Start one media download or one export, reading its first chunk."""
         file_id = self._FileId()
         files = self.auth.service.files()
-        source_type = self._SourceMimeType()
-        if source_type not in WORKSPACE_EXPORT_TYPES:
+        if export_type is None:
             request = files.get_media(
                 fileId=file_id,
                 acknowledgeAbuse=acknowledge_abuse,
                 supportsAllDrives=True,
             )
-            try:
-                return open_stream(request, mimetype or source_type)
-            except ApiRequestError as error:
-                if (
-                    error.error.get("code") != 403
-                    or error.GetField("reason") != "fileNotDownloadable"
-                ):
-                    raise
-
-        export_type = mimetype or "text/plain"
-        request = files.export_media(fileId=file_id, mimeType=export_type)
-        return open_stream(request, export_type)
+        else:
+            request = files.export_media(fileId=file_id, mimeType=export_type)
+        return MediaIoReadable(self._WrapRequest(request), **reader_options)
 
     @LoadAuth
     def FetchMetadata(self, fields=None, fetch_all=False):

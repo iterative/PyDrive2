@@ -1024,8 +1024,16 @@ def test_recursive_get_after_google_files_writes_office_files_and_skips_the_rest
     ]
 
 
-def test_cat_file_after_a_google_doc_returns_docx_bytes(fs, workspace_files):
-    assert fs.cat_file(f"root/{workspace_files}")[:2] == b"PK"
+def test_google_doc_opens_as_docx_by_path_and_by_id(
+    fs, workspace_files, service_auth
+):
+    path = f"root/{workspace_files}"
+    assert fs.cat_file(path)[:2] == b"PK"
+    for name in (path, path + "-link"):
+        item_id = fs._get_item_id(name)
+        mounted = GDriveFileSystem(item_id, service_auth)
+        with mounted.open(item_id) as stream:
+            assert stream.read(2) == b"PK"
 
 
 @pytest.mark.parametrize("name", ["form", "folder-link"])

@@ -160,9 +160,12 @@ Trashed items
 
 Drive queries for directory entries exclude trashed items. For a bare file
 ID, ``exists()`` returns false and ``info()`` raises ``FileNotFoundError``
-when the item is in the trash. Opening by ID reads the item's type once,
-then requests the content. Drive can still serve a trashed file this way
-if the account has access.
+when the item is in the trash. Drive can still serve a trashed file
+opened by ID if the account has access. When the type is unknown,
+``open()`` requests the content directly. If Drive returns
+``fileNotDownloadable``, PyDrive2 looks up the type to select the export
+format or follow a file shortcut. Opening a known Doc by ID goes straight
+to its export.
 
 Failed requests
 ---------------
