@@ -37,6 +37,11 @@ next page token automatically so field selection preserves pagination.
 To update a returned file, include ``id`` in any custom field mask, such as
 ``files(id,name)``. The default listing already includes the ID.
 
+``GetList()`` keeps every returned file in memory, about 1.4 KB each with the
+default fields, so 100,000 files take about 140 MB. For a large folder,
+iterate page by page as shown below, or request fewer fields. The
+:doc:`fsspec filesystem <fsspec>` does not keep these objects.
+
 Paginate and iterate through files
 ----------------------------------
 

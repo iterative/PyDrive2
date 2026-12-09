@@ -151,6 +151,24 @@ request, like every other call. It used to let
 See :doc:`filemanagement` for a Workspace import example and Google's
 `Drive v2 to v3 reference`_ for the full API mapping.
 
+File objects
+------------
+
+A :class:`~pydrive2.files.GoogleDriveFile` no longer accepts attributes of
+your own: ``file.note = "x"`` raises ``AttributeError``. This keeps each
+listed file about 30% smaller. Keep such values in a dictionary keyed by the
+file ID. Metadata fields such as ``file["name"]`` work as before.
+
+``GoogleDriveFile`` no longer inherits from ``ApiAttributeMixin``. Code that
+accessed its internal ``attr`` or ``dirty`` dictionaries should use file
+attributes and metadata directly.
+
+PyDrive2 2.0 cannot load ``GoogleDriveFile`` objects pickled by 1.x.
+If you cached a listing this way, rebuild it in 2.0. To reopen individual
+files already on Drive, save their IDs under 1.x and use
+``drive.CreateFile({"id": file_id})`` in 2.0. Before upgrading, upload or
+save any pending metadata edits and local-only content separately.
+
 Removed names
 -------------
 
