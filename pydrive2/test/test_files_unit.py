@@ -193,9 +193,10 @@ def test_move_fetches_current_parent_after_projected_update(mock_drive):
 
 
 @pytest.mark.parametrize("alias", ["root", "appDataFolder"])
-def test_move_to_existing_root_by_alias(mock_drive, alias):
+@pytest.mark.parametrize("previous", [["canonical-root"], []])
+def test_move_to_existing_root_by_alias(mock_drive, alias, previous):
     drive, requests = mock_drive(
-        response({"parents": ["canonical-root"]}),
+        response({"parents": previous}),
         response({"id": "canonical-root"}),
         response({}),
     )
@@ -204,7 +205,10 @@ def test_move_to_existing_root_by_alias(mock_drive, alias):
     fetch, root, update = requests
     assert query(fetch)["fields"] == ["parents"]
     assert urlsplit(root[0]).path.endswith("/files/" + alias)
-    assert not {"addParents", "removeParents"}.intersection(query(update))
+    assert "removeParents" not in query(update)
+    assert query(update).get("addParents") == (
+        None if previous else ["canonical-root"]
+    )
 
 
 @pytest.mark.parametrize(

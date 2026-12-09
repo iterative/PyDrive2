@@ -316,20 +316,15 @@ def test_rm(fs, remote_dir):
 
 
 @pytest.fixture(scope="session")
-def app_data_auth():
-    """A service account login whose scopes cover the app data folder."""
-    auth = GoogleAuth(
-        settings={
-            "client_config_backend": "service",
-            "service_config": {
-                "client_json": os.environ[GDRIVE_USER_CREDENTIALS_DATA]
-            },
-            "oauth_scope": [
-                "https://www.googleapis.com/auth/drive",
-                "https://www.googleapis.com/auth/drive.appdata",
-            ],
-        }
+def app_data_auth(tmp_path_factory):
+    settings = auth_test_settings(
+        "default.yaml", tmp_path_factory.mktemp("app_data_settings")
     )
+    settings["oauth_scope"] = [
+        "https://www.googleapis.com/auth/drive",
+        "https://www.googleapis.com/auth/drive.appdata",
+    ]
+    auth = GoogleAuth(settings=settings)
     auth.ServiceAuth()
     if os.environ.get("GITHUB_ACTIONS") == "true":
         remove_old_app_data_items(GoogleDrive(auth))

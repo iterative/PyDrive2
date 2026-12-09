@@ -738,8 +738,7 @@ class GoogleDriveFile(ApiResource):
             )
             previous = self._Execute(request).get("parents", [])
         if (
-            previous
-            and parents
+            parents
             and parents[0] in {"root", "appDataFolder"}
             and parents[0] not in previous
         ):
