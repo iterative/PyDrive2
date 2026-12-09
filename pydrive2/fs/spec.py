@@ -1454,8 +1454,8 @@ class GDriveFileSystem(AbstractFileSystem):
                     )
             finally:
                 # A copy that a failed removal left beside the old file counts too.
-                self._known_files.add(
-                    parent_id, name, item["id"], item.get("mimeType")
+                self._dirs.known_files.add(
+                    parent_id, base, item["id"], item.get("mimeType")
                 )
 
     def _remove_replaced(
