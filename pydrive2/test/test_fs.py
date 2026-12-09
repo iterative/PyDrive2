@@ -6,8 +6,9 @@ import posixpath
 import secrets
 import uuid
 from concurrent import futures
-from io import StringIO
+from io import BytesIO, StringIO
 from urllib.parse import parse_qsl, urlsplit
+from zipfile import ZipFile
 
 import fsspec
 import pytest
@@ -856,7 +857,7 @@ def test_delete_after_drive_did_it_and_the_answer_was_lost_removes_the_file(
 
 @pytest.fixture
 def workspace_files(new_file, run_folder):
-    """A Google Doc and a shortcut to it, by their path below root."""
+    """A Doc, its -link shortcut and a -sheet spreadsheet below the run folder."""
     name = uuid.uuid4().hex
     document = new_file(
         {"name": name, "mimeType": "application/vnd.google-apps.document"}
@@ -871,7 +872,57 @@ def workspace_files(new_file, run_folder):
         }
     )
     pydrive_retry(shortcut.Upload)
+    sheet = new_file(
+        {
+            "name": name + "-sheet",
+            "mimeType": "application/vnd.google-apps.spreadsheet",
+        }
+    )
+    sheet.SetContentString("a,b\n1,2\n")
+    pydrive_retry(sheet.Upload, media_mime_type="text/csv")
     return f"{run_folder['name']}/{name}"
+
+
+@pytest.mark.parametrize(
+    ("suffix", "member"),
+    [
+        ("", "word/document.xml"),
+        ("-link", "word/document.xml"),
+        ("-sheet", "xl/workbook.xml"),
+    ],
+    ids=["doc", "shortcut", "sheet"],
+)
+def test_named_workspace_read_returns_the_office_format(
+    fs, workspace_files, suffix, member
+):
+    data = fs.cat_file(f"root/{workspace_files}{suffix}")
+    with ZipFile(BytesIO(data)) as archive:
+        assert member in archive.namelist()
+
+
+def test_cat_file_of_a_cold_folder_id_raises_is_a_directory(
+    service_auth, run_folder
+):
+    folder_id = run_folder["id"]
+    fs = GDriveFileSystem(folder_id, service_auth, skip_instance_cache=True)
+    with pytest.raises(IsADirectoryError):
+        fs.cat_file(folder_id)
+
+
+def test_du_counts_a_shortcut_as_empty(fs, remote_dir, workspace_files):
+    fs.makedirs(remote_dir + "/sub")
+    fs.pipe_file(remote_dir + "/plain.txt", b"plain")
+    fs.cp_file(f"root/{workspace_files}-link", remote_dir + "/link")
+
+    sizes = {remote_dir + "/link": 0, remote_dir + "/plain.txt": 5}
+    assert fs.du(remote_dir, total=False) == sizes
+    assert fs.du(remote_dir, total=False, withdirs=True) == {
+        remote_dir + "/": 0,
+        remote_dir + "/sub/": 0,
+        **sizes,
+    }
+    assert fs.du(remote_dir) == 5
+    assert fs.du(remote_dir, detail=False) == 5
 
 
 def test_cp_file_copies_a_google_doc_which_drive_gives_its_own_id(

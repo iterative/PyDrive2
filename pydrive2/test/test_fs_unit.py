@@ -12,6 +12,7 @@ import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
 from http.client import IncompleteRead
 from itertools import pairwise
+from pathlib import PurePosixPath
 from threading import Event
 from urllib.parse import urlsplit
 
@@ -24,7 +25,11 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.http import DEFAULT_CHUNK_SIZE
 from httplib2 import Response, ServerNotFoundError
 
-from pydrive2.files import ApiRequestError, FileNotDownloadableError
+from pydrive2.files import (
+    SHORTCUT_MIME_TYPE,
+    ApiRequestError,
+    FileNotDownloadableError,
+)
 from pydrive2.fs import GDriveFileSystem
 from pydrive2.fs.spec import FOLDER_MIME_TYPE
 from pydrive2.fs.utils import IterStream
@@ -444,6 +449,31 @@ def live_heap_bytes():
     finally:
         if not tracing:
             tracemalloc.stop()
+
+
+@pytest.mark.parametrize("total", [False, True])
+@pytest.mark.parametrize("withdirs", [False, True])
+@pytest.mark.parametrize("detail", [False, True])
+def test_du_counts_files_and_distinguishes_same_name_directories(
+    mock_drive, total, withdirs, detail
+):
+    file = {"id": "A", "name": "x", "mimeType": "text/plain", "size": "7"}
+    link = {"id": "S", "name": "link", "mimeType": SHORTCUT_MIME_TYPE}
+    drive, requests = mock_drive(
+        listing(file, folder("x", "Z")),
+        listing(
+            folder("y", "B"), dict(file, id="C", name="y", size="11"), link
+        ),
+        listing(),
+    )
+    fs = filesystem(drive)
+    result = fs.du("root/x", total=total, withdirs=withdirs, detail=detail)
+    sizes = {"root/x": 7, "root/x/y": 11, "root/x/link": 0}
+    if withdirs:
+        sizes.update({"root/x/": 0, "root/x/y/": 0})
+    assert result == (sum(sizes.values()) if total else sizes)
+    assert len(requests) == 3
+    assert all("q" in query(request) for request in requests)
 
 
 @pytest.mark.parametrize("operation", ["ls", "find"])
@@ -2578,6 +2608,14 @@ def test_newer_listing_determines_which_id_a_warm_read_uses(
         first, second = (
             (older, newer) if older_finishes_first else (newer, older)
         )
+
+        def check(result):
+            if result is older:
+                with pytest.raises(IsADirectoryError):
+                    result[1].result(timeout=5)
+            else:
+                assert result[1].result(timeout=5) == b"x"
+
         try:
             first[0].set()
             first[1].exception(timeout=5)
@@ -4593,8 +4631,10 @@ def test_recursive_get_below_shortcut_reads_both_same_name_folders(
         listing(folder_link("portal", "A")),
         response({"mimeType": FOLDER_MIME_TYPE}),
         listing(shadow, folder("sub", "B"), folder("sub", "C")),
-        listing(dict(NOTE, id="c", name="right")),
-        listing(dict(NOTE, id="b", name="left")),
+        listing(
+            dict(NOTE, id="c", name="right", parents=["C"]),
+            dict(NOTE, id="b", name="left", parents=["B"]),
+        ),
         DOWNLOAD,
         DOWNLOAD,
     )
@@ -4620,3 +4660,186 @@ def test_binary_download_skips_a_symlink_to_an_output_from_this_call(
     assert alias.is_symlink()
     assert len(requests) == 3
     assert "another item was saved" in caplog.text
+
+
+def test_cat_file_of_a_named_folder_stops_after_the_lookup(mock_drive):
+    drive, requests = mock_drive(listing(folder("dir", "D")))
+    with pytest.raises(IsADirectoryError):
+        filesystem(drive).cat_file("root/dir")
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize("root", ["root", "appDataFolder"])
+def test_open_root_alias_is_a_directory_without_requests(mock_drive, root):
+    drive, requests = mock_drive()
+    with pytest.raises(IsADirectoryError):
+        filesystem(drive, root).open(root)
+    assert not requests
+
+
+@pytest.mark.parametrize("operation", ["cat_file", "get_file"])
+@pytest.mark.parametrize("kind", ["shortcut", "document", "spreadsheet"])
+def test_named_read_uses_the_listed_mime_type(
+    mock_drive, tmp_path, operation, kind
+):
+    item = {
+        "id": "I",
+        "name": "item",
+        "mimeType": f"application/vnd.google-apps.{kind}",
+    }
+    responses = [listing(item)]
+    if kind == "document":
+        responses.append(DOWNLOAD)
+    elif kind == "spreadsheet":
+        responses.append(error_response(400, "conversionUnsupported"))
+    drive, requests = mock_drive(*responses)
+    fs = filesystem(drive)
+    dest = tmp_path / "new" / "out"
+    args = ("root/item", dest) if operation == "get_file" else ("root/item",)
+    if kind == "document":
+        result = getattr(fs, operation)(*args)
+        assert (
+            dest.read_bytes() if operation == "get_file" else result
+        ) == b"data"
+    else:
+        with pytest.raises(FileNotDownloadableError):
+            getattr(fs, operation)(*args)
+        assert not dest.parent.exists()
+    assert len(requests) == len(responses)
+    if kind != "shortcut":
+        assert urlsplit(requests[-1][0]).path.endswith("/I/export")
+
+
+@pytest.mark.parametrize("trashed", [False, True])
+@pytest.mark.parametrize("mount", ["D", "D/sub"])
+def test_cold_bare_folder_read_checks_the_root(mock_drive, trashed, mount):
+    root = dict(folder("folder", "D"), trashed=trashed)
+    replies = (
+        error_response(403, "fileNotDownloadable"),
+        response(root),
+    )
+    drive, requests = mock_drive(*replies, *replies)
+    fs = filesystem(drive, mount)
+    error = FileNotFoundError if trashed else IsADirectoryError
+    for attempt in (1, 2):
+        with pytest.raises(error) as cold:
+            fs.cat_file("D/")
+        assert cold.value.filename == "D"
+        if not trashed:
+            with pytest.raises(IsADirectoryError) as warm:
+                fs.open("gdrive://D", "rb")
+            assert warm.value.filename == cold.value.filename
+        assert len(requests) == attempt * len(replies)
+        fs.invalidate_cache()
+
+
+@pytest.mark.parametrize("timeout", [False, True], ids=["503", "timeout"])
+def test_cold_metadata_failure_uses_one_retry_budget(
+    mock_drive, mocker, timeout
+):
+    mocker.patch("time.sleep")
+    attempts = 4 if timeout else 16
+    requests, on_request = fail_requests(
+        range(2, 2 + attempts) if timeout else (), TimeoutError("timeout")
+    )
+    drive, _ = mock_drive(
+        error_response(403, "fileNotDownloadable"),
+        *[error_response(503, "backendError")] * attempts,
+        on_request=on_request,
+    )
+    with pytest.raises(TimeoutError if timeout else ApiRequestError) as caught:
+        filesystem(drive, "D").cat_file("D")
+    if not timeout:
+        assert caught.value.GetField("reason") == "backendError"
+        assert caught.value.__cause__.resp.status == 503
+    assert len(requests) == 1 + attempts
+    assert all("mimeType" in query(req)["fields"][0] for req in requests[1:])
+
+
+@pytest.mark.parametrize("kind", ["shortcut", "spreadsheet"])
+def test_bare_workspace_refusals_reuse_root_type(mock_drive, tmp_path, kind):
+    meta = response({"mimeType": f"application/vnd.google-apps.{kind}"})
+    refusal = error_response(403, "fileNotExportable")
+    # Sheets are exported. A broken shortcut needs its target metadata.
+    follow = refusal if kind == "spreadsheet" else response({})
+    drive, requests = mock_drive(
+        error_response(403, "fileNotDownloadable"), meta, follow, follow
+    )
+    fs = filesystem(drive, "I")
+    with pytest.raises(FileNotDownloadableError):
+        fs.cat_file("I")
+    assert len(requests) == 3
+    with pytest.raises(FileNotDownloadableError):
+        fs.cat_file("I")
+    assert len(requests) == 4
+    drive, requests = mock_drive(meta, follow)
+    with pytest.raises(FileNotDownloadableError):
+        filesystem(drive, "I").get_file("I", tmp_path / "new" / "file")
+    assert len(requests) == 2
+    assert not (tmp_path / "new").exists()
+
+
+@pytest.mark.parametrize(
+    "root,path,reply,expected",
+    [
+        (
+            "I",
+            "I",
+            response({"mimeType": "text/plain", "size": "7"}),
+            {"I": 7},
+        ),
+        ("I", "I", response({"mimeType": SHORTCUT_MIME_TYPE}), {"I": 0}),
+        ("root", "root/absent", listing(), {}),
+        ("I", "I", response(dict(folder("dir", "I"), trashed=True)), {}),
+    ],
+)
+@pytest.mark.parametrize("total", [False, True])
+def test_du_of_a_bare_file_or_missing_path(
+    mock_drive, root, path, reply, expected, total
+):
+    drive, requests = mock_drive(reply)
+    result = filesystem(drive, root).du(path, total=total)
+    assert result == (sum(expected.values()) if total else expected)
+    assert len(requests) == 1
+
+
+def test_recursive_get_keeps_all_real_folders_beside_a_folder_shortcut(
+    mock_drive, tmp_path
+):
+    link = dict(folder_link("dup", "missing"), id="0")
+    drive, _ = mock_drive(
+        listing(folder_link("portal", "A")),
+        response({"mimeType": FOLDER_MIME_TYPE}),
+        listing(folder("dup", "B"), folder("dup", "C"), link),
+        listing(
+            dict(NOTE, name="left", parents=["B"]),
+            dict(NOTE, id="R", name="right", parents=["C"]),
+        ),
+        DOWNLOAD,
+        DOWNLOAD,
+    )
+    out = tmp_path / "out"
+    filesystem(drive).get("root/portal", str(out), recursive=True)
+    assert {p.name for p in (out / "dup").iterdir()} == {"left", "right"}
+
+
+def test_recursive_pathlike_source_keeps_its_local_filename(
+    mock_drive, tmp_path
+):
+    drive, _ = mock_drive(*[listing(NOTE)] * 2, DOWNLOAD)
+    out = tmp_path / "out"
+    filesystem(drive).get(PurePosixPath("root/note"), str(out), recursive=True)
+    assert (out / "note").read_bytes() == DOWNLOAD[1]
+
+
+@pytest.mark.parametrize("name", ["", "directory", "new/", "new/.", "new/.."])
+def test_invalid_export_destination_does_not_request_content(
+    mock_drive, tmp_path, name
+):
+    (tmp_path / "directory").mkdir()
+    out = str(tmp_path) + os.sep + name if name else ""
+    drive, requests = mock_drive(listing(GOOGLE_DOC))
+    with pytest.raises(IsADirectoryError if name else FileNotFoundError):
+        filesystem(drive).get_file("root/doc", out)
+    assert len(requests) == 1
+    assert not (tmp_path / "new").exists()
