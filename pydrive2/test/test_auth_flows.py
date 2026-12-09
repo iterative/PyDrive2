@@ -41,7 +41,7 @@ from pydrive2.auth import (
 )
 from pydrive2.drive import GoogleDrive
 from pydrive2.fs import GDriveFileSystem
-from pydrive2.fs.spec import GDriveAuthError, _client_auth
+from pydrive2.fs.spec import GDriveAuthError
 from pydrive2.settings import InvalidConfigError, SettingsError
 from pydrive2.test.test_util import pydrive_retry
 
@@ -1586,8 +1586,13 @@ def test_fsspec_upgrade_uses_new_cache(tmp_path, mocker):
         return_value=Credentials("new-token"),
     )
     for _ in range(2):
-        auth = _client_auth("client", "secret")
-        assert auth.credentials.token == "new-token"
+        fs = GDriveFileSystem(
+            "root",
+            client_id="client",
+            client_secret="secret",
+            skip_instance_cache=True,
+        )
+        assert fs.client.auth.credentials.token == "new-token"
     login.assert_called_once()
     assert (tmp_path / "v2" / "client" / "default.json").is_file()
     for source in (
@@ -1595,7 +1600,13 @@ def test_fsspec_upgrade_uses_new_cache(tmp_path, mocker):
         {"client_json_file_path": str(old_path)},
     ):
         with pytest.raises(GDriveAuthError, match="PyDrive2 1.x") as exc:
-            _client_auth("client", "secret", **source)
+            GDriveFileSystem(
+                "root",
+                client_id="client",
+                client_secret="secret",
+                skip_instance_cache=True,
+                **source,
+            )
         assert isinstance(exc.value.__cause__, InvalidCredentialsError)
     assert old_path.read_text() == legacy
 

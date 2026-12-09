@@ -13,11 +13,10 @@ from pydrive2.drive import GoogleDrive
 from pydrive2.files import FOLDER_MIME_TYPE
 from pydrive2.test.test_util import (
     RUN_FOLDER_PREFIX,
+    auth_test_settings,
     delete_run_folder,
     pydrive_retry,
     remove_old_run_folders,
-    settings_file_path,
-    setup_credentials,
 )
 
 
@@ -50,9 +49,8 @@ class DriveHttpMock(HttpMockSequence):
 
 
 def _service_auth(tmp_path_factory):
-    setup_credentials()
     tmpdir = tmp_path_factory.mktemp("settings")
-    auth = GoogleAuth(settings_file_path("default.yaml", wkdir=tmpdir))
+    auth = GoogleAuth(settings=auth_test_settings("default.yaml", tmpdir))
     auth.ServiceAuth()
     return auth
 

@@ -25,10 +25,11 @@ and that are more than a day old. Keep nothing of your own in such folders.
 
 For the noninteractive suite, set ``GDRIVE_USER_CREDENTIALS_DATA`` to the
 **contents of a service-account JSON key**. Some tests read this variable
-directly. The helpers also write it to ``/tmp/pydrive2/credentials.json``
-and prepare local copies of the settings templates. Run locally in a
-private test environment and remove the generated credential files when
-finished.
+directly. File-based tests write the key and saved tokens under pytest’s
+temporary directory, which pytest can retain for several runs. A file under
+``pydrive2/test/settings/local/`` overrides the matching settings template.
+When set, the environment key takes precedence over the service key path
+in either settings file.
 
 .. code-block:: sh
 

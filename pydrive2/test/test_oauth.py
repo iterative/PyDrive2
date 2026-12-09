@@ -1,7 +1,6 @@
 import json
 import os
 import re
-import time
 
 import pytest
 from google.oauth2.credentials import Credentials
@@ -9,83 +8,75 @@ from google.oauth2.credentials import Credentials
 from pydrive2.auth import AuthenticationError, GoogleAuth
 from pydrive2.test.test_util import (
     GDRIVE_USER_CREDENTIALS_DATA,
-    delete_file,
-    settings_file_path,
-    setup_credentials,
+    auth_test_settings,
 )
 
 
-def setup_module(module):
-    setup_credentials()
-
-
 @pytest.mark.manual
-def test_01_LocalWebserverAuthWithClientConfigFromFile():
-    # Delete old credentials file
-    delete_file("credentials/1.dat")
+def test_01_LocalWebserverAuthWithClientConfigFromFile(tmp_path):
     # Test if authentication works with config read from file
-    ga = GoogleAuth(settings_file_path("test_oauth_test_01.yaml"))
+    ga = GoogleAuth(
+        settings=auth_test_settings("test_oauth_test_01.yaml", tmp_path)
+    )
     ga.LocalWebserverAuth()
     assert not ga.access_token_expired
     # Test if correct credentials file is created
-    CheckCredentialsFile("credentials/1.dat")
-    time.sleep(1)
+    CheckCredentialsFile(ga.settings["save_credentials_file"])
 
 
 @pytest.mark.manual
-def test_02_LocalWebserverAuthWithClientConfigFromSettings():
-    # Delete old credentials file
-    delete_file("credentials/2.dat")
+def test_02_LocalWebserverAuthWithClientConfigFromSettings(tmp_path):
     # Test if authentication works with config read from settings
-    ga = GoogleAuth(settings_file_path("test_oauth_test_02.yaml"))
+    ga = GoogleAuth(
+        settings=auth_test_settings("test_oauth_test_02.yaml", tmp_path)
+    )
     ga.LocalWebserverAuth()
     assert not ga.access_token_expired
     # Test if correct credentials file is created
-    CheckCredentialsFile("credentials/2.dat")
-    time.sleep(1)
+    CheckCredentialsFile(ga.settings["save_credentials_file"])
 
 
 @pytest.mark.manual
-def test_03_LocalWebServerAuthWithNoCredentialsSaving():
-    # Delete old credentials file
-    delete_file("credentials/3.dat")
-    ga = GoogleAuth(settings_file_path("test_oauth_test_03.yaml"))
+def test_03_LocalWebServerAuthWithNoCredentialsSaving(tmp_path):
+    ga = GoogleAuth(
+        settings=auth_test_settings("test_oauth_test_03.yaml", tmp_path)
+    )
     assert not ga.settings["save_credentials"]
     ga.LocalWebserverAuth()
     assert not ga.access_token_expired
-    time.sleep(1)
 
 
 @pytest.mark.manual
-def test_04_CommandLineAuthWithClientConfigFromFile():
-    # Delete old credentials file
-    delete_file("credentials/4.dat")
+def test_04_CommandLineAuthWithClientConfigFromFile(tmp_path):
     # Test if authentication works with config read from file
-    ga = GoogleAuth(settings_file_path("test_oauth_test_04.yaml"))
+    ga = GoogleAuth(
+        settings=auth_test_settings("test_oauth_test_04.yaml", tmp_path)
+    )
     ga.CommandLineAuth()
     assert not ga.access_token_expired
     # Test if correct credentials file is created
-    CheckCredentialsFile("credentials/4.dat")
-    time.sleep(1)
+    CheckCredentialsFile(ga.settings["save_credentials_file"])
 
 
 @pytest.mark.manual
-def test_05_ConfigFromSettingsWithoutOauthScope():
+def test_05_ConfigFromSettingsWithoutOauthScope(tmp_path):
     # Test if authentication works without oauth_scope
-    ga = GoogleAuth(settings_file_path("test_oauth_test_05.yaml"))
+    ga = GoogleAuth(
+        settings=auth_test_settings("test_oauth_test_05.yaml", tmp_path)
+    )
     ga.LocalWebserverAuth()
     assert not ga.access_token_expired
-    time.sleep(1)
 
 
 @pytest.mark.drive
-def test_08_ServiceAuthFromJsonFileNoCredentialsSaving():
+def test_08_ServiceAuthFromJsonFileNoCredentialsSaving(tmp_path):
     # Test that no credentials are saved and API is still functional
     # We are testing that there are no exceptions at least
-    ga = GoogleAuth(settings_file_path("test_oauth_test_08.yaml"))
+    ga = GoogleAuth(
+        settings=auth_test_settings("test_oauth_test_08.yaml", tmp_path)
+    )
     assert not ga.settings["save_credentials"]
     ga.ServiceAuth()
-    time.sleep(1)
 
 
 def test_09_SaveLoadCredentialsUsesDefaultStorage(mocker, tmp_path):
@@ -126,7 +117,6 @@ def test_11_ServiceAuthFromJsonNoCredentialsSaving():
     ga = GoogleAuth(settings=settings)
     assert not ga.settings["save_credentials"]
     ga.ServiceAuth()
-    time.sleep(1)
 
 
 @pytest.mark.drive
@@ -144,7 +134,6 @@ def test_12_ServiceAuthFromJsonDictNoCredentialsSaving():
     ga = GoogleAuth(settings=settings)
     assert not ga.settings["save_credentials"]
     ga.ServiceAuth()
-    time.sleep(1)
 
 
 def test_13_LocalWebServerAuthNonInterativeRaises(monkeypatch):
@@ -167,7 +156,7 @@ def test_13_LocalWebServerAuthNonInterativeRaises(monkeypatch):
         ga.LocalWebserverAuth()
 
 
-def CheckCredentialsFile(credentials, no_file=False):
-    ga = GoogleAuth(settings_file_path("test_oauth_default.yaml"))
+def CheckCredentialsFile(credentials):
+    ga = GoogleAuth(settings_file=None)
     ga.LoadCredentialsFile(credentials)
-    assert ga.access_token_expired == no_file
+    assert not ga.access_token_expired
