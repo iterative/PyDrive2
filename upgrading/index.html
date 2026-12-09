@@ -288,7 +288,8 @@ behaviour. The browser sign-in is not covered.</p>
 Both raise <code class="docutils literal notranslate"><span class="pre">FileExistsError</span></code> if the folder already exists. Use
 <code class="docutils literal notranslate"><span class="pre">fs.makedirs(path,</span> <span class="pre">exist_ok=True)</span></code> when repeating a setup step.</p>
 <p>The <a class="reference internal" href="../fsspec/"><span class="doc">fsspec filesystem</span></a> now caches folders returned by
-<code class="docutils literal notranslate"><span class="pre">ls()</span></code>. Later calls such as <code class="docutils literal notranslate"><span class="pre">exists(&quot;root/data&quot;)</span></code> can reuse those IDs.
+<code class="docutils literal notranslate"><span class="pre">ls()</span></code>. For a known named folder, <code class="docutils literal notranslate"><span class="pre">exists()</span></code>, <code class="docutils literal notranslate"><span class="pre">isdir()</span></code>, and <code class="docutils literal notranslate"><span class="pre">info()</span></code>
+can reuse its ID without sending a Drive request.
 If another client moves or removes a folder, list its parent again or
 call <code class="docutils literal notranslate"><span class="pre">fs.invalidate_cache(&quot;root/data&quot;)</span></code> before checking the old path.</p>
 <p>Filesystem listings and path lookups read Drive metadata pages directly.
@@ -450,7 +451,7 @@ other fsspec filesystems do. Pass <code class="docutils literal notranslate"><sp
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=c78964ed"></script>
+</div><script src="../_static/documentation_options.js?v=34d1093c"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>

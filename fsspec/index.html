@@ -322,7 +322,8 @@ client moves, trashes, or deletes a folder, call
 <code class="docutils literal notranslate"><span class="pre">fs.invalidate_cache(&quot;root/empty&quot;)</span></code> before looking up its old path again.
 The next lookup checks Drive for all folders with that name, including any
 same-name folder that still exists.</p>
-<p>Only folder IDs are cached between calls. Both <code class="docutils literal notranslate"><span class="pre">ls()</span></code> and <code class="docutils literal notranslate"><span class="pre">find()</span></code>
+<p>For a known named folder, <code class="docutils literal notranslate"><span class="pre">info()</span></code> and <code class="docutils literal notranslate"><span class="pre">isdir()</span></code> can answer from the
+cached ID without contacting Drive. Only folder IDs are cached between calls. Both <code class="docutils literal notranslate"><span class="pre">ls()</span></code> and <code class="docutils literal notranslate"><span class="pre">find()</span></code>
 build their results in memory, so larger listings use more memory during
 the call.</p>
 </section>
@@ -559,7 +560,7 @@ about and manipulating files, refer to fsspec docs on
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=c78964ed"></script>
+</div><script src="../_static/documentation_options.js?v=34d1093c"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>

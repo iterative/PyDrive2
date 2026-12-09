@@ -66,7 +66,8 @@ Both raise ``FileExistsError`` if the folder already exists. Use
 ``fs.makedirs(path, exist_ok=True)`` when repeating a setup step.
 
 The :doc:`fsspec filesystem <fsspec>` now caches folders returned by
-``ls()``. Later calls such as ``exists("root/data")`` can reuse those IDs.
+``ls()``. For a known named folder, ``exists()``, ``isdir()``, and ``info()``
+can reuse its ID without sending a Drive request.
 If another client moves or removes a folder, list its parent again or
 call ``fs.invalidate_cache("root/data")`` before checking the old path.
 

@@ -95,7 +95,8 @@ client moves, trashes, or deletes a folder, call
 The next lookup checks Drive for all folders with that name, including any
 same-name folder that still exists.
 
-Only folder IDs are cached between calls. Both ``ls()`` and ``find()``
+For a known named folder, ``info()`` and ``isdir()`` can answer from the
+cached ID without contacting Drive. Only folder IDs are cached between calls. Both ``ls()`` and ``find()``
 build their results in memory, so larger listings use more memory during
 the call.
 
