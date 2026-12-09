@@ -1166,15 +1166,6 @@ WRITTEN_FILE = {"name": "item", "id": "A", "mimeType": "text/plain"}
             ],
             id="copy",
         ),
-        pytest.param(
-            lambda fs: fs.mv("root/item", "root/dest"),
-            [
-                listing(WRITTEN_FILE),
-                response({"parents": ["root"]}),
-                response(WRITTEN_FILE),
-            ],
-            id="move",
-        ),
     ],
 )
 def test_file_written_beside_cached_folder_can_be_read(
@@ -1724,6 +1715,7 @@ def test_move_into_a_folder_that_shares_its_name_with_a_file(mock_drive):
     drive, requests = mock_drive(
         listing(file, dest),
         listing(source),
+        listing(),
         response({"parents": ["root"]}),
         response(source),
     )
@@ -1733,7 +1725,7 @@ def test_move_into_a_folder_that_shares_its_name_with_a_file(mock_drive):
     update = requests[-1]
     assert update[1] == "PATCH"
     assert query(update)["addParents"] == ["Z"]
-    assert len(requests) == 4
+    assert len(requests) == 5
 
 
 def test_mv_after_a_file_at_the_target_renames_the_source_then_trashes_it(
@@ -2266,7 +2258,8 @@ def test_rmdir_by_id_rechecks_cached_children_after_removal(
     assert "q" not in query(requests[-1])
 
 
-def test_rmdir_after_a_delete_404_forgets_the_old_name(mock_drive):
+@pytest.mark.parametrize("trash_only", [True, False])
+def test_rmdir_after_a_delete_404_forgets_the_old_name(mock_drive, trash_only):
     drive, requests = mock_drive(
         listing(folder("old", "D")),
         listing(folder("new", "D")),
@@ -2275,7 +2268,7 @@ def test_rmdir_after_a_delete_404_forgets_the_old_name(mock_drive):
         listing(),
         listing(),
     )
-    fs = filesystem(drive)
+    fs = filesystem(drive, trash_only=trash_only)
     assert fs.exists("root/old")
     with pytest.raises(FileNotFoundError):
         fs.rmdir("root/new")
@@ -2307,17 +2300,97 @@ def test_rmdir_accepts_service_account_scopes_for_the_target_space(
     assert [req[1] for req in requests] == ["GET", "GET", "DELETE"]
 
 
-def test_rmdir_checks_emptiness_again_after_transient_failure(mock_drive):
+@pytest.mark.parametrize(
+    ("code", "reason"), [(503, "backendError"), (409, "conflict")]
+)
+def test_rmdir_checks_emptiness_again_after_transient_failure(
+    mock_drive, code, reason
+):
     drive, requests = mock_drive(
         listing(folder("dir", "D")),
         listing(),
-        error_response(503, "backendError"),
+        error_response(code, reason),
         listing({"id": "new-child"}),
     )
     with pytest.raises(OSError) as error:
         filesystem(drive, trash_only=False).rmdir("root/dir")
     assert error.value.errno == errno.ENOTEMPTY
     assert [r[1] for r in requests] == ["GET", "GET", "DELETE", "GET"]
+
+
+@pytest.mark.parametrize(
+    "last",
+    [response({}), error_response(404, "notFound")],
+    ids=["deleted", "already-gone"],
+)
+def test_permanent_delete_retries_conflicts_on_the_same_id(
+    mock_drive, mocker, last
+):
+    sleep = mocker.patch("time.sleep")
+    conflict = error_response(409, "conflict")
+    drive, requests = mock_drive(listing(TEXT_FILE), conflict, conflict, last)
+    filesystem(drive, trash_only=False).rm_file("root/a.txt")
+    lookup, *deletes = requests
+    assert lookup[1] == "GET"
+    assert [(r[1], urlsplit(r[0]).path) for r in deletes] == [
+        ("DELETE", "/drive/v3/files/A")
+    ] * 3
+    sleep.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("other_errors", "expected_waits"),
+    [
+        ([], []),
+        (
+            [
+                error_response(503, "backendError"),
+                error_response(429, "rateLimitExceeded"),
+            ],
+            [0.5, 0.5 * 1.618],
+        ),
+    ],
+    ids=["conflicts-only", "with-backoff"],
+)
+def test_third_delete_conflict_reaches_the_caller(
+    mock_drive, mocker, other_errors, expected_waits
+):
+    sleep = mocker.patch("time.sleep")
+    conflict = error_response(409, "conflict")
+    failures = [conflict, *other_errors, conflict, conflict]
+    drive, requests = mock_drive(listing(TEXT_FILE), *failures)
+    with pytest.raises(ApiRequestError) as caught:
+        filesystem(drive, trash_only=False).rm_file("root/a.txt")
+    assert caught.value.error["code"] == 409
+    assert caught.value.GetField("reason") == "conflict"
+    assert [r[1] for r in requests] == ["GET"] + ["DELETE"] * len(failures)
+    waits = [call.args[0] for call in sleep.call_args_list]
+    assert waits == expected_waits
+
+
+@pytest.mark.parametrize(
+    ("trash_only", "code", "reason"),
+    [
+        (True, 409, "conflict"),
+        (False, 409, "fileIdInUse"),
+        (False, 400, "badRequest"),
+    ],
+)
+def test_other_delete_errors_return_immediately(
+    mock_drive, mocker, trash_only, code, reason
+):
+    sleep = mocker.patch("time.sleep")
+    drive, requests = mock_drive(
+        listing(TEXT_FILE), error_response(code, reason)
+    )
+    with pytest.raises(ApiRequestError) as caught:
+        filesystem(drive, trash_only=trash_only).rm_file("root/a.txt")
+    assert caught.value.GetField("reason") == reason
+    assert [r[1] for r in requests] == [
+        "GET",
+        "PATCH" if trash_only else "DELETE",
+    ]
+    sleep.assert_not_called()
 
 
 def reporting(http, on_request):
@@ -2838,8 +2911,13 @@ def test_concurrent_removal_during_replacement_cannot_restore_a_sibling(
 @pytest.mark.parametrize("trash_only", [True, False])
 @pytest.mark.parametrize("first_move_visible", [False, True])
 @pytest.mark.parametrize("read_before_write", [False, True])
-def test_write_after_overlapping_moves_updates_the_file_a_fresh_lookup_reads(
-    mock_drive, trash_only, first_move_visible, read_before_write
+@pytest.mark.parametrize("second_operation", ["mv", "cp_file"])
+def test_write_after_overlapping_transfers_updates_the_file_a_fresh_lookup_reads(
+    mock_drive,
+    trash_only,
+    first_move_visible,
+    read_before_write,
+    second_operation,
 ):
     old = {
         "id": "O",
@@ -2872,9 +2950,11 @@ def test_write_after_overlapping_moves_updates_the_file_a_fresh_lookup_reads(
     )
     # The second lookup can see the first rename before its reply arrives.
     visible = [old, delayed] if first_move_visible else [old]
+    lookups = [listing(*visible), listing(dict(fast, name="fast"))]
+    if second_operation == "cp_file":
+        lookups.reverse()
     other, _ = mock_drive(
-        listing(*visible),
-        listing(dict(fast, name="fast")),
+        *lookups,
         response(fast),
         response({}),
     )
@@ -2900,7 +2980,7 @@ def test_write_after_overlapping_moves_updates_the_file_a_fresh_lookup_reads(
         try:
             assert renaming.wait(5)
             threads.http = other.auth.thread_local.http
-            fs.mv("root/dir/fast", dest)
+            getattr(fs, second_operation)("root/dir/fast", dest)
         finally:
             resume.set()
             threads.http = main_http
@@ -4903,3 +4983,84 @@ def test_refused_replacement_keeps_the_known_file(mock_drive):
             fs.pipe_file("root/item", b"new")
         assert error.value.errno == errno.EACCES
     assert [r[1] for r in requests] == ["GET", "PATCH", "PATCH"]
+
+
+def test_stale_write_rechecks_other_known_parents(mock_drive):
+    first = dict(TEXT_FILE, id="A", parents=["P"])
+    second = dict(first, id="B", parents=["Q"])
+    drive, requests = mock_drive(
+        listing(folder("dup", "P"), folder("dup", "Q")),
+        listing(first, second),
+        error_response(404, "notFound"),
+        response(second),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/dup/a.txt")
+    fs.pipe_file("root/dup/a.txt", b"new")
+    assert [
+        urlsplit(r[0]).path.rsplit("/", 1)[1]
+        for r in requests
+        if r[1] == "PATCH"
+    ] == ["A", "B"]
+    assert len(requests) == 4
+
+
+def test_stale_write_refuses_a_surviving_known_folder(mock_drive):
+    drive, requests = mock_drive(
+        listing(TEXT_FILE, folder("a.txt", "Z")),
+        error_response(404, "notFound"),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/a.txt")
+    with pytest.raises(IsADirectoryError):
+        fs.pipe_file("root/a.txt", b"new")
+    assert [r[1] for r in requests] == ["GET", "PATCH"]
+
+
+def test_move_into_folder_uses_the_final_filename(mock_drive):
+    dest = folder("dest", "D")
+    source = dict(WRITTEN_FILE, id="source")
+    old = dict(WRITTEN_FILE, id="old", parents=["D"])
+    drive, requests = mock_drive(
+        listing(dest),
+        listing(source),
+        listing(old),
+        response({"parents": ["root"]}),
+        response(source),
+        response({}),
+    )
+    filesystem(drive).mv("root/item", "root/dest")
+    assert "name='item'" in query(requests[2])["q"][0]
+    assert [
+        urlsplit(r[0]).path.rsplit("/", 1)[-1]
+        for r in requests
+        if r[1] == "PATCH"
+    ] == ["source", "old"]
+
+
+def test_move_to_own_folder_skips_update(mock_drive):
+    drive, requests = mock_drive(listing(WRITTEN_FILE))
+    filesystem(drive).mv("root/item", "root")
+    assert [r[1] for r in requests] == ["GET"]
+
+
+def test_move_into_folder_refuses_child_directory(mock_drive):
+    drive, requests = mock_drive(
+        listing(folder("dest", "D")),
+        listing(WRITTEN_FILE),
+        listing(folder("item", "Z")),
+    )
+    with pytest.raises(IsADirectoryError):
+        filesystem(drive).mv("root/item", "root/dest")
+    assert all(r[1] == "GET" for r in requests)
+
+
+def test_writes_recheck_an_unplaced_parent_only_once(mock_drive):
+    file = dict(WRITTEN_FILE, parents=["Q"])
+    drive, requests = mock_drive(listing(file))
+    fs = filesystem(drive)
+    fs._dirs.known_files.add("Q", "dup/q/item", None, None)
+    for _ in range(2):
+        target, _ = fs._write_target(["Q"], ["Q"], "dup/q", "item")
+        assert target == ("A", "text/plain", "Q")
+    assert sent(requests) == [("GET", "files")]

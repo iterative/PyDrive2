@@ -19,6 +19,7 @@ from pydrive2.test.test_util import (
     create_file,
     delete_file,
     pydrive_retry,
+    upload_in_parts,
 )
 
 pytestmark = pytest.mark.drive
@@ -764,8 +765,8 @@ def test_GFile_Conversion_Lossless_String(new_file, temp_file):
     pydrive_retry(file1.Upload, media_mime_type="text/plain")
 
     # A plain-text Google Docs export includes a UTF-8 BOM.
-    downloaded_string = file1.GetContentString(
-        mimetype="text/plain", remove_bom=True
+    downloaded_string = pydrive_retry(
+        file1.GetContentString, mimetype="text/plain", remove_bom=True
     )
     assert test_string == downloaded_string
 
@@ -1006,3 +1007,22 @@ def test_CopyFileDifferentFolder(service_auth, new_file, temp_file):
         ).GetList()
     )
     assert "copytestfile_copy" in [f["name"] for f in files]
+
+
+def test_update_of_a_large_file_in_several_parts_replaces_every_byte(
+    service_auth, uploaded_file, monkeypatch, tmp_path
+):
+    part = 256 * 1024
+    uploads = upload_in_parts(monkeypatch, part)
+    data = os.urandom(1024 * 1024 + 1)
+    source = tmp_path / "source"
+    source.write_bytes(data)
+
+    drive = GoogleDrive(service_auth)
+    update = drive.CreateFile({"id": uploaded_file["id"]})
+    update.SetContentFile(str(source))
+    pydrive_retry(update.Upload)
+
+    assert {(u.resumable(), u.chunksize()) for u in uploads} == {(True, part)}
+    reader = drive.CreateFile({"id": uploaded_file["id"]})
+    assert b"".join(pydrive_retry(reader.GetContentIOBuffer)) == data

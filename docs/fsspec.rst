@@ -105,15 +105,16 @@ item. This applies in both deletion modes.
   old file's sharing and links do not carry over.
 - ``mv()`` looks the path up even if the target is unknown. It
   moves the source first, so a failed move leaves the target as it was. The
-  moved file keeps its ID. A folder at the path keeps its meaning: the
-  source moves into it.
+  moved file keeps its ID. When moving a file into a folder, the final
+  target is the source filename inside that folder. The same replacement
+  and protection rules apply there.
 
 If several files share the target path, the replacement rules apply to
 the one that reads return. The others stay. Copying or moving a file onto
 itself changes nothing.
 
-Two concurrent moves to the same filename can leave both files at that
-path. If the moves overlap on one filesystem instance, it looks up the
+Concurrent moves, or a move and a copy, to the same filename can leave
+both files at that path. When they overlap on one filesystem instance, it looks up the
 destination before the next write, unless a fresh path lookup has already
 identified the surviving files. The write selects the lowest Drive ID,
 as a read does.
@@ -176,6 +177,12 @@ The filesystem repeats a request that Drive answers with a server error or
 a rate limit. Every request is also repeated, up to three times, after a
 timeout or a lost connection. A download, or a read from a file opened with
 ``open()``, resumes at the chunk that failed.
+
+Drive can return HTTP 409 with reason ``conflict`` when a file is
+permanently deleted just after a write. The filesystem retries the delete
+immediately on the same Drive ID, up to twice. If all three attempts
+return that conflict, the caller receives the third error. Moving a file
+to the trash returns the first conflict.
 
 A write may have reached Drive before the connection failed, so the
 filesystem makes it safe to send again:

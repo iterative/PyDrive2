@@ -20,6 +20,7 @@ class FolderListing:
         self.revision = revision
         self.name = name
         self.generation = generation
+        self.unplaced_generation = None
         self.folders: dict[str, dict[str, list[str]]] = {
             p: {} for p in parents
         }
@@ -367,7 +368,12 @@ class DirectoryCache:
             for parent, names in listing.folders.items()
             if parent == self.root or parent in self.parents
         }
-        if not groups or not self._relink(groups, listing.revision):
+        if not groups:
+            # Parent IDs still identify files even without a rooted directory edge.
+            listing.unplaced_generation = listing.generation
+            listing.generation = None
+            return
+        if not self._relink(groups, listing.revision):
             listing.generation = None
             return
 
@@ -566,7 +572,9 @@ class KnownFiles:
         return self.discard(
             item.parent,
             item.name,
-            aliases_of=item.id if item.ambiguous else None,
+            aliases_of=item.id
+            if item.ambiguous or item.parent is None
+            else None,
             observed=observed,
         )
 
