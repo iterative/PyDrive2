@@ -6,21 +6,28 @@ import posixpath
 import secrets
 import uuid
 from concurrent import futures
-from io import StringIO
+from io import BytesIO, StringIO
 from urllib.parse import parse_qsl, urlsplit
 
 import fsspec
 import pytest
 from googleapiclient.http import HttpRequest
 
+from pydrive2.auth import GoogleAuth
 from pydrive2.drive import GoogleDrive
-from pydrive2.files import FOLDER_MIME_TYPE, FileNotDownloadableError
+from pydrive2.files import (
+    FOLDER_MIME_TYPE,
+    ApiRequestError,
+    FileNotDownloadableError,
+)
 from pydrive2.fs import GDriveFileSystem
 from pydrive2.test import big_listing
 from pydrive2.test.test_util import (
     GDRIVE_USER_CREDENTIALS_DATA,
     auth_test_settings,
+    new_app_data_test_name,
     pydrive_retry,
+    remove_old_app_data_items,
 )
 
 pytestmark = pytest.mark.drive
@@ -310,6 +317,138 @@ def test_rm(fs, remote_dir):
     fs.touch(remote_dir + "/dir/c/a")
     fs.rm(remote_dir + "/dir", recursive=True)
     assert not fs.exists(remote_dir + "/dir/c/a")
+
+
+@pytest.fixture(scope="session")
+def app_data_auth(tmp_path_factory):
+    settings = auth_test_settings(
+        "default.yaml", tmp_path_factory.mktemp("app_data_settings")
+    )
+    settings["oauth_scope"] = [
+        "https://www.googleapis.com/auth/drive",
+        "https://www.googleapis.com/auth/drive.appdata",
+    ]
+    auth = GoogleAuth(settings=settings)
+    auth.ServiceAuth()
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        remove_old_app_data_items(GoogleDrive(auth))
+    return auth
+
+
+def app_data_fs(auth, **options):
+    """A new filesystem on the app data folder, with nothing cached."""
+    return GDriveFileSystem(
+        "appDataFolder", auth, skip_instance_cache=True, **options
+    )
+
+
+@pytest.fixture
+def app_data_dir(app_data_auth, request):
+    """A new folder in the app data folder, removed for good afterwards."""
+    folder = GoogleDrive(app_data_auth).CreateFile(
+        {
+            "name": new_app_data_test_name(),
+            "parents": ["appDataFolder"],
+            "mimeType": FOLDER_MIME_TYPE,
+        }
+    )
+    pydrive_retry(folder.Upload)
+    request.addfinalizer(lambda: pydrive_retry(folder.Delete))
+    return f"appDataFolder/{folder['name']}"
+
+
+def test_files_written_to_app_data_read_back_from_a_new_filesystem(
+    app_data_auth, app_data_dir
+):
+    data = os.urandom(1000)
+    fs = app_data_fs(app_data_auth)
+    fs.makedirs(f"{app_data_dir}/sub")
+    fs.pipe_file(f"{app_data_dir}/sub/a.bin", data)
+    fs.cp_file(f"{app_data_dir}/sub/a.bin", f"{app_data_dir}/b.bin")
+    fs.mv(f"{app_data_dir}/b.bin", f"{app_data_dir}/sub/c.bin")
+
+    reader = app_data_fs(app_data_auth)
+    assert f"{app_data_dir}/" in reader.ls("appDataFolder")
+    assert reader.ls(app_data_dir) == [f"{app_data_dir}/sub/"]
+    files = [f"{app_data_dir}/sub/a.bin", f"{app_data_dir}/sub/c.bin"]
+    assert sorted(reader.ls(f"{app_data_dir}/sub")) == files
+    expected = {"size": len(data), "checksum": hashlib.md5(data).hexdigest()}
+    found = reader.find(app_data_dir, detail=True)
+    assert sorted(found) == files
+    for entry in [*found.values(), reader.info(files[1])]:
+        assert {key: entry[key] for key in expected} == expected
+    assert reader.cat_file(files[1]) == data
+
+
+def test_move_from_app_data_subfolder_to_its_root(app_data_auth, app_data_dir):
+    fs = app_data_fs(app_data_auth)
+    source = f"{app_data_dir}/source"
+    destination = f"appDataFolder/{new_app_data_test_name()}"
+    file = fs.upload_fobj(BytesIO(b"content"), source)
+    try:
+        fs.mv(source, destination)
+        other = app_data_fs(app_data_auth)
+        assert other.cat_file(destination) == b"content"
+        assert not other.exists(source)
+    finally:
+        pydrive_retry(file.Delete)
+
+
+def test_default_rm_file_in_app_data_preserves_the_file(
+    app_data_auth, app_data_dir, capsys
+):
+    fs = app_data_fs(app_data_auth)
+    path = f"{app_data_dir}/state.bin"
+    data = b"app-data state"
+    file = fs.upload_fobj(BytesIO(data), path)
+    by_id = GoogleDrive(app_data_auth).CreateFile({"id": file["id"]})
+    pydrive_retry(by_id.FetchMetadata, fields="spaces,trashed")
+    assert "appDataFolder" in by_id["spaces"]
+    assert by_id["trashed"] is False
+
+    try:
+        fs.rm_file(path)
+    except ApiRequestError as exc:
+        if (
+            exc.error["code"] != 403
+            or exc.GetField("reason") != "notSupportedForAppDataFolderFiles"
+        ):
+            raise
+        outcome = "Drive refused trash (notSupportedForAppDataFolderFiles)"
+    else:
+        pydrive_retry(by_id.FetchMetadata, fields="trashed")
+        assert by_id["trashed"] is True
+        pydrive_retry(file.UnTrash)
+        outcome = "trash and restore succeeded"
+
+    pydrive_retry(by_id.FetchMetadata, fields="trashed")
+    assert by_id["trashed"] is False
+    assert app_data_fs(app_data_auth).cat_file(path) == data
+    with capsys.disabled():
+        print(f"\nappDataFolder rm_file: {outcome}")
+
+
+def test_rmdir_for_good_in_app_data_refuses_a_folder_until_it_is_empty(
+    app_data_auth, app_data_dir
+):
+    fs = app_data_fs(app_data_auth, trash_only=False)
+    path = f"{app_data_dir}/dir"
+    fs.makedirs(path)
+    fs.pipe_file(f"{path}/file.txt", b"data")
+
+    with pytest.raises(OSError) as error:
+        fs.rmdir(path)
+    assert error.value.errno == errno.ENOTEMPTY
+    assert app_data_fs(app_data_auth).cat_file(f"{path}/file.txt") == b"data"
+
+    folder_id = fs._get_item_id(path)
+    fs.rm_file(f"{path}/file.txt")
+    fs.rmdir(path)
+    removed = GoogleDrive(app_data_auth).CreateFile({"id": folder_id})
+    with pytest.raises(ApiRequestError) as missing:
+        pydrive_retry(removed.FetchMetadata, fields="trashed")
+    assert missing.value.error["code"] == 404
+    assert app_data_fs(app_data_auth).ls(app_data_dir) == []
 
 
 def test_ls(fs, remote_dir):
