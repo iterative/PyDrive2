@@ -3325,7 +3325,6 @@ def test_recursive_copy_after_a_listed_destination_file_became_a_folder_copies_i
         listing(folder("source", "S")),
         listing(listed),
         listing(folder("out", "D")),
-        response(folder("out", "D")),
         listing(),
         response({"id": "new-1"}),
         response({"id": "new-2"}),
@@ -3661,7 +3660,6 @@ def test_recursive_get_with_maxdepth_skips_isdir_requests_for_listed_children(
     drive, requests = mock_drive(
         listing(folder("source", "S")),
         listing(TEXT_FILE, second, folder("sub", "SUB")),
-        response(folder("source", "S")),
         DOWNLOAD,
         DOWNLOAD,
     )
@@ -3673,7 +3671,7 @@ def test_recursive_get_with_maxdepth_skips_isdir_requests_for_listed_children(
     assert (tmp_path / "out" / "a.txt").read_bytes() == b"data"
     assert (tmp_path / "out" / "b.txt").read_bytes() == b"data"
     assert not (tmp_path / "out" / "sub").exists()
-    assert len(requests) == 5
+    assert len(requests) == 4
 
 
 class NestedGetOnProgress(Callback):
