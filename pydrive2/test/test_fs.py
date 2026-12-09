@@ -14,7 +14,7 @@ import pytest
 from googleapiclient.http import HttpRequest
 
 from pydrive2.drive import GoogleDrive
-from pydrive2.files import FOLDER_MIME_TYPE
+from pydrive2.files import FOLDER_MIME_TYPE, FileNotDownloadableError
 from pydrive2.fs import GDriveFileSystem
 from pydrive2.test import big_listing
 from pydrive2.test.test_util import (
@@ -856,7 +856,7 @@ def test_delete_after_drive_did_it_and_the_answer_was_lost_removes_the_file(
 
 @pytest.fixture
 def workspace_files(new_file, run_folder):
-    """A Google Doc and a shortcut to it, by their path below root."""
+    """A Doc, its -link shortcut and a -sheet spreadsheet below the run folder."""
     name = uuid.uuid4().hex
     document = new_file(
         {"name": name, "mimeType": "application/vnd.google-apps.document"}
@@ -871,7 +871,56 @@ def workspace_files(new_file, run_folder):
         }
     )
     pydrive_retry(shortcut.Upload)
+    sheet = new_file(
+        {
+            "name": name + "-sheet",
+            "mimeType": "application/vnd.google-apps.spreadsheet",
+        }
+    )
+    sheet.SetContentString("a,b\n1,2\n")
+    pydrive_retry(sheet.Upload, media_mime_type="text/csv")
     return f"{run_folder['name']}/{name}"
+
+
+def test_cat_file_of_a_google_doc_returns_its_text(fs, workspace_files):
+    assert fs.cat_file(f"root/{workspace_files}").endswith(b"text")
+
+
+@pytest.mark.parametrize(
+    ("suffix", "message"),
+    [("-link", "shortcuts"), ("-sheet", "text/csv")],
+    ids=["shortcut", "sheet"],
+)
+def test_cat_file_of_a_shortcut_or_a_sheet_raises_file_not_downloadable(
+    fs, workspace_files, suffix, message
+):
+    with pytest.raises(FileNotDownloadableError, match=message):
+        fs.cat_file(f"root/{workspace_files}{suffix}")
+
+
+def test_cat_file_of_a_cold_folder_id_raises_is_a_directory(
+    service_auth, run_folder
+):
+    folder_id = run_folder["id"]
+    fs = GDriveFileSystem(folder_id, service_auth, skip_instance_cache=True)
+    with pytest.raises(IsADirectoryError):
+        fs.cat_file(folder_id)
+
+
+def test_du_counts_a_shortcut_as_empty(fs, remote_dir, workspace_files):
+    fs.makedirs(remote_dir + "/sub")
+    fs.pipe_file(remote_dir + "/plain.txt", b"plain")
+    fs.cp_file(f"root/{workspace_files}-link", remote_dir + "/link")
+
+    sizes = {remote_dir + "/link": 0, remote_dir + "/plain.txt": 5}
+    assert fs.du(remote_dir, total=False) == sizes
+    assert fs.du(remote_dir, total=False, withdirs=True) == {
+        remote_dir + "/": 0,
+        remote_dir + "/sub/": 0,
+        **sizes,
+    }
+    assert fs.du(remote_dir) == 5
+    assert fs.du(remote_dir, detail=False) == 5
 
 
 def test_cp_file_copies_a_google_doc_which_drive_gives_its_own_id(
@@ -911,21 +960,6 @@ def ids_in(service_auth, folder_id, name=None):
     return [item["id"] for item in pydrive_retry(listing.GetList)]
 
 
-@pytest.fixture
-def drive_methods(monkeypatch):
-    """The Drive API methods that succeeded during the operation."""
-    sent = []
-    execute = HttpRequest.execute
-
-    def record(request, *args, **kwargs):
-        result = execute(request, *args, **kwargs)
-        sent.append(request.methodId)
-        return result
-
-    monkeypatch.setattr(HttpRequest, "execute", record)
-    return sent
-
-
 def pipe(fs, path, data, tmp_path):
     fs.pipe_file(path, data)
 
@@ -942,26 +976,26 @@ def write_through_open(fs, path, data, tmp_path):
 
 
 def test_write_after_makedirs_of_the_parent_creates_the_file_in_one_request(
-    fs, remote_dir, drive_methods
+    fs, remote_dir, drive_calls
 ):
     fs.makedirs(remote_dir)
-    drive_methods.clear()
+    drive_calls.clear()
 
     fs.pipe_file(remote_dir + "/file", b"data")
 
-    assert drive_methods == ["drive.files.create"]
+    assert drive_calls == ["drive.files.create"]
 
 
 def test_write_after_a_write_to_the_path_replaces_the_file_in_one_request(
-    fs, fs_factory, remote_dir, drive_methods
+    fs, fs_factory, remote_dir, drive_calls
 ):
     path = remote_dir + "/file"
     fs.pipe_file(path, b"old")
-    drive_methods.clear()
+    drive_calls.clear()
 
     fs.pipe_file(path, b"new")
 
-    assert drive_methods == ["drive.files.update"]
+    assert drive_calls == ["drive.files.update"]
     other, _ = fs_factory()
     assert items_below(other, remote_dir) == ["file"]
     assert other.cat_file(path) == b"new"
@@ -1150,43 +1184,43 @@ def test_write_after_another_client_moved_a_known_root_file_creates_a_new_one(
 
 
 def test_write_after_rm_file_of_the_path_creates_a_file_in_one_request(
-    fs, fs_factory, remote_dir, drive_methods
+    fs, fs_factory, remote_dir, drive_calls
 ):
     path = remote_dir + "/file"
     fs.pipe_file(path, b"old")
     fs.rm_file(path)
-    drive_methods.clear()
+    drive_calls.clear()
 
     fs.pipe_file(path, b"new")
 
-    assert drive_methods == ["drive.files.create"]
+    assert drive_calls == ["drive.files.create"]
     assert fs_factory()[0].cat_file(path) == b"new"
 
 
 def test_write_after_rmdir_of_a_missing_folder_replaces_the_known_file(
-    fs, remote_dir, drive_methods
+    fs, remote_dir, drive_calls
 ):
     path = remote_dir + "/file"
     fs.pipe_file(path, b"old")
     with pytest.raises(FileNotFoundError):
         fs.rmdir(remote_dir + "/missing")
-    drive_methods.clear()
+    drive_calls.clear()
 
     fs.pipe_file(path, b"new")
 
-    assert drive_methods == ["drive.files.update"]
+    assert drive_calls == ["drive.files.update"]
 
 
 def test_write_after_mv_to_the_path_replaces_the_moved_file(
-    fs, fs_factory, remote_dir, drive_methods
+    fs, fs_factory, remote_dir, drive_calls
 ):
     fs.pipe_file(remote_dir + "/source", b"old")
     fs.mv(remote_dir + "/source", remote_dir + "/target")
-    drive_methods.clear()
+    drive_calls.clear()
 
     fs.pipe_file(remote_dir + "/target", b"new")
 
-    assert drive_methods == ["drive.files.update"]
+    assert drive_calls == ["drive.files.update"]
     other, _ = fs_factory()
     assert items_below(other, remote_dir) == ["target"]
     assert other.cat_file(remote_dir + "/target") == b"new"
