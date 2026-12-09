@@ -19,22 +19,17 @@ pytestmark = pytest.mark.drive
 PART = 256 * 1024
 
 
-def create_folder(service_auth, name, parent=None):
+def create_folder(service_auth, name, parent):
     folder = GoogleDrive(service_auth).CreateFile(
-        {"name": name, "mimeType": FOLDER_MIME_TYPE}
-        | ({"parents": [parent]} if parent else {})
+        {"name": name, "mimeType": FOLDER_MIME_TYPE, "parents": [parent]}
     )
     pydrive_retry(folder.Upload)
     return folder["id"]
 
 
 @pytest.fixture(scope="module")
-def module_folder(service_auth):
-    folder_id = create_folder(service_auth, uuid.uuid4().hex)
-    yield folder_id
-    pydrive_retry(
-        GoogleDrive(service_auth).CreateFile({"id": folder_id}).Delete
-    )
+def module_folder(service_auth, run_folder):
+    return create_folder(service_auth, uuid.uuid4().hex, run_folder["id"])
 
 
 @pytest.fixture

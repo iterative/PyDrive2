@@ -19,7 +19,6 @@ from pydrive2.test.test_util import (
     create_file,
     delete_file,
     pydrive_retry,
-    settings_file_path,
     upload_in_parts,
 )
 

@@ -18,6 +18,7 @@ from pydrive2.fs import GDriveFileSystem
 from pydrive2.test.test_util import (
     GDRIVE_USER_CREDENTIALS_DATA,
     PyDriveRetriableError,
+    auth_test_settings,
     pydrive_retry,
 )
 
@@ -69,9 +70,10 @@ def test_fs_oauth():
     )
 
 
-def test_fs_service_json_file(base_remote_dir):
-    creds = "credentials/fs.dat"
-    setup_credentials(creds)
+def test_fs_service_json_file(base_remote_dir, tmp_path):
+    creds = auth_test_settings("default.yaml", tmp_path)["service_config"][
+        "client_json_file_path"
+    ]
     fs = GDriveFileSystem(
         base_remote_dir,
         use_service_account=True,

@@ -11,10 +11,8 @@ from pydrive2.auth import AuthenticationError, GoogleAuth
 from pydrive2.drive import GoogleDrive
 from pydrive2.test.test_util import (
     GDRIVE_USER_CREDENTIALS_DATA,
-    delete_file,
+    auth_test_settings,
     pydrive_retry,
-    settings_file_path,
-    setup_credentials,
 )
 
 
@@ -138,7 +136,9 @@ def service_login(service_config):
     [
         pytest.param(
             lambda tmp_path: GoogleAuth(
-                settings_file_path("test_oauth_test_08.yaml", tmp_path)
+                settings=auth_test_settings(
+                    "test_oauth_test_08.yaml", tmp_path
+                )
             ),
             id="json-file-from-settings-file",
         ),
