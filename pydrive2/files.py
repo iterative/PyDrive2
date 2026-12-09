@@ -21,10 +21,20 @@ from .apiattr import (
 from .auth import LoadAuth
 
 FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
+SHORTCUT_MIME_TYPE = "application/vnd.google-apps.shortcut"
 DEFAULT_FILE_FIELDS = (
     "id,name,mimeType,description,parents,trashed,size,md5Checksum,"
     "resourceKey,webViewLink,createdTime,modifiedTime"
 )
+
+# File-level refusals keep Drive's message. Format refusals name the requested type.
+_EXPORT_FILE_REFUSALS = {"cannotExportFile", "fileNotExportable"}
+_EXPORT_REFUSALS = _EXPORT_FILE_REFUSALS | {
+    "badRequest",
+    "conversionUnsupported",
+    "exportFormatNotFound",
+}
+_NO_CONTENT_TYPES = frozenset({FOLDER_MIME_TYPE, SHORTCUT_MIME_TYPE})
 
 WORKSPACE_EXPORT_TYPES = frozenset(
     {
@@ -185,6 +195,12 @@ class ApiRequestError(IOError):
         """Returns the `field` from the first error"""
         details = self.error.get("errors") or [{}]
         return details[0].get(field, "")
+
+
+def _is_binary_mime_type(mime_type):
+    return bool(
+        mime_type and not mime_type.startswith("application/vnd.google-apps.")
+    )
 
 
 class FileNotDownloadableError(RuntimeError):
@@ -522,7 +538,7 @@ class GoogleDriveFile(ApiResource):
         :param acknowledge_abuse: Acknowledging the risk and download file
             identified as abusive.
         :type acknowledge_abuse: bool
-        :raises: ApiRequestError, FileNotUploadedError
+        :raises: ApiRequestError, FileNotUploadedError, FileNotDownloadableError
         """
         stream = self.GetContentIOBuffer(
             mimetype=mimetype,
@@ -539,7 +555,6 @@ class GoogleDriveFile(ApiResource):
                 if callback:
                     callback(stream.progress, stream.size)
 
-    @LoadAuth
     def GetContentIOBuffer(
         self,
         mimetype=None,
@@ -565,21 +580,43 @@ class GoogleDriveFile(ApiResource):
             identified as abusive.
         :type acknowledge_abuse: bool
         :returns: MediaIoReadable -- file-like object.
-        :raises: ApiRequestError, FileNotUploadedError
+        :raises: ApiRequestError, FileNotUploadedError, FileNotDownloadableError
         """
 
+        return self._OpenBuffer(
+            mimetype,
+            acknowledge_abuse,
+            remove_bom=remove_bom,
+            encoding=encoding,
+            chunksize=chunksize,
+        )
+
+    @LoadAuth
+    def _OpenBuffer(
+        self,
+        mimetype=None,
+        acknowledge_abuse=False,
+        *,
+        get_source_type=None,
+        remove_bom=False,
+        **reader_options,
+    ):
         def open_stream(request, content_type):
             prefix = self._GetBOM(content_type) if remove_bom else b""
             return MediaIoReadable(
                 self._WrapRequest(request),
-                encoding=encoding,
                 remove_prefix=prefix,
-                chunksize=chunksize,
+                **reader_options,
             )
 
         file_id = self._FileId()
         files = self.auth.service.files()
         source_type = self._SourceMimeType()
+        download_error = None
+        if source_type in _NO_CONTENT_TYPES:
+            raise FileNotDownloadableError(
+                "Folders and shortcuts have no content"
+            )
         if source_type not in WORKSPACE_EXPORT_TYPES:
             request = files.get_media(
                 fileId=file_id,
@@ -592,12 +629,49 @@ class GoogleDriveFile(ApiResource):
                 if (
                     error.error.get("code") != 403
                     or error.GetField("reason") != "fileNotDownloadable"
+                    or _is_binary_mime_type(source_type)
                 ):
                     raise
+                download_error = error
 
         export_type = mimetype or "text/plain"
         request = files.export_media(fileId=file_id, mimeType=export_type)
-        return open_stream(request, export_type)
+        try:
+            return open_stream(request, export_type)
+        except ApiRequestError as error:
+            reason = error.GetField("reason")
+            if reason not in _EXPORT_REFUSALS:
+                raise
+            if not source_type:
+                source_type = (get_source_type or self._FetchMimeType)()
+            if not source_type:
+                raise
+            if source_type in _NO_CONTENT_TYPES:
+                raise FileNotDownloadableError(
+                    "Folders and shortcuts have no content"
+                ) from error
+            if download_error is not None and _is_binary_mime_type(
+                source_type
+            ):
+                raise download_error
+            if reason in _EXPORT_FILE_REFUSALS:
+                raise FileNotDownloadableError(str(error)) from error
+            message = f"Drive cannot export this file as {export_type}."
+            if (
+                export_type == "text/plain"
+                and source_type == "application/vnd.google-apps.spreadsheet"
+            ):
+                message += (
+                    ' For Sheets, use GetContentString(mimetype="text/csv").'
+                )
+            raise FileNotDownloadableError(f"{message} {error}") from error
+
+    def _FetchMimeType(self):
+        # A partial FetchMetadata() would disable lazy loading of other fields.
+        request = self.auth.service.files().get(
+            fileId=self._FileId(), fields="mimeType", supportsAllDrives=True
+        )
+        return self._Execute(request).get("mimeType")
 
     @LoadAuth
     def FetchMetadata(self, fields=None, fetch_all=False):
@@ -640,27 +714,10 @@ class GoogleDriveFile(ApiResource):
         """Download file content or a Workspace export into memory."""
         if not self.uploaded and not self._SourceMimeType():
             self.FetchMetadata()
-        if self._SourceMimeType() in {
-            FOLDER_MIME_TYPE,
-            "application/vnd.google-apps.shortcut",
-        }:
-            raise FileNotDownloadableError(
-                "Folders and shortcuts have no content"
-            )
-        try:
-            stream = self.GetContentIOBuffer(
-                mimetype=mimetype, remove_bom=remove_bom
-            )
-            self.content = io.BytesIO(b"".join(stream))
-        except ApiRequestError as error:
-            if error.GetField("reason") in {
-                "fileNotExportable",
-                "exportFormatNotFound",
-                "conversionUnsupported",
-                "cannotExportFile",
-            }:
-                raise FileNotDownloadableError(str(error)) from error
-            raise
+        stream = self.GetContentIOBuffer(
+            mimetype=mimetype, remove_bom=remove_bom
+        )
+        self.content = io.BytesIO(b"".join(stream))
         self._content_changed = False
         self.has_bom = not remove_bom
         self._export_mimetype = mimetype

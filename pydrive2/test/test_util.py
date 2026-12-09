@@ -60,7 +60,7 @@ def _call_once(call, *args, **kwargs):
         # Drive sometimes answers 409 Conflict to a delete right after the
         # file changed.
         conflict = code == 409 and exception.GetField("reason") == "conflict"
-        if conflict or code in [403, 500, 502, 503, 504]:
+        if conflict or code in (403, 429, 500, 502, 503, 504):
             raise PyDriveRetriableError(
                 f"Google API request failed: {exception}"
             ) from exception
