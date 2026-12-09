@@ -385,11 +385,7 @@ class _RecursiveDownload(AbstractFileSystem):
         self.call = call
 
     def expand_path(self, path, recursive=False, maxdepth=None, **kwargs):
-        # Older fsspec versions drop get() kwargs during path expansion
-        # and when converting a single source to a list.
-        paths = [path] if isinstance(path, (str, os.PathLike)) else path
-        kwargs["_get_call"] = self.call
-        return self.fs.expand_path(paths, recursive, maxdepth, **kwargs)
+        return self.fs.expand_path(path, recursive, maxdepth, **kwargs)
 
     def isdir(self, path):
         if path in self.call.linked_dirs:

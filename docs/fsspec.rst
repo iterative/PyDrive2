@@ -72,7 +72,7 @@ reads require credentials, including files shared by link.
 Listings
 --------
 
-The filesystem extra requires fsspec 2024.2.0 or newer. Use
+The filesystem extra requires fsspec 2026.9.0 or newer. Use
 ``find(path, detail=True)`` to request metadata. The second positional
 argument specifies traversal depth. Directory names returned by ``ls()``
 and ``info()`` end in a slash. ``find(withdirs=True)`` returns directory
