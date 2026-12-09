@@ -27,12 +27,13 @@ DEFAULT_FILE_FIELDS = (
     "resourceKey,webViewLink,createdTime,modifiedTime"
 )
 
-# Drive's reasons for an export it refuses in the asked type.
-_EXPORT_TYPE_REFUSALS = frozenset(
-    {"badRequest", "conversionUnsupported", "exportFormatNotFound"}
-)
-# Drive's reasons for refusing every export of a file.
-_EXPORT_FILE_REFUSALS = frozenset({"cannotExportFile", "fileNotExportable"})
+# File-level refusals keep Drive's message. Format refusals name the requested type.
+_EXPORT_FILE_REFUSALS = {"cannotExportFile", "fileNotExportable"}
+_EXPORT_REFUSALS = _EXPORT_FILE_REFUSALS | {
+    "badRequest",
+    "conversionUnsupported",
+    "exportFormatNotFound",
+}
 _NO_CONTENT_TYPES = frozenset({FOLDER_MIME_TYPE, SHORTCUT_MIME_TYPE})
 
 WORKSPACE_EXPORT_TYPES = frozenset(
@@ -194,6 +195,12 @@ class ApiRequestError(IOError):
         """Returns the `field` from the first error"""
         details = self.error.get("errors") or [{}]
         return details[0].get(field, "")
+
+
+def _is_binary_mime_type(mime_type):
+    return bool(
+        mime_type and not mime_type.startswith("application/vnd.google-apps.")
+    )
 
 
 class FileNotDownloadableError(RuntimeError):
@@ -503,7 +510,6 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
                 if callback:
                     callback(stream.progress, stream.size)
 
-    @LoadAuth
     def GetContentIOBuffer(
         self,
         mimetype=None,
@@ -532,18 +538,36 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
         :raises: ApiRequestError, FileNotUploadedError, FileNotDownloadableError
         """
 
+        return self._OpenBuffer(
+            mimetype,
+            acknowledge_abuse,
+            remove_bom=remove_bom,
+            encoding=encoding,
+            chunksize=chunksize,
+        )
+
+    @LoadAuth
+    def _OpenBuffer(
+        self,
+        mimetype=None,
+        acknowledge_abuse=False,
+        *,
+        get_source_type=None,
+        remove_bom=False,
+        **reader_options,
+    ):
         def open_stream(request, content_type):
             prefix = self._GetBOM(content_type) if remove_bom else b""
             return MediaIoReadable(
                 self._WrapRequest(request),
-                encoding=encoding,
                 remove_prefix=prefix,
-                chunksize=chunksize,
+                **reader_options,
             )
 
         file_id = self._FileId()
         files = self.auth.service.files()
         source_type = self._SourceMimeType()
+        download_error = None
         if source_type in _NO_CONTENT_TYPES:
             raise FileNotDownloadableError(
                 "Folders and shortcuts have no content"
@@ -560,8 +584,10 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
                 if (
                     error.error.get("code") != 403
                     or error.GetField("reason") != "fileNotDownloadable"
+                    or _is_binary_mime_type(source_type)
                 ):
                     raise
+                download_error = error
 
         export_type = mimetype or "text/plain"
         request = files.export_media(fileId=file_id, mimeType=export_type)
@@ -569,31 +595,38 @@ class GoogleDriveFile(ApiAttributeMixin, ApiResource):
             return open_stream(request, export_type)
         except ApiRequestError as error:
             reason = error.GetField("reason")
-            if reason in _EXPORT_FILE_REFUSALS:
-                raise FileNotDownloadableError(str(error)) from error
-            if reason not in _EXPORT_TYPE_REFUSALS:
+            if reason not in _EXPORT_REFUSALS:
                 raise
-            if source_type is None:
-                # Only the type tells a shortcut from a Workspace file.
-                self.FetchMetadata(fields="mimeType")
-                source_type = self._SourceMimeType()
+            if not source_type:
+                source_type = (get_source_type or self._FetchMimeType)()
+            if not source_type:
+                raise
             if source_type in _NO_CONTENT_TYPES:
                 raise FileNotDownloadableError(
                     "Folders and shortcuts have no content"
                 ) from error
-            if not source_type or not source_type.startswith(
-                "application/vnd.google-apps."
+            if download_error is not None and _is_binary_mime_type(
+                source_type
             ):
-                raise
-            hint = (
-                " For a Google Sheet, pass text/csv."
-                if export_type == "text/plain"
+                raise download_error
+            if reason in _EXPORT_FILE_REFUSALS:
+                raise FileNotDownloadableError(str(error)) from error
+            message = f"Drive cannot export this file as {export_type}."
+            if (
+                export_type == "text/plain"
                 and source_type == "application/vnd.google-apps.spreadsheet"
-                else ""
-            )
-            raise FileNotDownloadableError(
-                f"Drive cannot export this file as {export_type}. {error}.{hint}"
-            ) from error
+            ):
+                message += (
+                    ' For Sheets, use GetContentString(mimetype="text/csv").'
+                )
+            raise FileNotDownloadableError(f"{message} {error}") from error
+
+    def _FetchMimeType(self):
+        # A partial FetchMetadata() would disable lazy loading of other fields.
+        request = self.auth.service.files().get(
+            fileId=self._FileId(), fields="mimeType", supportsAllDrives=True
+        )
+        return self._Execute(request).get("mimeType")
 
     @LoadAuth
     def FetchMetadata(self, fields=None, fetch_all=False):

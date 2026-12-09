@@ -22,7 +22,11 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.http import DEFAULT_CHUNK_SIZE
 from httplib2 import Response, ServerNotFoundError
 
-from pydrive2.files import ApiRequestError
+from pydrive2.files import (
+    SHORTCUT_MIME_TYPE,
+    ApiRequestError,
+    FileNotDownloadableError,
+)
 from pydrive2.fs import GDriveFileSystem
 from pydrive2.fs.spec import FOLDER_MIME_TYPE
 from pydrive2.fs.utils import IterStream
@@ -444,18 +448,29 @@ def live_heap_bytes():
             tracemalloc.stop()
 
 
-# Drive assigns IDs, so only a mock can put the folder's ID first.
+@pytest.mark.parametrize("total", [False, True])
 @pytest.mark.parametrize("withdirs", [False, True])
-def test_du_total_counts_a_file_that_shares_its_name_with_a_folder(
-    mock_drive, withdirs
+@pytest.mark.parametrize("detail", [False, True])
+def test_du_counts_files_and_distinguishes_same_name_directories(
+    mock_drive, total, withdirs, detail
 ):
-    file = {"id": "M", "name": "x", "mimeType": "text/plain", "size": "7"}
-    drive, _ = mock_drive(
-        listing(folder("dir", "D")),
-        listing(folder("x", "A"), file),
+    file = {"id": "A", "name": "x", "mimeType": "text/plain", "size": "7"}
+    link = {"id": "S", "name": "link", "mimeType": SHORTCUT_MIME_TYPE}
+    drive, requests = mock_drive(
+        listing(file, folder("x", "Z")),
+        listing(
+            folder("y", "B"), dict(file, id="C", name="y", size="11"), link
+        ),
         listing(),
     )
-    assert filesystem(drive).du("root/dir", withdirs=withdirs) == 7
+    fs = filesystem(drive)
+    result = fs.du("root/x", total=total, withdirs=withdirs, detail=detail)
+    sizes = {"root/x": 7, "root/x/y": 11, "root/x/link": 0}
+    if withdirs:
+        sizes.update({"root/x/": 0, "root/x/y/": 0})
+    assert result == (sum(sizes.values()) if total else sizes)
+    assert len(requests) == 3
+    assert all("q" in query(request) for request in requests)
 
 
 @pytest.mark.parametrize("operation", ["ls", "find"])
@@ -4078,3 +4093,66 @@ def test_cat_file_of_a_named_folder_stops_after_the_lookup(mock_drive):
     with pytest.raises(IsADirectoryError):
         filesystem(drive).cat_file("root/dir")
     assert len(requests) == 1
+
+
+@pytest.mark.parametrize("root", ["root", "appDataFolder"])
+def test_open_root_alias_is_a_directory_without_requests(mock_drive, root):
+    drive, requests = mock_drive()
+    with pytest.raises(IsADirectoryError):
+        filesystem(drive, root).open(root)
+    assert not requests
+
+
+@pytest.mark.parametrize("operation", ["cat_file", "get_file"])
+@pytest.mark.parametrize("kind", ["shortcut", "document", "spreadsheet"])
+def test_named_read_uses_the_listed_mime_type(
+    mock_drive, tmp_path, operation, kind
+):
+    item = {
+        "id": "I",
+        "name": "item",
+        "mimeType": f"application/vnd.google-apps.{kind}",
+    }
+    responses = [listing(item)]
+    if kind == "document":
+        responses.append(DOWNLOAD)
+    elif kind == "spreadsheet":
+        responses.append(error_response(400, "conversionUnsupported"))
+    drive, requests = mock_drive(*responses)
+    fs = filesystem(drive)
+    dest = tmp_path / "out"
+    args = ("root/item", dest) if operation == "get_file" else ("root/item",)
+    if kind == "document":
+        result = getattr(fs, operation)(*args)
+        assert (
+            dest.read_bytes() if operation == "get_file" else result
+        ) == b"data"
+    else:
+        with pytest.raises(FileNotDownloadableError):
+            getattr(fs, operation)(*args)
+        assert not dest.exists()
+    assert len(requests) == len(responses)
+    if kind != "shortcut":
+        assert urlsplit(requests[-1][0]).path.endswith("/I/export")
+
+
+@pytest.mark.parametrize("trashed", [False, True])
+@pytest.mark.parametrize("mount", ["D", "D/sub"])
+def test_cold_bare_folder_read_checks_the_root(mock_drive, trashed, mount):
+    root = dict(folder("folder", "D"), trashed=trashed)
+    replies = (
+        error_response(403, "fileNotDownloadable"),
+        error_response(403, "fileNotExportable"),
+        response(root),
+    )
+    drive, requests = mock_drive(*replies, *replies)
+    fs = filesystem(drive, mount)
+    error = FileNotFoundError if trashed else IsADirectoryError
+    for attempt in (1, 2):
+        with pytest.raises(error):
+            fs.cat_file("D")
+        if not trashed:
+            with pytest.raises(IsADirectoryError):
+                fs.open("D")
+        assert len(requests) == attempt * len(replies)
+        fs.invalidate_cache()

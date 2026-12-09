@@ -861,18 +861,18 @@ def test_content_string_by_id_of_a_sheet_as_text_raises_file_not_downloadable(
 ):
     file = GoogleDrive(service_auth).CreateFile({"id": uploaded_sheet["id"]})
     with pytest.raises(FileNotDownloadableError, match="text/csv"):
-        file.GetContentString()
+        pydrive_retry(file.GetContentString)
 
 
 def test_content_string_by_id_of_a_sheet_as_csv_is_its_table(
     service_auth, uploaded_sheet
 ):
     file = GoogleDrive(service_auth).CreateFile({"id": uploaded_sheet["id"]})
-    content = file.GetContentString(mimetype="text/csv")
+    content = pydrive_retry(file.GetContentString, mimetype="text/csv")
     assert content.splitlines() == ["a,b", "1,2"]
 
 
-def test_content_string_by_id_of_a_shortcut_raises_file_not_downloadable(
+def test_content_buffer_by_id_of_a_shortcut_raises_file_not_downloadable(
     service_auth, new_file, uploaded_document
 ):
     document, _ = uploaded_document
@@ -886,7 +886,15 @@ def test_content_string_by_id_of_a_shortcut_raises_file_not_downloadable(
     pydrive_retry(shortcut.Upload)
     file = drive.CreateFile({"id": shortcut["id"]})
     with pytest.raises(FileNotDownloadableError, match="shortcuts"):
-        file.GetContentString()
+        pydrive_retry(file.GetContentIOBuffer)
+
+
+def test_content_buffer_of_a_folder_by_id(service_auth, run_folder):
+    file = GoogleDrive(service_auth).CreateFile({"id": run_folder["id"]})
+    with pytest.raises(
+        FileNotDownloadableError, match="Folders and shortcuts"
+    ):
+        pydrive_retry(file.GetContentIOBuffer)
 
 
 def test_content_file_by_id_of_a_google_doc_exports_pdf(
@@ -895,7 +903,7 @@ def test_content_file_by_id_of_a_google_doc_exports_pdf(
     document, _ = uploaded_document
     file = GoogleDrive(service_auth).CreateFile({"id": document["id"]})
     path = tmp_path / "doc.pdf"
-    file.GetContentFile(str(path), mimetype="application/pdf")
+    pydrive_retry(file.GetContentFile, str(path), mimetype="application/pdf")
     assert path.read_bytes().startswith(b"%PDF")
 
 

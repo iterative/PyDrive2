@@ -894,6 +894,15 @@ def test_cat_file_of_a_shortcut_or_a_sheet_raises_file_not_downloadable(
         fs.cat_file(f"root/{workspace_files}{suffix}")
 
 
+def test_cat_file_of_a_cold_folder_id_raises_is_a_directory(
+    service_auth, run_folder
+):
+    folder_id = run_folder["id"]
+    fs = GDriveFileSystem(folder_id, service_auth, skip_instance_cache=True)
+    with pytest.raises(IsADirectoryError):
+        fs.cat_file(folder_id)
+
+
 def test_du_counts_a_shortcut_as_empty(fs, remote_dir, workspace_files):
     fs.makedirs(remote_dir + "/sub")
     fs.pipe_file(remote_dir + "/plain.txt", b"plain")

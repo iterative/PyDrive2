@@ -925,7 +925,7 @@ def test_api_attribute_can_be_read_from_the_class():
             "application/vnd.google-apps.spreadsheet",
             None,
             FileNotDownloadableError,
-            "text/csv",
+            r'GetContentString\(mimetype="text/csv"\)',
         ),
         (
             "application/vnd.google-apps.document",
@@ -950,19 +950,66 @@ def test_refused_export_uses_the_source_type_from_drive(
         )
     assert len(requests) == 3
     if error_type is ApiRequestError:
-        assert error.value.GetField("reason") == "conversionUnsupported"
+        assert error.value.GetField("reason") == "fileNotDownloadable"
     if export_type == "text/csv":
-        assert "For a Google Sheet" not in str(error.value)
+        assert "GetContentString" not in str(error.value)
 
 
 @pytest.mark.parametrize("reason", ["cannotExportFile", "fileNotExportable"])
-def test_refused_file_export_preserves_reason_without_another_lookup(
-    mock_drive, reason
-):
-    drive, requests = mock_drive(
-        error_response(403, "fileNotDownloadable"), error_response(403, reason)
+@pytest.mark.parametrize("known", [True, False])
+def test_refused_workspace_export_preserves_reason(mock_drive, reason, known):
+    mime = {"mimeType": "application/vnd.google-apps.document"}
+    refusal = error_response(403, reason)
+    replies = (
+        [refusal]
+        if known
+        else [
+            error_response(403, "fileNotDownloadable"),
+            refusal,
+            response(mime),
+        ]
     )
+    drive, requests = mock_drive(*replies)
+    file = drive.CreateFile({"id": "doc", **(mime if known else {})})
     with pytest.raises(FileNotDownloadableError) as exc:
-        drive.CreateFile({"id": "file"}).GetContentIOBuffer()
+        file.GetContentIOBuffer()
     assert exc.value.__cause__.GetField("reason") == reason
-    assert len(requests) == 2
+    assert len(requests) == len(replies)
+
+
+@pytest.mark.parametrize("kind", ["folder", "shortcut"])
+def test_refused_id_only_read_preserves_lazy_metadata(mock_drive, kind):
+    drive, requests = mock_drive(
+        error_response(403, "fileNotDownloadable"),
+        error_response(403, "fileNotExportable"),
+        response({"mimeType": f"application/vnd.google-apps.{kind}"}),
+        response({"id": "file", "name": "example"}),
+    )
+    file = drive.CreateFile({"id": "file", "resourceKey": "key"})
+    with pytest.raises(
+        FileNotDownloadableError, match="Folders and shortcuts"
+    ):
+        file.GetContentIOBuffer()
+    assert not file.uploaded
+    assert file["name"] == "example"
+    assert query(requests[2])["fields"] == ["mimeType"]
+    assert requests[2][3]["X-Goog-Drive-Resource-Keys"] == "file/key"
+    assert query(requests[3])["fields"] == [DEFAULT_FILE_FIELDS]
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_refused_binary_preserves_the_original_download_error(
+    mock_drive, known
+):
+    metadata = {"mimeType": "application/pdf"}
+    responses = [error_response(403, "fileNotDownloadable")]
+    if not known:
+        responses.extend(
+            [error_response(403, "fileNotExportable"), response(metadata)]
+        )
+    drive, requests = mock_drive(*responses)
+    file = drive.CreateFile({"id": "file", **(metadata if known else {})})
+    with pytest.raises(ApiRequestError) as exc:
+        file.GetContentIOBuffer()
+    assert exc.value.GetField("reason") == "fileNotDownloadable"
+    assert len(requests) == len(responses)
