@@ -8,15 +8,12 @@ complete folder and replaces an incomplete one.
 import json
 import tempfile
 import time
+from pathlib import Path
 
 from pydrive2.auth import GoogleAuth
 from pydrive2.drive import GoogleDrive
 from pydrive2.fs import GDriveFileSystem
-from pydrive2.test.test_util import (
-    pydrive_retry,
-    settings_file_path,
-    setup_credentials,
-)
+from pydrive2.test.test_util import auth_test_settings, pydrive_retry
 
 PARENT_NAME = "pydrive2-ci-fixtures"
 NAME = "big-v1"
@@ -166,10 +163,9 @@ def _wait_until_listed(auth, folder_id, timeout=600):
 
 
 def main():
-    setup_credentials()
     with tempfile.TemporaryDirectory() as settings_dir:
         auth = GoogleAuth(
-            settings_file_path("default.yaml", wkdir=settings_dir)
+            settings=auth_test_settings("default.yaml", Path(settings_dir))
         )
         auth.ServiceAuth()
         started = time.monotonic()
