@@ -5265,3 +5265,27 @@ def test_exists_learns_file_beside_a_listed_folder(mock_drive):
     fs.pipe_file("root/dir/item", b"new")
     assert requests[-1][1] == "PATCH"
     assert urlsplit(requests[-1][0]).path.endswith("/files/A")
+
+
+def test_write_after_rename_with_hidden_parent_rechecks_the_surviving_id(
+    mock_drive,
+):
+    source = dict(WRITTEN_FILE, name="source", id="A")
+    old = dict(WRITTEN_FILE, id="B", parents=["P"])
+    other = dict(old, id="C")
+    moved = dict(source, name="item")
+    placed = dict(moved, parents=["Q"])
+    drive, requests = mock_drive(
+        listing(folder("dup", "P"), folder("dup", "Q")),
+        listing(old, other),
+        listing(source),
+        response(moved),
+        response(dict(old, trashed=True)),
+        listing(placed, other),
+        response(placed),
+    )
+    fs = filesystem(drive)
+    fs.mv("root/dup/source", "root/dup/item")
+    before = len(requests)
+    fs.pipe_file("root/dup/item", b"write")
+    assert sent(requests[before:]) == [("GET", "files"), ("PATCH", "A")]
