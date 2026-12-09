@@ -44,6 +44,8 @@ class ApiResource(dict):
     Provides changed metadata elements to efficiently update api resources.
     """
 
+    __slots__ = ("metadata",)
+
     auth = ApiAttribute("auth")
 
     def __init__(self, *args, **kwargs):
@@ -51,6 +53,10 @@ class ApiResource(dict):
         super().__init__()
         self.update(*args, **kwargs)
         self.metadata = dict(self)
+
+    def __getstate__(self):
+        # Pickle protocols 0 and 1 save slots only when a class defines this.
+        return object.__getstate__(self)
 
     def __repr__(self):
         """Overwritten method of dictionary."""

@@ -2172,7 +2172,8 @@ def test_rmdir_by_id_rechecks_cached_children_after_removal(
     assert "q" not in query(requests[-1])
 
 
-def test_rmdir_after_a_delete_404_forgets_the_old_name(mock_drive):
+@pytest.mark.parametrize("trash_only", [True, False])
+def test_rmdir_after_a_delete_404_forgets_the_old_name(mock_drive, trash_only):
     drive, requests = mock_drive(
         listing(folder("old", "D")),
         listing(folder("new", "D")),
@@ -2181,7 +2182,7 @@ def test_rmdir_after_a_delete_404_forgets_the_old_name(mock_drive):
         listing(),
         listing(),
     )
-    fs = filesystem(drive)
+    fs = filesystem(drive, trash_only=trash_only)
     assert fs.exists("root/old")
     with pytest.raises(FileNotFoundError):
         fs.rmdir("root/new")
@@ -2213,17 +2214,97 @@ def test_rmdir_accepts_service_account_scopes_for_the_target_space(
     assert [req[1] for req in requests] == ["GET", "GET", "DELETE"]
 
 
-def test_rmdir_checks_emptiness_again_after_transient_failure(mock_drive):
+@pytest.mark.parametrize(
+    ("code", "reason"), [(503, "backendError"), (409, "conflict")]
+)
+def test_rmdir_checks_emptiness_again_after_transient_failure(
+    mock_drive, code, reason
+):
     drive, requests = mock_drive(
         listing(folder("dir", "D")),
         listing(),
-        error_response(503, "backendError"),
+        error_response(code, reason),
         listing({"id": "new-child"}),
     )
     with pytest.raises(OSError) as error:
         filesystem(drive, trash_only=False).rmdir("root/dir")
     assert error.value.errno == errno.ENOTEMPTY
     assert [r[1] for r in requests] == ["GET", "GET", "DELETE", "GET"]
+
+
+@pytest.mark.parametrize(
+    "last",
+    [response({}), error_response(404, "notFound")],
+    ids=["deleted", "already-gone"],
+)
+def test_permanent_delete_retries_conflicts_on_the_same_id(
+    mock_drive, mocker, last
+):
+    sleep = mocker.patch("time.sleep")
+    conflict = error_response(409, "conflict")
+    drive, requests = mock_drive(listing(TEXT_FILE), conflict, conflict, last)
+    filesystem(drive, trash_only=False).rm_file("root/a.txt")
+    lookup, *deletes = requests
+    assert lookup[1] == "GET"
+    assert [(r[1], urlsplit(r[0]).path) for r in deletes] == [
+        ("DELETE", "/drive/v3/files/A")
+    ] * 3
+    sleep.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("other_errors", "expected_waits"),
+    [
+        ([], []),
+        (
+            [
+                error_response(503, "backendError"),
+                error_response(429, "rateLimitExceeded"),
+            ],
+            [0.5, 0.5 * 1.618],
+        ),
+    ],
+    ids=["conflicts-only", "with-backoff"],
+)
+def test_third_delete_conflict_reaches_the_caller(
+    mock_drive, mocker, other_errors, expected_waits
+):
+    sleep = mocker.patch("time.sleep")
+    conflict = error_response(409, "conflict")
+    failures = [conflict, *other_errors, conflict, conflict]
+    drive, requests = mock_drive(listing(TEXT_FILE), *failures)
+    with pytest.raises(ApiRequestError) as caught:
+        filesystem(drive, trash_only=False).rm_file("root/a.txt")
+    assert caught.value.error["code"] == 409
+    assert caught.value.GetField("reason") == "conflict"
+    assert [r[1] for r in requests] == ["GET"] + ["DELETE"] * len(failures)
+    waits = [call.args[0] for call in sleep.call_args_list]
+    assert waits == expected_waits
+
+
+@pytest.mark.parametrize(
+    ("trash_only", "code", "reason"),
+    [
+        (True, 409, "conflict"),
+        (False, 409, "fileIdInUse"),
+        (False, 400, "badRequest"),
+    ],
+)
+def test_other_delete_errors_return_immediately(
+    mock_drive, mocker, trash_only, code, reason
+):
+    sleep = mocker.patch("time.sleep")
+    drive, requests = mock_drive(
+        listing(TEXT_FILE), error_response(code, reason)
+    )
+    with pytest.raises(ApiRequestError) as caught:
+        filesystem(drive, trash_only=trash_only).rm_file("root/a.txt")
+    assert caught.value.GetField("reason") == reason
+    assert [r[1] for r in requests] == [
+        "GET",
+        "PATCH" if trash_only else "DELETE",
+    ]
+    sleep.assert_not_called()
 
 
 def test_upload_while_mkdir_is_waiting_for_drive_keeps_both_matches(

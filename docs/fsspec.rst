@@ -139,6 +139,12 @@ a rate limit. Every request is also repeated, up to three times, after a
 timeout or a lost connection. A download, or a read from a file opened with
 ``open()``, resumes at the chunk that failed.
 
+Drive can return HTTP 409 with reason ``conflict`` when a file is
+permanently deleted just after a write. The filesystem retries the delete
+immediately on the same Drive ID, up to twice. If all three attempts
+return that conflict, the caller receives the third error. Moving a file
+to the trash returns the first conflict.
+
 A write may have reached Drive before the connection failed, so the
 filesystem makes it safe to send again:
 
