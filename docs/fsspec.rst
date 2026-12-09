@@ -117,7 +117,8 @@ a rate limit. Every request is also repeated, up to three times, after a
 timeout or a lost connection. A download, or a read from a file opened with
 ``open()``, resumes at the first byte it has not returned yet. If the file
 now has another size, or Drive starts a Google Workspace export over, the
-read raises ``OSError`` with ``errno.EIO``.
+read raises ``OSError`` with ``errno.EIO``. Catch ``OSError`` for transport
+failures after retries are exhausted, including Requests download timeouts.
 
 Drive sends no version with a download, so a resumed read cannot tell that
 the file was overwritten with one of the same size. As rclone does,

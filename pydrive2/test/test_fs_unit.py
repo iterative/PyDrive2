@@ -33,6 +33,7 @@ from google.auth.exceptions import TransportError
 from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials
 from httplib2 import Response, ServerNotFoundError
+from requests import get as request_get
 from requests.exceptions import ChunkedEncodingError, ReadTimeout
 from requests.exceptions import ConnectionError as RequestsConnectionError
 from requests.exceptions import SSLError as RequestsSSLError
@@ -4113,13 +4114,13 @@ def test_open_after_a_lost_connection_repeats_the_request(
 
 
 def test_open_after_a_wrapped_certificate_failure_does_not_repeat_it(
-    mock_drive, mocker
+    mock_drive, mocker, tls_server
 ):
     sleep = mocker.patch("time.sleep")
-    failure = RequestsSSLError("certificate verify failed")
-    failure.__cause__ = ssl.SSLCertVerificationError(
-        "certificate verify failed"
-    )
+    url, _ = tls_server
+    with pytest.raises(RequestsSSLError) as caught:
+        request_get(url, timeout=3)
+    failure = caught.value
     attempts, on_request = fail_requests({2}, failure)
     drive, _ = mock_drive(listing(NOTE), on_request=on_request)
     with pytest.raises(RequestsSSLError):
@@ -4546,3 +4547,21 @@ def test_failed_download_keeps_another_download_that_finished_first(
     assert error.value.errno == errno.EIO
     assert dest.read_bytes() == b"new"
     assert list(tmp_path.iterdir()) == [dest]
+
+
+@pytest.mark.parametrize("kind", ["directory", "trailing", "empty"])
+def test_invalid_download_destination_requests_no_content(
+    mock_drive, tmp_path, kind
+):
+    drive, requests = mock_drive(listing(NOTE))
+    dest = {
+        "directory": str(tmp_path),
+        "trailing": str(tmp_path / "missing") + os.sep,
+        "empty": "",
+    }[kind]
+    with pytest.raises(
+        FileNotFoundError if kind == "empty" else IsADirectoryError
+    ):
+        filesystem(drive).get_file("root/note", dest)
+    assert len(requests) == 1
+    assert not (tmp_path / "missing").exists()

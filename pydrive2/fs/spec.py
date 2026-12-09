@@ -370,11 +370,21 @@ def _is_connection_failure(exc):
     if not isinstance(exc, _CONNECTION_ERRORS):
         return False
     # A certificate that fails verification will fail again, even wrapped.
-    while exc is not None and not isinstance(
-        exc, ssl.SSLCertVerificationError
-    ):
-        exc = exc.__cause__ or exc.__context__
-    return exc is None
+    pending: list[BaseException] = [exc]
+    seen = set()
+    while pending:
+        error = pending.pop()
+        if id(error) in seen:
+            continue
+        seen.add(id(error))
+        if isinstance(error, ssl.SSLCertVerificationError):
+            return False
+        pending.extend(
+            cause
+            for cause in (error.__cause__, error.__context__, *error.args)
+            if isinstance(cause, BaseException)
+        )
+    return True
 
 
 def _gdrive_retry(
@@ -451,33 +461,39 @@ _NO_GENERATED_ID = "generatedIdNotSupported"  # a Google Docs file
 _ANOTHER_KIND_OF_ID = "fileIdNotUsable"  # a shortcut, given an ID for files
 
 
+def _destination_mode(path):
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        return None
+    if stat.S_ISDIR(mode):
+        raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)
+    if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+        raise OSError(errno.EINVAL, "Cannot replace a special file", path)
+    return mode
+
+
 @contextmanager
 def _local_download(destination):
     """Publish the completed download at the requested local name."""
-    parent, name = os.path.split(os.fsdecode(destination))
+    path = os.fsdecode(destination)
+    if not path:
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
+    parent, name = os.path.split(path)
+    if not name:
+        raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)
     parent = os.path.realpath(parent or ".")
     destination = os.path.join(parent, name)
+    _destination_mode(destination)
     os.makedirs(parent, exist_ok=True)
     # A private directory keeps partial bytes private while letting a new
     # file inherit normal creation permissions without changing the umask.
     with tempfile.TemporaryDirectory(dir=parent, prefix=".pydrive2-") as tmp:
         staged = os.path.join(tmp, "download")
         yield staged
-        try:
-            mode = os.lstat(destination).st_mode
-        except FileNotFoundError:
-            pass
-        else:
-            if stat.S_ISREG(mode):
-                os.chmod(staged, mode & 0o777)
-            elif stat.S_ISDIR(mode):
-                raise IsADirectoryError(
-                    errno.EISDIR, os.strerror(errno.EISDIR), destination
-                )
-            elif not stat.S_ISLNK(mode):
-                raise OSError(
-                    errno.EINVAL, "Cannot replace a special file", destination
-                )
+        mode = _destination_mode(destination)
+        if mode is not None and stat.S_ISREG(mode):
+            os.chmod(staged, mode & 0o777)
         os.replace(staged, destination)
 
 

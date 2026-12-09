@@ -67,7 +67,9 @@ Request timeout
 
 Drive requests and token refreshes use a socket timeout of 60 seconds. A
 connect, send or read that makes no progress for that long fails, and a
-Drive call then raises ``TimeoutError``. A request that keeps making
+Drive call using httplib2 then raises ``TimeoutError``. Streaming downloads
+use Requests, which can raise ``requests.exceptions.Timeout`` or another
+``OSError`` subclass when reading the response. A request that keeps making
 progress can take longer. Change the limit with
 ``GoogleAuth(http_timeout=120)``, or pass ``http_timeout=None`` to wait
 without a limit. ``GDriveFileSystem`` takes the same option for the
