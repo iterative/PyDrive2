@@ -84,9 +84,7 @@ class DriveAdapter(requests.adapters.BaseAdapter):
         pass
 
 
-@pytest.fixture(scope="module")
-def service_auth(tmp_path_factory):
-    setup_credentials()
+def _service_auth(tmp_path_factory):
     tmpdir = tmp_path_factory.mktemp("settings")
     auth = GoogleAuth(settings=auth_test_settings("default.yaml", tmpdir))
     auth.ServiceAuth()
