@@ -6,7 +6,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from itertools import chain
 from pathlib import Path
-from shutil import copyfile, rmtree
+from shutil import rmtree
 from uuid import uuid4
 
 from pydrive2.files import FOLDER_MIME_TYPE, ApiRequestError

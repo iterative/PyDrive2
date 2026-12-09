@@ -19,10 +19,10 @@ from pydrive2.files import FOLDER_MIME_TYPE, ApiRequestError
 from pydrive2.fs import GDriveFileSystem
 from pydrive2.test.test_util import (
     GDRIVE_USER_CREDENTIALS_DATA,
+    auth_test_settings,
     new_app_data_test_name,
     pydrive_retry,
     remove_old_app_data_items,
-    setup_credentials,
 )
 
 pytestmark = pytest.mark.drive
