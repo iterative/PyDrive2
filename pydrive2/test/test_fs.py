@@ -13,7 +13,7 @@ import pytest
 from googleapiclient.http import HttpRequest
 
 from pydrive2.drive import GoogleDrive
-from pydrive2.files import FileNotDownloadableError
+from pydrive2.files import FOLDER_MIME_TYPE, FileNotDownloadableError
 from pydrive2.fs import GDriveFileSystem
 from pydrive2.test.test_util import (
     GDRIVE_USER_CREDENTIALS_DATA,
@@ -856,12 +856,8 @@ def test_delete_after_drive_did_it_and_the_answer_was_lost_removes_the_file(
 
 
 @pytest.fixture
-def workspace_files(service_auth, request):
-    """A Google Doc, a shortcut to it and a Google Sheet, in My Drive.
-
-    Returns the Doc's name; the shortcut and the Sheet add -link and -sheet.
-    """
-    drive = GoogleDrive(service_auth)
+def workspace_files(new_file, run_folder):
+    """A Doc, its -link shortcut and a -sheet spreadsheet below the run folder."""
     name = uuid.uuid4().hex
     document = new_file(
         {"name": name, "mimeType": "application/vnd.google-apps.document"}
@@ -876,8 +872,7 @@ def workspace_files(service_auth, request):
         }
     )
     pydrive_retry(shortcut.Upload)
-    request.addfinalizer(lambda: pydrive_retry(shortcut.Delete))
-    sheet = drive.CreateFile(
+    sheet = new_file(
         {
             "name": name + "-sheet",
             "mimeType": "application/vnd.google-apps.spreadsheet",
@@ -885,8 +880,7 @@ def workspace_files(service_auth, request):
     )
     sheet.SetContentString("a,b\n1,2\n")
     pydrive_retry(sheet.Upload, media_mime_type="text/csv")
-    request.addfinalizer(lambda: pydrive_retry(sheet.Delete))
-    return name
+    return f"{run_folder['name']}/{name}"
 
 
 def test_cat_file_of_a_google_doc_returns_its_text(fs, workspace_files):

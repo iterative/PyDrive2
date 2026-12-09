@@ -849,13 +849,10 @@ def test_Gfile_Conversion_Add_Remove_BOM(uploaded_document):
 
 
 @pytest.fixture
-def uploaded_sheet(service_auth, delete_after_test):
-    file = GoogleDrive(service_auth).CreateFile(
-        {"mimeType": "application/vnd.google-apps.spreadsheet"}
-    )
+def uploaded_sheet(new_file):
+    file = new_file({"mimeType": "application/vnd.google-apps.spreadsheet"})
     file.SetContentString("a,b\n1,2\n")
     pydrive_retry(file.Upload, media_mime_type="text/csv")
-    delete_after_test(file)
     return file
 
 
@@ -876,18 +873,17 @@ def test_content_string_by_id_of_a_sheet_as_csv_is_its_table(
 
 
 def test_content_string_by_id_of_a_shortcut_raises_file_not_downloadable(
-    service_auth, delete_after_test, uploaded_document
+    service_auth, new_file, uploaded_document
 ):
     document, _ = uploaded_document
     drive = GoogleDrive(service_auth)
-    shortcut = drive.CreateFile(
+    shortcut = new_file(
         {
             "mimeType": SHORTCUT_MIME_TYPE,
             "shortcutDetails": {"targetId": document["id"]},
         }
     )
     pydrive_retry(shortcut.Upload)
-    delete_after_test(shortcut)
     file = drive.CreateFile({"id": shortcut["id"]})
     with pytest.raises(FileNotDownloadableError, match="shortcuts"):
         file.GetContentString()
