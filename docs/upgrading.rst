@@ -84,8 +84,8 @@ Content download errors
 exports. Catch this ``RuntimeError`` subclass explicitly if your code
 previously caught only ``ApiRequestError`` or ``OSError``.
 
-The same change applies to filesystem reads with ``open()``, ``cat_file()``,
-``cat()``, ``get_file()`` and ``get()``. Opening a folder for reading, by
+Filesystem reads can raise ``FileNotDownloadableError`` for unavailable
+shortcut targets, unsupported files and refused exports. Opening a folder for reading, by
 name or by ID, raises ``IsADirectoryError``. Downloading a folder with
 ``get_file()`` still creates the corresponding local directory. To export
 a Google Sheet as CSV, use ``GoogleDriveFile.GetContentString(mimetype="text/csv")``.
@@ -104,7 +104,7 @@ refuses an export, a recursive download copies the remaining files before
 raising. Use ``on_error="ignore"`` for a warning-only result for those
 omissions. See :ref:`fsspec-google-files`.
 
-The core API is unchanged. To read a Doc's text, call
+To read a Doc's text through the core API, call
 ``GetContentString(mimetype="text/plain")`` on the file.
 
 Drive API fields and requests
