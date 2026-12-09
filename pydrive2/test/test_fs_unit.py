@@ -4120,7 +4120,7 @@ def test_named_read_uses_the_listed_mime_type(
         responses.append(error_response(400, "conversionUnsupported"))
     drive, requests = mock_drive(*responses)
     fs = filesystem(drive)
-    dest = tmp_path / "out"
+    dest = tmp_path / "new" / "out"
     args = ("root/item", dest) if operation == "get_file" else ("root/item",)
     if kind == "document":
         result = getattr(fs, operation)(*args)
@@ -4130,7 +4130,7 @@ def test_named_read_uses_the_listed_mime_type(
     else:
         with pytest.raises(FileNotDownloadableError):
             getattr(fs, operation)(*args)
-        assert not dest.exists()
+        assert not dest.parent.exists()
     assert len(requests) == len(responses)
     if kind != "shortcut":
         assert urlsplit(requests[-1][0]).path.endswith("/I/export")
@@ -4149,10 +4149,82 @@ def test_cold_bare_folder_read_checks_the_root(mock_drive, trashed, mount):
     fs = filesystem(drive, mount)
     error = FileNotFoundError if trashed else IsADirectoryError
     for attempt in (1, 2):
-        with pytest.raises(error):
-            fs.cat_file("D")
+        with pytest.raises(error) as cold:
+            fs.cat_file("D/")
+        assert cold.value.filename == "D"
         if not trashed:
-            with pytest.raises(IsADirectoryError):
-                fs.open("D")
+            with pytest.raises(IsADirectoryError) as warm:
+                fs.open("gdrive://D", "rb")
+            assert warm.value.filename == cold.value.filename
         assert len(requests) == attempt * len(replies)
         fs.invalidate_cache()
+
+
+@pytest.mark.parametrize("timeout", [False, True], ids=["503", "timeout"])
+def test_cold_metadata_failure_uses_one_retry_budget(
+    mock_drive, mocker, timeout
+):
+    mocker.patch("time.sleep")
+    attempts = 4 if timeout else 16
+    requests, on_request = fail_requests(
+        range(3, 3 + attempts) if timeout else (), TimeoutError("timeout")
+    )
+    drive, _ = mock_drive(
+        error_response(403, "fileNotDownloadable"),
+        error_response(403, "fileNotExportable"),
+        *[error_response(503, "backendError")] * attempts,
+        on_request=on_request,
+    )
+    with pytest.raises(TimeoutError if timeout else ApiRequestError) as caught:
+        filesystem(drive, "D").cat_file("D")
+    if not timeout:
+        assert caught.value.GetField("reason") == "backendError"
+        assert caught.value.__cause__.resp.status == 503
+    assert len(requests) == 2 + attempts
+    assert all("mimeType" in query(req)["fields"][0] for req in requests[2:])
+
+
+@pytest.mark.parametrize("kind", ["shortcut", "spreadsheet"])
+def test_bare_workspace_refusals_reuse_root_type(mock_drive, tmp_path, kind):
+    meta = response({"mimeType": f"application/vnd.google-apps.{kind}"})
+    refusal = error_response(403, "fileNotExportable")
+    export = [refusal] if kind == "spreadsheet" else []
+    drive, requests = mock_drive(
+        error_response(403, "fileNotDownloadable"), refusal, meta, *export
+    )
+    fs = filesystem(drive, "I")
+    with pytest.raises(FileNotDownloadableError):
+        fs.cat_file("I")
+    assert len(requests) == 3
+    with pytest.raises(FileNotDownloadableError):
+        fs.cat_file("I")
+    assert len(requests) == 3 + len(export)
+    drive, requests = mock_drive(meta, *export)
+    with pytest.raises(FileNotDownloadableError):
+        filesystem(drive, "I").get_file("I", tmp_path / "new" / "file")
+    assert len(requests) == 1 + len(export)
+    assert not (tmp_path / "new").exists()
+
+
+@pytest.mark.parametrize(
+    "root,path,reply,expected",
+    [
+        (
+            "I",
+            "I",
+            response({"mimeType": "text/plain", "size": "7"}),
+            {"I": 7},
+        ),
+        ("I", "I", response({"mimeType": SHORTCUT_MIME_TYPE}), {"I": 0}),
+        ("root", "root/absent", listing(), {}),
+        ("I", "I", response(dict(folder("dir", "I"), trashed=True)), {}),
+    ],
+)
+@pytest.mark.parametrize("total", [False, True])
+def test_du_of_a_bare_file_or_missing_path(
+    mock_drive, root, path, reply, expected, total
+):
+    drive, requests = mock_drive(reply)
+    result = filesystem(drive, root).du(path, total=total)
+    assert result == (sum(expected.values()) if total else expected)
+    assert len(requests) == 1

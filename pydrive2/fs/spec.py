@@ -319,7 +319,7 @@ def _unwrap_not_retried():
     except _NotRetried as carried:
         cause = carried.__cause__
         assert cause is not None
-        raise cause from None
+        raise cause from cause.__cause__
 
 
 def _is_not_found(exc):
@@ -1392,10 +1392,10 @@ class GDriveFileSystem(AbstractFileSystem):
             if mime_type == FOLDER_MIME_TYPE:
                 os.makedirs(lpath, exist_ok=True)
                 return
+            stream = self._open_stream(item_id, mime_type, block_size)
             parent = os.path.dirname(os.fspath(lpath))
             if parent:
                 os.makedirs(parent, exist_ok=True)
-            stream = self._open_stream(item_id, mime_type, block_size)
             reported_size = None
             with open(lpath, "wb") as fd:
                 for chunk in iter(_gdrive_retry_repeatable(stream.read), None):
@@ -1429,7 +1429,11 @@ class GDriveFileSystem(AbstractFileSystem):
             )
 
     def _readable_root_type(self):
-        mime_type = self._get_root_metadata().get("mimeType")
+        try:
+            mime_type = self._get_root_metadata().get("mimeType")
+        except Exception as exc:
+            # The metadata lookup already exhausted its own retries.
+            raise _NotRetried from exc
         if mime_type == FOLDER_MIME_TYPE:
             raise IsADirectoryError(
                 errno.EISDIR, os.strerror(errno.EISDIR), self.root
@@ -1444,10 +1448,10 @@ class GDriveFileSystem(AbstractFileSystem):
         # Classify a refused bare ID once, including the root's trash status.
         if item_id == self.root and not mime_type:
             options["get_source_type"] = self._readable_root_type
-        return _gdrive_retry_repeatable(item._OpenBuffer)(
-            acknowledge_abuse=self._acknowledge_abuse,
-            **options,
-        )
+        with _unwrap_not_retried():
+            return _gdrive_retry_repeatable(item._OpenBuffer)(
+                acknowledge_abuse=self._acknowledge_abuse, **options
+            )
 
     def du(self, path, total=True, maxdepth=None, withdirs=False, **kwargs):
         """Bytes used below a path, from one listing of the tree.
