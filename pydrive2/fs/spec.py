@@ -246,7 +246,7 @@ class _ListedItems:
         self.folders: dict[str, bool] = {}  # folder ID -> reachable by name
         self.complete = True
 
-    def record(self, path: str | None, item: _ListedChild) -> None:
+    def record(self, path: str, item: _ListedChild) -> None:
         if not self.complete:
             return
         reachable = (
@@ -256,7 +256,7 @@ class _ListedItems:
         )
         if item.is_folder:
             self.folders[item.id] = reachable
-        if not reachable or path is None:
+        if not reachable:
             return
         known = self.ids.get(path)
         if known is None or item.id < known:
@@ -1330,13 +1330,13 @@ class GDriveFileSystem(AbstractFileSystem):
                 check_empty_root = False
             preferred = _preferred_ids(children, withdirs) if detail else {}
             for item in _drain(children):
-                if item.is_folder and not withdirs:
-                    if listed is not None:
-                        listed.record(None, item)
+                if item.is_folder and not withdirs and listed is None:
                     continue
                 name = posixpath.join(parent, item.name)
                 if listed is not None:
                     listed.record(name, item)
+                    if item.is_folder and not withdirs:
+                        continue
                 if preferred and item.id != preferred.get(item.name, item.id):
                     continue
                 if glob_types is None:

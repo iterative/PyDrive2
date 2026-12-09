@@ -3211,11 +3211,8 @@ def test_recursive_transfer_with_repeated_slash_transfers_listed_file_once(
 def test_transfer_uses_the_public_file_method_patched_on_the_class(
     mock_drive, mocker, tmp_path, operation, hook, source, recursive
 ):
-    # Only a non-recursive literal transfer checks isdir() via metadata.
     literal_non_recursive = source == "root/a.txt" and not recursive
-    metadata = [response(TEXT_FILE)] if literal_non_recursive else []
     drive, requests = mock_drive(
-        *metadata,
         DOWNLOAD if operation == "get" else response({"id": "copy"}),
     )
     fs = filesystem(drive)
@@ -3225,12 +3222,16 @@ def test_transfer_uses_the_public_file_method_patched_on_the_class(
     method = mocker.spy(GDriveFileSystem, hook)
     if operation == "get":
         fs.get(source, str(tmp_path / "out"), recursive=recursive)
+        dest = tmp_path / "out"
+        if source == "root/*.txt":
+            dest = dest / "a.txt"
+        assert dest.read_bytes() == b"data"
     else:
         fs.copy(source, ["root/b.txt"], recursive=recursive)
     method.assert_called_once()
     assert method.call_args.args[:2] == (fs, "root/a.txt")
+    assert len(requests) == 1
     if not literal_non_recursive:
-        assert len(requests) == 1
         lookup.assert_called_once()
 
 
@@ -3675,12 +3676,12 @@ def test_copy_of_a_glob_after_a_listed_destination_became_a_folder_copies_into_i
         listing(folder("source", "S")),
         listing(TEXT_FILE, listed),
         listing(folder("out", "D")),
-        response(folder("out", "D")),
         response({"id": "new-1"}),
         response({"id": "new-2"}),
     )
 
     filesystem(drive).copy("root/source/*", destination)
+    assert len(requests) == 5
 
     copies = [
         (urlsplit(uri).path, json.loads(body))
