@@ -1,15 +1,17 @@
 import gc
 import io
 import json
+import pickle
+import tracemalloc
 import weakref
 from codecs import BOM_UTF8
-from copy import copy
+from copy import copy, deepcopy
 from urllib.parse import urlsplit
 
 import pytest
 from googleapiclient.http import HttpMockSequence
 
-from pydrive2.apiattr import ApiAttribute
+from pydrive2.apiattr import ApiAttribute, ApiResource
 from pydrive2.auth import GoogleAuth
 from pydrive2.drive import GoogleDrive
 from pydrive2.files import (
@@ -822,6 +824,25 @@ def test_set_content_file_follows_directory_symlinks(
         assert file.content.read() == source.read_bytes()
 
 
+def test_clearing_owned_content_allows_metadata_only_update(
+    mock_drive, tmp_path
+):
+    source = tmp_path / "file"
+    source.write_bytes(b"discarded")
+    drive, requests = mock_drive(
+        response({"id": "existing", "name": "renamed"})
+    )
+    file = drive.CreateFile({"id": "existing"})
+    file.SetContentFile(source)
+    stream = file.content
+    file.content = None
+    assert stream.closed
+    file["name"] = "renamed"
+    file.Upload()
+    (update,) = requests
+    assert json.loads(update[2]) == {"name": "renamed"}
+
+
 def test_replacing_content_on_a_copy_closes_only_the_owned_file(
     mock_drive, tmp_path
 ):
@@ -898,3 +919,96 @@ def test_deleting_an_api_attribute_unsets_it(mock_drive):
 def test_api_attribute_can_be_read_from_the_class():
     assert isinstance(GoogleDriveFile.uploaded, ApiAttribute)
     assert isinstance(GoogleAuth.settings, ApiAttribute)
+
+
+def test_set_unknown_attribute_after_listing_raises_attribute_error(
+    mock_drive,
+):
+    drive, _ = mock_drive(response({"files": [{"id": "file", "name": "a"}]}))
+    (file,) = drive.ListFile().GetList()
+    with pytest.raises(AttributeError):
+        file.my_tag = 1
+
+
+def _pickled(protocol):
+    return lambda file: pickle.loads(pickle.dumps(file, protocol=protocol))
+
+
+@pytest.mark.parametrize(
+    "duplicate",
+    [deepcopy] + [_pickled(p) for p in range(pickle.HIGHEST_PROTOCOL + 1)],
+    ids=["deepcopy"]
+    + [f"pickle-{p}" for p in range(pickle.HIGHEST_PROTOCOL + 1)],
+)
+def test_edit_after_duplicating_a_file_leaves_the_original_unchanged(
+    duplicate,
+):
+    original = GoogleDriveFile(
+        metadata={"id": "file", "name": "a"}, uploaded=True
+    )
+    clone = duplicate(original)
+    clone["name"] = "b"
+    clone.uploaded = False
+    assert clone.GetChanges() == {"name": "b"}
+    assert original.GetChanges() == {}
+    assert original.uploaded
+
+
+@pytest.mark.parametrize("initial", [{}, {"a": 1}], ids=["empty", "filled"])
+def test_get_changes_after_editing_an_api_resource_returns_the_edits(initial):
+    resource = ApiResource(initial)
+    resource["a"] = 2
+    assert resource.GetChanges() == {"a": 2}
+
+
+def test_get_changes_after_pickling_an_api_resource_with_protocol_0_keeps_edits():
+    resource = ApiResource({"a": 1})
+    resource["a"] = 2
+    clone = pickle.loads(pickle.dumps(resource, protocol=0))
+    assert clone.GetChanges() == {"a": 2}
+
+
+def test_set_attribute_after_shallow_copy_changes_the_original():
+    original = GoogleDriveFile(
+        metadata={"id": "file", "name": "a"}, uploaded=True
+    )
+    clone = copy(original)
+    clone.uploaded = False
+    clone["name"] = "b"
+    assert original.uploaded is False
+    assert original["name"] == "a"
+
+
+def _listed_file(number):
+    file_id = f"{number:033d}"
+    return {
+        "id": file_id,
+        "name": f"data_{number:05d}.csv",
+        "mimeType": "text/csv",
+        "parents": ["0" * 33],
+        "trashed": False,
+        "size": str(1000 + number),
+        "md5Checksum": f"{number:032x}",
+        "webViewLink": f"https://drive.google.com/file/d/{file_id}/view",
+        "createdTime": "2026-11-30T12:34:56.789Z",
+        "modifiedTime": "2026-12-01T01:02:03.456Z",
+    }
+
+
+def test_get_list_after_a_thousand_files_keeps_under_1600_bytes_each(
+    mock_drive,
+):
+    page = response({"files": [_listed_file(n) for n in range(1000)]})
+    drive, _ = mock_drive(page, page)
+    # The first listing builds the client's caches, so the second is measured.
+    drive.ListFile().GetList()
+    tracemalloc.start()
+    try:
+        before = tracemalloc.get_traced_memory()[0]
+        files = drive.ListFile().GetList()
+        kept = tracemalloc.get_traced_memory()[0] - before
+    finally:
+        tracemalloc.stop()
+    assert len(files) == 1000
+    # CPython 3.11 retains about 1,530 bytes per file here (2,118 on main).
+    assert kept / len(files) < 1600

@@ -9,6 +9,8 @@ from pathlib import Path
 from shutil import rmtree
 from uuid import uuid4
 
+from googleapiclient.http import MediaIoBaseUpload
+
 from pydrive2.files import FOLDER_MIME_TYPE, ApiRequestError
 from pydrive2.settings import LoadSettingsFile
 
@@ -81,6 +83,20 @@ def pydrive_retry(call, *args, **kwargs):
         except PyDriveRetriableError:
             time.sleep(min(0.5 * 1.618**attempt, 20))
     return _call_once(call, *args, **kwargs)
+
+
+def upload_in_parts(monkeypatch, part_size):
+    """Send resumable uploads in parts of part_size and record each upload."""
+    uploads = []
+
+    def media(*args, **kwargs):
+        upload = MediaIoBaseUpload(*args, **kwargs, chunksize=part_size)
+        uploads.append(upload)
+        return upload
+
+    # PyDrive2 has no option for the part size, which is 100 MiB.
+    monkeypatch.setattr("pydrive2.files.MediaIoBaseUpload", media)
+    return uploads
 
 
 def pydrive_list_item(drive, query, max_results=1000):

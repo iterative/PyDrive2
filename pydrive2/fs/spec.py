@@ -355,33 +355,49 @@ def _is_connection_failure(exc):
     )
 
 
-def _gdrive_retry(func, *, connection_failures=False, server_errors=True):
+def _gdrive_retry(
+    func,
+    *,
+    connection_failures=False,
+    server_errors=True,
+    delete_conflict_retries=0,
+):
     def should_retry(exc):
         if not isinstance(exc, ApiRequestError):
             return False
 
         error_code = exc.error.get("code", 0)
-        result = False
         if error_code == 429 or (server_errors and 500 <= error_code < 600):
-            result = True
-
-        if error_code == 403:
-            result = exc.GetField("reason") in [
-                "userRateLimitExceeded",
-                "rateLimitExceeded",
-            ]
-        return result
+            return True
+        return error_code == 403 and exc.GetField("reason") in (
+            "userRateLimitExceeded",
+            "rateLimitExceeded",
+        )
 
     @wraps(func)
     def retrying(*args, **kwargs):
         # 16 tries, start at 0.5s, multiply by golden ratio, cap at 20s
         drive_retries = 15
         connection_retries = _CONNECTION_RETRIES if connection_failures else 0
+        conflict_retries = delete_conflict_retries
         retries = 0
         while True:
             try:
                 return func(*args, **kwargs)
             except Exception as exc:
+                if (
+                    conflict_retries
+                    and isinstance(exc, ApiRequestError)
+                    and exc.error.get("code") == 409
+                    and exc.GetField("reason") == "conflict"
+                ):
+                    # An immediate retry on the same ID can finish a delete
+                    # just after a write. Keep rate-limit backoff independent.
+                    conflict_retries -= 1
+                    logger.debug(
+                        "Retrying permanent delete after Drive conflict"
+                    )
+                    continue
                 if connection_retries and _is_connection_failure(exc):
                     connection_retries -= 1
                 elif drive_retries and should_retry(exc):
@@ -1511,9 +1527,11 @@ class GDriveFileSystem(AbstractFileSystem):
     def _gdrive_delete_file(self, item_id, *, empty_directory=None):
         attempts = count()
         with _unwrap_not_retried():
-            _gdrive_retry_repeatable(self._gdrive_delete_once)(
-                item_id, empty_directory, attempts
-            )
+            _gdrive_retry(
+                self._gdrive_delete_once,
+                connection_failures=True,
+                delete_conflict_retries=0 if self._trash_only else 2,
+            )(item_id, empty_directory, attempts)
 
     def _gdrive_delete_once(self, item_id, empty_directory, attempts):
         # it does not create a file on the remote
