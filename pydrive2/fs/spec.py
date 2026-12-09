@@ -29,15 +29,10 @@ from fsspec.implementations.local import (
     trailing_sep,
 )
 from fsspec.spec import AbstractFileSystem
-from fsspec.utils import other_paths
+from fsspec.utils import check_contained, other_paths
 from google.auth.exceptions import TransportError
 from google.oauth2 import service_account
 from httplib2 import ServerNotFoundError
-
-try:
-    from fsspec.utils import check_contained
-except ImportError:
-    check_contained = None
 
 from pydrive2.auth import (
     AuthenticationError,
@@ -1448,7 +1443,7 @@ class GDriveFileSystem(AbstractFileSystem):
         lpaths = self._transfer_destinations(
             rpath, rpaths, lpath, dest_is_dir=dest_is_dir
         )
-        if isinstance(lpath, str) and check_contained is not None:
+        if isinstance(lpath, str):
             check_contained(lpath, lpaths)
         callback.set_size(len(lpaths))
         for dst, src in callback.wrap(zip(lpaths, rpaths)):
