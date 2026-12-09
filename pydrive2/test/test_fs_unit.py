@@ -2847,7 +2847,8 @@ def test_write_after_overlapping_moves_updates_the_file_a_fresh_lookup_reads(
         "mimeType": "text/plain",
         "parents": ["D"],
     }
-    a, z = dict(old, id="A"), dict(old, id="Z")
+    a = dict(old, id="A", md5Checksum="digest-A")
+    z = dict(old, id="Z", md5Checksum="digest-Z")
     delayed, fast = (a, z) if first_move_visible else (z, a)
     survivors = [z] if first_move_visible else [z, a]
     expected = min(f["id"] for f in survivors)
@@ -2918,10 +2919,9 @@ def test_write_after_overlapping_moves_updates_the_file_a_fresh_lookup_reads(
     reader, reads = mock_drive(
         listing(folder("dir", "D")),
         listing(*survivors),
-        response(dict(old, md5Checksum="digest")),
     )
-    assert filesystem(reader).info(dest)["checksum"] == "digest"
-    assert sent(reads)[-1] == ("GET", expected)
+    assert filesystem(reader).info(dest)["checksum"] == f"digest-{expected}"
+    assert sent(reads) == [("GET", "files"), ("GET", "files")]
 
 
 @pytest.mark.parametrize("trash_only", [True, False])
