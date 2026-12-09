@@ -1283,19 +1283,25 @@ class GDriveFileSystem(AbstractFileSystem):
             stream = _ReadProgress(stream, callback.relative_update)
         # Threads of this filesystem that write the same path take turns.
         with self._creation_lock(parent_id, name):
-            known = self._dirs.known_files.get(parents, name)
-            folder = self._dirs.first_child_folder(parents, name)
-            if folder is not None and (known is None or folder < known[0]):
-                raise IsADirectoryError(
-                    errno.EISDIR, os.strerror(errno.EISDIR), rpath
-                )
+            candidates = list(parents)
             with _unwrap_not_retried():
-                if known is not None:
+                while True:
+                    known = self._dirs.known_files.get(candidates, name)
+                    folder = self._dirs.first_child_folder(parents, name)
+                    if folder is not None and (
+                        known is None or folder < known[0]
+                    ):
+                        raise IsADirectoryError(
+                            errno.EISDIR, os.strerror(errno.EISDIR), rpath
+                        )
+                    if known is None:
+                        break
                     item = self._gdrive_replace_known(
                         rpath, name, known, stream
                     )
                     if item is not None:
                         return item
+                    candidates.remove(known[2])
                 item = self._gdrive_upload_fobj(name, parent_id, stream)
             self._dirs.file_added(parent_id, name)
             if parent_id in _ROOT_ALIASES and item.get("parents"):
@@ -1353,7 +1359,12 @@ class GDriveFileSystem(AbstractFileSystem):
         ):
             return item
         # Another client deleted, trashed, moved or renamed the file.
-        self._dirs.known_files.discard(parent, name)
+        gone_at_every_parent = (
+            item is None or item.get("trashed") or item.get("name") != name
+        )
+        self._dirs.known_files.discard(
+            parent, name, aliases_of=file_id if gone_at_every_parent else None
+        )
         return None
 
     def put_file(self, lpath, rpath, callback=None, **kwargs):

@@ -555,7 +555,9 @@ class KnownFiles:
         self.discard(
             item.parent,
             item.name,
-            aliases_of=item.id if item.ambiguous else None,
+            aliases_of=item.id
+            if item.ambiguous or item.parent is None
+            else None,
         )
 
     def discard(self, parent, name, *, aliases_of=None):

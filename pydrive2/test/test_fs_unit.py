@@ -4562,3 +4562,35 @@ def test_refused_replacement_keeps_the_known_file(mock_drive):
             fs.pipe_file("root/item", b"new")
         assert error.value.errno == errno.EACCES
     assert [r[1] for r in requests] == ["GET", "PATCH", "PATCH"]
+
+
+def test_stale_write_rechecks_other_known_parents(mock_drive):
+    first = dict(TEXT_FILE, id="A", parents=["P"])
+    second = dict(first, id="B", parents=["Q"])
+    drive, requests = mock_drive(
+        listing(folder("dup", "P"), folder("dup", "Q")),
+        listing(first, second),
+        error_response(404, "notFound"),
+        response(second),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/dup/a.txt")
+    fs.pipe_file("root/dup/a.txt", b"new")
+    assert [
+        urlsplit(r[0]).path.rsplit("/", 1)[1]
+        for r in requests
+        if r[1] == "PATCH"
+    ] == ["A", "B"]
+    assert len(requests) == 4
+
+
+def test_stale_write_refuses_a_surviving_known_folder(mock_drive):
+    drive, requests = mock_drive(
+        listing(TEXT_FILE, folder("a.txt", "Z")),
+        error_response(404, "notFound"),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/a.txt")
+    with pytest.raises(IsADirectoryError):
+        fs.pipe_file("root/a.txt", b"new")
+    assert [r[1] for r in requests] == ["GET", "PATCH"]
