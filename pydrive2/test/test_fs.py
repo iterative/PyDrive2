@@ -27,9 +27,8 @@ TEST_GDRIVE_REPO_BUCKET = "root"
 
 
 @pytest.fixture(scope="module")
-def base_remote_dir():
-    path = TEST_GDRIVE_REPO_BUCKET + "/" + str(uuid.uuid4())
-    return path
+def base_remote_dir(run_folder):
+    return f"{TEST_GDRIVE_REPO_BUCKET}/{run_folder['name']}/{uuid.uuid4()}"
 
 
 @pytest.fixture
@@ -38,24 +37,22 @@ def remote_dir(base_remote_dir):
 
 
 @pytest.fixture(scope="module")
-def fs_factory(base_remote_dir, service_auth):
+def fs_factory(base_remote_dir, service_auth, run_folder):
     base_item = None
     GDriveFileSystem.cachable = False
 
     def _create_fs():
         nonlocal base_item
-        _, base = base_remote_dir.split("/", 1)
+        base = posixpath.basename(base_remote_dir)
         fs = GDriveFileSystem(base_remote_dir, service_auth)
         if base_item is None:
-            base_item = fs._gdrive_create_dir("root", base)
+            base_item = fs._gdrive_create_dir(run_folder["id"], base)
 
         return fs, base_item
 
     yield _create_fs
 
     GDriveFileSystem.cachable = True
-    fs = GDriveFileSystem(base_remote_dir, service_auth)
-    fs.rm_file(base_remote_dir)
 
 
 @pytest.fixture
@@ -64,9 +61,9 @@ def fs(fs_factory):
 
 
 @pytest.mark.manual
-def test_fs_oauth(base_remote_dir):
+def test_fs_oauth():
     GDriveFileSystem(
-        base_remote_dir,
+        TEST_GDRIVE_REPO_BUCKET,
         client_id="47794215776-cd9ssb6a4vv5otkq6n0iadpgc4efgjb1.apps.googleusercontent.com",
         client_secret="i2gerGA7uBjZbR08HqSOSt9Z",
     )
@@ -276,7 +273,8 @@ def test_basic_ops_caching(fs, remote_dir, monkeypatch):
     leaf = remote_dir + "/a/b/c"
     path = leaf + "/test.txt"
     fs.touch(path)
-    assert len(queries) == 5
+    # One listing per folder below root.
+    assert len(queries) == leaf.count("/")
 
     for operation, target, expected in (
         (fs.exists, path, True),
@@ -741,13 +739,11 @@ def test_write_whose_answers_keep_getting_lost_stops_with_one_result(
     fs_factory,
     remote_dir,
     lose_answers,
-    mocker,
     method,
     path_end,
     write,
     left,
 ):
-    mocker.patch("time.sleep")
     fs.pipe_file(remote_dir + "/source", b"data")
     lost = lose_answers(method, path_end, times=10)
     with pytest.raises(ConnectionResetError):
@@ -784,17 +780,15 @@ def test_delete_after_drive_did_it_and_the_answer_was_lost_removes_the_file(
 
 
 @pytest.fixture
-def workspace_files(service_auth, request):
-    """A Google Doc and a shortcut to it, in the root of the Drive."""
-    drive = GoogleDrive(service_auth)
+def workspace_files(new_file, run_folder):
+    """A Google Doc and a shortcut to it, by their path below root."""
     name = uuid.uuid4().hex
-    document = drive.CreateFile(
+    document = new_file(
         {"name": name, "mimeType": "application/vnd.google-apps.document"}
     )
     document.SetContentString("text")
     pydrive_retry(document.Upload, media_mime_type="text/plain")
-    request.addfinalizer(lambda: pydrive_retry(document.Delete))
-    shortcut = drive.CreateFile(
+    shortcut = new_file(
         {
             "name": name + "-link",
             "mimeType": "application/vnd.google-apps.shortcut",
@@ -802,8 +796,7 @@ def workspace_files(service_auth, request):
         }
     )
     pydrive_retry(shortcut.Upload)
-    request.addfinalizer(lambda: pydrive_retry(shortcut.Delete))
-    return name
+    return f"{run_folder['name']}/{name}"
 
 
 def test_cp_file_copies_a_google_doc_which_drive_gives_its_own_id(

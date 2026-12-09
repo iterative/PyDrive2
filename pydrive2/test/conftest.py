@@ -1,4 +1,5 @@
 import json
+import uuid
 from itertools import count
 from urllib.parse import parse_qs, urlsplit
 
@@ -9,7 +10,15 @@ from googleapiclient.http import HttpMockSequence
 
 from pydrive2.auth import GoogleAuth
 from pydrive2.drive import GoogleDrive
-from pydrive2.test.test_util import settings_file_path, setup_credentials
+from pydrive2.files import FOLDER_MIME_TYPE
+from pydrive2.test.test_util import (
+    RUN_FOLDER_PREFIX,
+    delete_run_folder,
+    pydrive_retry,
+    remove_old_run_folders,
+    settings_file_path,
+    setup_credentials,
+)
 
 
 class DriveHttpMock(HttpMockSequence):
@@ -40,13 +49,47 @@ class DriveHttpMock(HttpMockSequence):
         )
 
 
-@pytest.fixture(scope="module")
-def service_auth(tmp_path_factory):
+def _service_auth(tmp_path_factory):
     setup_credentials()
     tmpdir = tmp_path_factory.mktemp("settings")
     auth = GoogleAuth(settings_file_path("default.yaml", wkdir=tmpdir))
     auth.ServiceAuth()
     return auth
+
+
+@pytest.fixture(scope="module")
+def service_auth(tmp_path_factory):
+    return _service_auth(tmp_path_factory)
+
+
+@pytest.fixture(scope="session")
+def run_folder(tmp_path_factory):
+    """A folder in root that holds everything this session's tests create."""
+    drive = GoogleDrive(_service_auth(tmp_path_factory))
+    remove_old_run_folders(drive)
+    folder = drive.CreateFile(
+        {
+            "name": RUN_FOLDER_PREFIX + uuid.uuid4().hex,
+            "mimeType": FOLDER_MIME_TYPE,
+        }
+    )
+    pydrive_retry(folder.Upload)
+    yield folder
+    # Drive deletes what the folder holds in the background.
+    delete_run_folder(folder)
+
+
+@pytest.fixture(scope="module")
+def new_file(service_auth, run_folder):
+    """Make a file object that uploads into the run folder."""
+    drive = GoogleDrive(service_auth)
+
+    def make(metadata=None):
+        return drive.CreateFile(
+            {"parents": [run_folder["id"]], **(metadata or {})}
+        )
+
+    return make
 
 
 @pytest.fixture

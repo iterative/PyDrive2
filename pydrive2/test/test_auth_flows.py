@@ -348,13 +348,12 @@ def test_request_whose_token_refresh_fails_raises_refresh_error(
 
 @pytest.mark.drive
 def test_download_whose_refresh_fails_after_the_first_chunk_raises_refresh_error(
-    service_auth, request, monkeypatch
+    service_auth, new_file, monkeypatch
 ):
     drive = GoogleDrive(service_auth)
-    file = drive.CreateFile({"name": uuid.uuid4().hex})
+    file = new_file({"name": uuid.uuid4().hex})
     file.SetContentString("x" * 2048)
     pydrive_retry(file.Upload)
-    request.addfinalizer(lambda: pydrive_retry(file.Delete))
     reader = drive.CreateFile({"id": file["id"]})
     stream = reader.GetContentIOBuffer(chunksize=1024)
     assert stream.read() == b"x" * 1024
