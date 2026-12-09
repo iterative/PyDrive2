@@ -14,7 +14,7 @@ import threading
 import time
 from collections import deque
 from contextlib import contextmanager, nullcontext, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import wraps
 from http.client import IncompleteRead
 from itertools import count, islice, pairwise
@@ -55,6 +55,10 @@ _LIST_FIELDS = (
     f"files(id,name,parents,{_INFO_FIELDS},{_SHORTCUT_FIELDS})"
 )
 _NAME_FIELDS = "nextPageToken,incompleteSearch,files(id,name,parents,mimeType)"
+_DOWNLOAD_NAMES = (
+    "nextPageToken,incompleteSearch,"
+    f"files(id,name,parents,mimeType,{_SHORTCUT_FIELDS})"
+)
 _MAX_QUERY_TERMS = 50
 _CONNECTION_RETRIES = 3
 # One request for IDs covers this many new files and folders.
@@ -154,6 +158,15 @@ class _ListedChild:
             return _directory_entry(name)
         return _regular_file_entry(name, self.size, self.checksum)
 
+    @property
+    def folder_target(self):
+        if (
+            self.mime_type == _SHORTCUT_MIME_TYPE
+            and self.target_mime_type == FOLDER_MIME_TYPE
+        ):
+            return self.target_id
+        return None
+
 
 @dataclass(frozen=True, slots=True)
 class _Download:
@@ -168,6 +181,15 @@ class _Download:
 
 
 @dataclass(slots=True)
+class _LinkedDirectory:
+    fs: "GDriveFileSystem"
+    id: str
+    ancestors: frozenset[str]
+    # Physical parent edges are shared by all directories in this subtree.
+    parents: dict[str, str | None] = field(default_factory=dict)
+
+
+@dataclass(slots=True, repr=False)
 class _GetCall:
     """One get() call, which names local files after remote ones."""
 
@@ -176,6 +198,209 @@ class _GetCall:
     refused_exports: list[str] | None
     written: set[str] = field(default_factory=set)
     file_ids: set[tuple[int, int]] = field(default_factory=set)
+    # Aliases belong to this download. Never publish them in the directory
+    # cache used to resolve uploads, moves and deletes.
+    linked_dirs: dict[str, _LinkedDirectory] = field(default_factory=dict)
+    linked_files: dict[str, _ListedChild] = field(default_factory=dict)
+    targets: dict[str, "GDriveFileSystem | None"] = field(default_factory=dict)
+    root_ids: dict[str, str] = field(default_factory=dict)
+
+    def link_folder(self, fs, path, target, ancestors):
+        if target in ancestors:
+            logger.warning(
+                "Skipping %s: folder shortcut points to an ancestor", path
+            )
+            return None
+        if target not in self.targets:
+            target_fs = GDriveFileSystem(
+                target, google_auth=fs.client.auth, skip_instance_cache=True
+            )
+            try:
+                metadata = target_fs._get_root_metadata()
+            except FileNotFoundError:
+                metadata = {}
+            self.targets[target] = (
+                target_fs
+                if metadata.get("mimeType") == FOLDER_MIME_TYPE
+                else None
+            )
+        mount = self.targets[target]
+        if mount is None:
+            message = (
+                f"{path} is a shortcut to a folder that is gone "
+                "or not shared with this account"
+            )
+            if path in self.explicit_sources:
+                raise FileNotDownloadableError(message)
+            logger.warning("Skipping %s: %s", path, message)
+            return None
+        branch = _LinkedDirectory(mount, target, ancestors)
+        self.linked_dirs[path] = branch
+        return branch
+
+    def resolve_link_child(self, fs, root, base, last, match):
+        """Resolve a source such as root/link/subdir without caching alias paths."""
+        item = min(match.files, key=attrgetter("id"), default=None)
+        if item is None or not item.folder_target:
+            return _PathMatch([])
+        path = posixpath.join(root, last)
+        branch = self.link_folder(fs, path, item.folder_target, frozenset())
+        for name in base[len(last) + 1 :].split("/"):
+            if branch is None:
+                return _PathMatch([])
+            mount = branch.fs
+            with mount._dirs.listing(
+                mount._dirs.generation, [branch.id], name=name
+            ) as listing:
+                item = min(
+                    mount._list_children(listing),
+                    key=attrgetter("id"),
+                    default=None,
+                )
+            if item is None:
+                return _PathMatch([])
+            path = posixpath.join(path, name)
+            ancestors = branch.ancestors | {branch.id}
+            if item.folder_target:
+                branch = self.link_folder(
+                    mount, path, item.folder_target, ancestors
+                )
+            elif item.is_folder:
+                branch = _LinkedDirectory(mount, item.id, ancestors)
+                self.linked_dirs[path] = branch
+            else:
+                self.linked_files[path] = item
+                branch = None
+        if branch is not None:
+            return _PathMatch([branch.id])
+        return (
+            _PathMatch([], [item])
+            if path in self.linked_files
+            else _PathMatch([])
+        )
+
+    def ancestors(self, fs, parent, parents, inherited):
+        ids = set(inherited)
+        while parent is not None and parent not in ids:
+            ids.add(parent)
+            if parent in _ROOT_ALIASES:
+                if parent not in self.root_ids:
+                    self.root_ids[parent] = fs._gdrive_root_id(parent)
+                ids.add(self.root_ids[parent])
+            parent = parents.get(parent)
+        return frozenset(ids)
+
+    def walk(self, fs, start, ids, generation, maxdepth, fields):
+        inherited = frozenset[str]()
+        if branch := self.linked_dirs.get(start):
+            fs, ids = branch.fs, [branch.id]
+            generation = fs._dirs.generation
+            inherited = self.ancestors(
+                fs,
+                branch.parents.get(branch.id),
+                branch.parents,
+                branch.ancestors,
+            )
+        pending = [(fs, start, ids, generation, maxdepth, inherited)]
+        while pending:
+            mount, prefix, ids, generation, limit, inherited = pending.pop()
+            parents: dict[str, str | None] = {}
+            linked = prefix in self.linked_dirs
+            for parent, children in mount._walk_folders(
+                prefix,
+                ids,
+                generation,
+                limit,
+                fields,
+                download_ancestors=inherited,
+            ):
+                if not linked:
+                    parents.update(
+                        (item.id, item.parent)
+                        for item in children
+                        if item.is_folder
+                    )
+                    if not any(item.folder_target for item in children):
+                        yield parent, children
+                        continue
+                rows = []
+                for item in children:
+                    if not linked and not item.folder_target:
+                        rows.append(item)
+                        continue
+                    if (
+                        item.name in ("", ".", "..")
+                        or os.path.basename(item.name) != item.name
+                    ):
+                        raise ValueError(
+                            f"Cannot represent Drive name {item.name!r} under {parent}"
+                        )
+                    path = posixpath.join(parent, item.name)
+                    if item.is_folder:
+                        parents[item.id] = item.parent
+                        self.linked_dirs[path] = _LinkedDirectory(
+                            mount, item.id, inherited, parents
+                        )
+                    elif item.folder_target:
+                        chain = self.ancestors(
+                            mount, item.parent, parents, inherited
+                        )
+                        branch = self.link_folder(
+                            mount, path, item.folder_target, chain
+                        )
+                        if branch is None:
+                            continue
+                        remaining = (
+                            None
+                            if limit is None
+                            else limit - (path.count("/") - prefix.count("/"))
+                        )
+                        if remaining is None or remaining > 0:
+                            pending.append(
+                                (
+                                    branch.fs,
+                                    path,
+                                    [branch.id],
+                                    branch.fs._dirs.generation,
+                                    remaining,
+                                    chain,
+                                )
+                            )
+                        item = replace(item, is_folder=True)
+                    elif linked:
+                        previous = self.linked_files.get(path)
+                        if previous is None or item.id < previous.id:
+                            self.linked_files[path] = item
+                    rows.append(item)
+                yield parent, rows
+
+
+class _RecursiveDownload(AbstractFileSystem):
+    """Give fsspec's get() this transfer's view of folder shortcuts."""
+
+    cachable = False
+
+    def __init__(self, fs, call):
+        super().__init__()
+        self.fs = fs
+        self.call = call
+
+    def expand_path(self, path, recursive=False, maxdepth=None, **kwargs):
+        # Older fsspec versions drop get() kwargs during path expansion
+        # and when converting a single source to a list.
+        paths = [path] if isinstance(path, (str, os.PathLike)) else path
+        kwargs["_get_call"] = self.call
+        return self.fs.expand_path(paths, recursive, maxdepth, **kwargs)
+
+    def isdir(self, path):
+        if path in self.call.linked_dirs:
+            return True
+        if path in self.call.linked_files:
+            return False
+        return self.fs.isdir(path)
+
+    def get_file(self, rpath, lpath, **kwargs):
+        return self.fs.get_file(rpath, lpath, **kwargs)
 
 
 class _SkippedDownload(Exception):
@@ -1314,7 +1539,16 @@ class GDriveFileSystem(AbstractFileSystem):
                     listing.files.add((parent, names[file_path]))
         return entries
 
-    def _walk_folders(self, start, start_ids, generation, maxdepth, fields):
+    def _walk_folders(
+        self,
+        start,
+        start_ids,
+        generation,
+        maxdepth,
+        fields,
+        *,
+        download_ancestors=None,
+    ):
         frontier = dict.fromkeys(start_ids, start)
         to_list = self._dirs.warm_parents(frontier, maxdepth, generation)
         depth = 0
@@ -1338,6 +1572,35 @@ class GDriveFileSystem(AbstractFileSystem):
                     by_path[parent_path].extend(children.pop(parent))
                 else:
                     by_path[parent_path] = children.pop(parent)
+            if download_ancestors is not None:
+                for parent_path, siblings in by_path.items():
+                    # A shortcut and another item can have the same Drive
+                    # name. Resolve that path by the same ID order as a read.
+                    names = {
+                        item.name for item in siblings if item.folder_target
+                    }
+                    preferred = (
+                        _preferred_ids(
+                            (item for item in siblings if item.name in names),
+                            True,
+                        )
+                        if names
+                        else {}
+                    )
+                    if preferred or download_ancestors:
+                        kept = []
+                        for item in siblings:
+                            if (
+                                item.is_folder
+                                and item.id in download_ancestors
+                            ):
+                                logger.warning(
+                                    "Skipping %s: folder is already an ancestor",
+                                    posixpath.join(parent_path, item.name),
+                                )
+                            elif item.id == preferred.get(item.name, item.id):
+                                kept.append(item)
+                        by_path[parent_path] = kept
             if depth == maxdepth:
                 yield from by_path.items()
                 return
@@ -1370,31 +1633,75 @@ class GDriveFileSystem(AbstractFileSystem):
         root, base = self._split_mounted_path(path)
         if maxdepth is not None and maxdepth < 1:
             raise ValueError("maxdepth must be at least 1")
-        resolver = self._resolver()
-        try:
-            match = resolver.resolve(
-                base, folders_only=not (withdirs and detail)
-            )
-        except FileNotFoundError:
-            # The root is in the trash, so nothing under it exists.
-            return {} if detail else []
         start = posixpath.join(root, base).rstrip("/")
+        call = kwargs.get("_get_call")
+        if call is not None and not call.recursive:
+            call = None
+        if call and start in call.linked_files:
+            item = call.linked_files[start]
+            return {start: item.entry(start)} if detail else [start]
+        if call and start in call.linked_dirs:
+            match = _PathMatch([call.linked_dirs[start].id])
+            generation = None
+        else:
+            resolver = self._resolver()
+            try:
+                last, match = resolver._walk(
+                    base, folders_only=not (withdirs and detail)
+                )
+                if last != base:
+                    match = (
+                        call.resolve_link_child(self, root, base, last, match)
+                        if call
+                        else _PathMatch([])
+                    )
+            except FileNotFoundError:
+                return {} if detail else []
+            generation = resolver.generation
         check_empty_root = False
-        if not base and root not in _ROOT_ALIASES:
+        if (
+            not base
+            and root not in _ROOT_ALIASES
+            and not (call and start in call.linked_dirs)
+        ):
             if self._root_metadata.get("mimeType") == FOLDER_MIME_TYPE:
                 check_empty_root = withdirs
             else:
                 try:
-                    entry = self.info(start)
+                    if call:
+                        metadata = self._get_root_metadata(
+                            start,
+                            fresh=True,
+                            fields=f"driveId,trashed,{_INFO_FIELDS},{_SHORTCUT_FIELDS}",
+                        )
+                        entry = _file_entry(start, metadata)
+                    else:
+                        entry = self.info(start)
                 except FileNotFoundError:
                     return {} if detail else []
                 if entry["type"] == "file":
-                    return {start: entry} if detail else [start]
+                    if (
+                        not call
+                        or metadata.get("mimeType") != _SHORTCUT_MIME_TYPE
+                    ):
+                        return {start: entry} if detail else [start]
+                    item = _ListedChild.from_drive(
+                        None, dict(metadata, id=root, name=root)
+                    )
+                    match = _PathMatch([], [item])
         file = min(match.files, key=lambda item: item.id, default=None)
         if not match.folders:
-            if file is not None:
+            if file is None:
+                return {} if detail else []
+            if call and file.folder_target:
+                if not call.link_folder(
+                    self, start, file.folder_target, frozenset()
+                ):
+                    return {} if detail else []
+                match.folders = [file.folder_target]
+                file = None
+            else:
                 return {start: file.entry(start)} if detail else [start]
-            return {} if detail else []
 
         contents = []
         if withdirs:
@@ -1403,9 +1710,21 @@ class GDriveFileSystem(AbstractFileSystem):
                 entry = file.entry(start)
             contents.append(entry)
         fields = _LIST_FIELDS if detail else _NAME_FIELDS
-        for parent, children in self._walk_folders(
-            start, match.folders, resolver.generation, maxdepth, fields
-        ):
+        walk = (
+            call.walk(
+                self,
+                start,
+                match.folders,
+                generation,
+                maxdepth,
+                _LIST_FIELDS if detail else _DOWNLOAD_NAMES,
+            )
+            if call
+            else self._walk_folders(
+                start, match.folders, generation, maxdepth, fields
+            )
+        )
+        for parent, children in walk:
             if children:
                 check_empty_root = False
             preferred = _preferred_ids(children, withdirs) if detail else {}
@@ -1480,8 +1799,8 @@ class GDriveFileSystem(AbstractFileSystem):
         )
 
     @_gdrive_retry_repeatable
-    def _gdrive_root_id(self):
-        root = self.client.CreateFile({"id": "root"})
+    def _gdrive_root_id(self, alias="root"):
+        root = self.client.CreateFile({"id": alias})
         root.FetchMetadata(fields="id")
         return root["id"]
 
@@ -1574,9 +1893,9 @@ class GDriveFileSystem(AbstractFileSystem):
 
         Google Docs, Sheets, Slides and Drawings are saved as .docx, .xlsx,
         .pptx and .svg files. When the local name comes from the remote
-        name, it gets that extension. A recursive copy follows shortcuts to
-        files and skips what Drive has no download for, such as a Google
-        Form or a shortcut to a folder. When two items get the same local
+        name, it gets that extension. A recursive copy follows shortcuts
+        to files and folders and skips shortcuts back to an ancestor.
+        Google Forms are skipped with a warning. When two items get the same local
         name, the first one is kept and the other is skipped with a warning.
         Refused exports found during recursion are reported together after
         the copy. Set on_error="ignore" to log and skip those exports.
@@ -1591,7 +1910,8 @@ class GDriveFileSystem(AbstractFileSystem):
             else set(),
             [] if on_error == "raise" else None,
         )
-        super().get(
+        get = _RecursiveDownload(self, call).get if recursive else super().get
+        get(
             rpath,
             lpath,
             recursive,
@@ -1620,7 +1940,20 @@ class GDriveFileSystem(AbstractFileSystem):
             else None
         )
         try:
-            download = self._readable(rpath)
+            if call and rpath in call.linked_dirs:
+                os.makedirs(lpath, exist_ok=True)
+                return
+            item = call.linked_files.get(rpath) if call else None
+            if item is None:
+                download = self._readable(rpath)
+            else:
+                download = _download_of(
+                    rpath,
+                    item.id,
+                    item.mime_type,
+                    item.target_id,
+                    item.target_mime_type,
+                )
         except FileNotDownloadableError as exc:
             if discovered is None:
                 raise

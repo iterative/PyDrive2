@@ -953,7 +953,7 @@ def test_folder_id_root_trashed_by_another_client_is_missing_with_or_without_cac
 
 @pytest.fixture
 def google_files(fs, remote_dir):
-    """A folder of Google files, a plain file and two shortcuts."""
+    """A folder of Google files, a plain file and shortcuts."""
     fs.pipe_file(remote_dir + "/data.txt", b"data")
     name = posixpath.basename(remote_dir)
     (folder,) = fs.client.ListFile({"q": f"name = '{name}'"}).GetList()
@@ -988,18 +988,36 @@ def google_files(fs, remote_dir):
 def test_recursive_get_after_google_files_writes_office_files_and_skips_the_rest(
     fs, tmp_path, google_files, caplog
 ):
+    archive = f"{google_files}/archive"
+    fs.makedirs(archive)
+    fs.pipe_file(f"{archive}/note.txt", b"archive")
+    alias = fs.client.CreateFile(
+        {
+            "name": "old-reports",
+            "parents": [fs._get_item_id(google_files)],
+            "mimeType": "application/vnd.google-apps.shortcut",
+            "shortcutDetails": {"targetId": fs._get_item_id(archive)},
+        }
+    )
+    pydrive_retry(alias.Upload)
     target = tmp_path / "target"
     fs.get(google_files, str(target), recursive=True)
     office = ["doc-link.docx", "doc.docx", "sheet.xlsx", "slides.pptx"]
     assert sorted(os.listdir(target)) == sorted(
-        [*office, "data.txt", "drawing.svg"]
+        [*office, "data.txt", "drawing.svg", "archive", "old-reports"]
     )
+    for directory in ("archive", "old-reports"):
+        assert (target / directory / "note.txt").read_bytes() == b"archive"
     assert {name: (target / name).read_bytes()[:2] for name in office} == (
         dict.fromkeys(office, b"PK")
     )
     assert b"<svg" in (target / "drawing.svg").read_bytes()
     assert (target / "data.txt").read_bytes() == b"data"
     skipped = [m for m in caplog.messages if m.startswith("Skipping ")]
+    assert (
+        f"Skipping {google_files}/folder-link: folder shortcut points to an ancestor"
+        in skipped
+    )
     assert sorted(m.split(":")[0] for m in skipped) == [
         f"Skipping {google_files}/folder-link",
         f"Skipping {google_files}/form",

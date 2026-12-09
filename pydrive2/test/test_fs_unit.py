@@ -4076,6 +4076,124 @@ DOCX = (
 )
 
 
+def folder_link(name, target):
+    return {
+        "id": "shortcut-" + name,
+        "name": name,
+        "mimeType": "application/vnd.google-apps.shortcut",
+        "shortcutDetails": {
+            "targetId": target,
+            "targetMimeType": FOLDER_MIME_TYPE,
+        },
+    }
+
+
+@pytest.mark.parametrize("maxdepth", [1, None])
+def test_recursive_get_from_a_folder_shortcut_uses_its_target_drive(
+    mock_drive, tmp_path, maxdepth
+):
+    replies = [
+        listing(folder_link("portal", "A")),
+        response({"mimeType": FOLDER_MIME_TYPE, "driveId": "other-drive"}),
+        listing(GOOGLE_DOC, folder("sub", "B")),
+    ]
+    if maxdepth is None:
+        replies.append(listing(NOTE))
+    replies.append(({"status": "200"}, b"PK"))
+    if maxdepth is None:
+        replies.append(DOWNLOAD)
+    drive, requests = mock_drive(*replies)
+    out = tmp_path / "out"
+    filesystem(drive).get(
+        "root/portal", str(out) + "/", recursive=True, maxdepth=maxdepth
+    )
+    # fsspec maps a single bounded result straight into the destination.
+    destination = out if maxdepth == 1 else out / "portal"
+    assert (destination / "doc.docx").read_bytes() == b"PK"
+    if maxdepth is None:
+        assert (out / "portal" / "sub" / "note").read_bytes() == DOWNLOAD[1]
+    else:
+        assert not (destination / "sub").exists()
+    child_listings = [q for r in requests if (q := query(r)).get("driveId")]
+    assert len(child_listings) == (2 if maxdepth is None else 1)
+    assert all(q["driveId"] == ["other-drive"] for q in child_listings)
+
+
+def test_recursive_get_cuts_a_shortcut_cycle_at_the_canonical_root(
+    mock_drive, tmp_path, caplog
+):
+    portal = folder_link("portal", "A")
+    drive, _ = mock_drive(
+        listing(portal),
+        response({"id": "real-root"}),
+        response({"mimeType": FOLDER_MIME_TYPE}),
+        listing(folder_link("back", "real-root"), NOTE),
+        DOWNLOAD,
+    )
+    out = tmp_path / "out"
+    filesystem(drive).get("root", str(out), recursive=True)
+    assert (out / "portal" / "note").read_bytes() == DOWNLOAD[1]
+    assert not (out / "portal" / "back").exists()
+    assert caplog.messages == [
+        "Skipping root/portal/back: folder shortcut points to an ancestor"
+    ]
+
+
+def test_explicit_missing_folder_shortcut_raises(mock_drive, tmp_path):
+    drive, _ = mock_drive(
+        listing(folder_link("portal", "missing")),
+        error_response(404, "notFound"),
+    )
+    with pytest.raises(FileNotDownloadableError, match=r"root/portal.*gone"):
+        filesystem(drive).get("root/portal", str(tmp_path), recursive=True)
+
+
+def test_recursive_get_from_a_bare_folder_shortcut_id(mock_drive, tmp_path):
+    drive, _ = mock_drive(
+        response(folder_link("portal", "A")),
+        response({"mimeType": FOLDER_MIME_TYPE}),
+        listing(NOTE),
+        DOWNLOAD,
+    )
+    out = tmp_path / "out"
+    filesystem(drive, "shortcut-portal").get(
+        "shortcut-portal", str(out), recursive=True
+    )
+    assert (out / "note").read_bytes() == DOWNLOAD[1]
+
+
+def test_recursive_get_can_start_below_a_folder_shortcut(mock_drive, tmp_path):
+    drive, requests = mock_drive(
+        listing(folder_link("portal", "A")),
+        response({"mimeType": FOLDER_MIME_TYPE}),
+        listing(folder("sub", "B")),
+        listing(NOTE),
+        DOWNLOAD,
+    )
+    out = tmp_path / "out"
+    filesystem(drive).get("root/portal/sub", str(out), recursive=True)
+    assert (out / "note").read_bytes() == DOWNLOAD[1]
+    assert "'B' in parents" in query(requests[3])["q"][0]
+
+
+def test_recursive_get_omits_a_missing_folder_shortcut_and_finishes(
+    mock_drive, tmp_path, caplog
+):
+    drive, _ = mock_drive(
+        listing(folder_link("portal", "missing"), NOTE),
+        response({"id": "real-root"}),
+        error_response(404, "notFound"),
+        listing(NOTE),
+        DOWNLOAD,
+    )
+    out = tmp_path / "out"
+    filesystem(drive).get("root", str(out), recursive=True)
+    assert os.listdir(out) == ["note"]
+    assert any(
+        "Skipping root/portal" in message for message in caplog.messages
+    )
+
+
 @pytest.mark.parametrize(
     ("local", "expected"),
     [("/", "doc.docx"), ("/doc", "doc.docx"), ("/notes", "notes")],

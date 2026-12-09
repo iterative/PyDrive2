@@ -128,11 +128,13 @@ Forms, Sites, Maps and other Google types have no export. A recursive
 :class:`~pydrive2.files.FileNotDownloadableError`.
 
 A shortcut to a file reads as its target, under the shortcut's name.
-Shortcuts to folders are not followed, because following them can visit a
-folder twice or loop. A recursive ``get()`` skips them with a warning, as
-it does a shortcut whose target is deleted or not shared with the
-account. Reading either kind by its path raises
-``FileNotDownloadableError``.
+A recursive ``get()`` follows a folder shortcut and saves its contents
+under the shortcut's name. If both ``archive/`` and a shortcut to it
+appear in the source, each local directory gets a copy. A shortcut back
+to an ancestor on the current path is skipped with a warning. The same
+depth limit applies across shortcuts. A shortcut to a missing or
+inaccessible target is also skipped when discovered in a folder.
+Reading a folder shortcut as bytes raises ``FileNotDownloadableError``.
 
 To read a Doc in another format, use the core API, for example
 ``drive.CreateFile({"id": doc_id}).GetContentString(mimetype="text/plain")``.
