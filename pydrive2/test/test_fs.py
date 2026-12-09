@@ -245,10 +245,10 @@ def test_invalidating_parent_reloads_replaced_mount(fs, remote_dir):
     assert reader.ls(mount) == [mount + "/after"]
 
 
-def create_on_drive(service_auth, parent_id, name, content=None):
+def create_on_drive(service_auth, parent_id, name, content=None, **extra):
     """Create a file, or a folder without content, as another client would."""
     file = GoogleDrive(service_auth).CreateFile(
-        {"name": name, "parents": [parent_id]}
+        {"name": name, "parents": [parent_id], **extra}
         | ({"mimeType": FOLDER_MIME_TYPE} if content is None else {})
     )
     if content is not None:
@@ -349,7 +349,8 @@ def test_basic_ops_caching(fs, remote_dir, monkeypatch):
     leaf = remote_dir + "/a/b/c"
     path = leaf + "/test.txt"
     fs.touch(path)
-    assert len(queries) == 5
+    # One listing per folder below root.
+    assert len(queries) == leaf.count("/")
 
     for operation, target, expected in (
         (fs.exists, path, True),
@@ -892,27 +893,6 @@ def test_cp_file_of_a_shortcut_after_the_answer_was_lost_leaves_one_copy(
     assert items_below(fs_factory()[0], remote_dir) == ["copy"]
 
 
-def create_on_drive(service_auth, parent_id, name, content=None, **extra):
-    """Create a file, or a folder without content, as another client would."""
-    metadata = {"name": name, "parents": [parent_id], **extra}
-    if content is None:
-        metadata["mimeType"] = FOLDER_MIME_TYPE
-    file = GoogleDrive(service_auth).CreateFile(metadata)
-    if content is not None:
-        file.SetContentString(content)
-    pydrive_retry(file.Upload)
-    return file["id"]
-
-
-@pytest.fixture
-def remote_dir_id(service_auth, fs_factory, remote_dir):
-    """Create remote_dir with the core API and return its ID."""
-    _, base = fs_factory()
-    return create_on_drive(
-        service_auth, base["id"], posixpath.basename(remote_dir)
-    )
-
-
 def content_on_drive(service_auth, file_id):
     file = GoogleDrive(service_auth).CreateFile({"id": file_id})
     return b"".join(pydrive_retry(file.GetContentIOBuffer))
@@ -1025,7 +1005,7 @@ def test_write_after_exists_found_the_file_replaces_it_and_keeps_its_type(
         "a.json",
         "{}",
         mimeType="application/json",
-    )
+    )["id"]
     assert fs.exists(remote_dir + "/a.json")
 
     write(fs, remote_dir + "/a.json", data, tmp_path)
@@ -1047,7 +1027,7 @@ def test_write_after_exists_found_the_file_replaces_it_and_keeps_its_type(
 def test_empty_write_after_exists_found_the_file_empties_it(
     service_auth, fs, remote_dir, remote_dir_id, write
 ):
-    file_id = create_on_drive(service_auth, remote_dir_id, "file", "old")
+    file_id = create_on_drive(service_auth, remote_dir_id, "file", "old")["id"]
     assert fs.exists(remote_dir + "/file")
 
     write(fs, remote_dir + "/file")
@@ -1060,8 +1040,12 @@ def test_write_after_exists_found_two_files_replaces_the_one_reads_return(
     service_auth, fs, fs_factory, remote_dir, remote_dir_id
 ):
     files = {
-        create_on_drive(service_auth, remote_dir_id, "file", "one"): b"one",
-        create_on_drive(service_auth, remote_dir_id, "file", "two"): b"two",
+        create_on_drive(service_auth, remote_dir_id, "file", "one")[
+            "id"
+        ]: b"one",
+        create_on_drive(service_auth, remote_dir_id, "file", "two")[
+            "id"
+        ]: b"two",
     }
     read_id, other_id = sorted(files)
     assert fs.exists(remote_dir + "/file")
@@ -1077,10 +1061,11 @@ def test_write_after_exists_found_the_file_below_two_same_name_folders_replaces_
     service_auth, fs, remote_dir, remote_dir_id
 ):
     folders = sorted(
-        create_on_drive(service_auth, remote_dir_id, "dup") for _ in range(2)
+        create_on_drive(service_auth, remote_dir_id, "dup")["id"]
+        for _ in range(2)
     )
     # Writes would create a new file in the folder with the lower ID.
-    file_id = create_on_drive(service_auth, folders[1], "file", "old")
+    file_id = create_on_drive(service_auth, folders[1], "file", "old")["id"]
     assert fs.exists(remote_dir + "/dup/file")
 
     fs.pipe_file(remote_dir + "/dup/file", b"new")
@@ -1093,7 +1078,7 @@ def test_write_after_exists_found_the_file_below_two_same_name_folders_replaces_
 def test_replace_after_drive_did_it_and_the_answer_was_lost_keeps_one_file(
     service_auth, fs, remote_dir, remote_dir_id, lose_answers
 ):
-    file_id = create_on_drive(service_auth, remote_dir_id, "file", "old")
+    file_id = create_on_drive(service_auth, remote_dir_id, "file", "old")["id"]
     assert fs.exists(remote_dir + "/file")
     lost = lose_answers("PATCH", "")
 
@@ -1120,7 +1105,9 @@ def rename(service_auth, file_id, folder_id):
 
 def move_to_a_subfolder(service_auth, file_id, folder_id):
     file = GoogleDrive(service_auth).CreateFile({"id": file_id})
-    file["parents"] = [create_on_drive(service_auth, folder_id, "elsewhere")]
+    file["parents"] = [
+        create_on_drive(service_auth, folder_id, "elsewhere")["id"]
+    ]
     pydrive_retry(file.Upload)
 
 
@@ -1233,3 +1220,61 @@ def test_write_after_exists_found_a_doc_or_shortcut_raises_permission_error(
     assert fs.exists(path)
     with pytest.raises(PermissionError):
         fs.pipe_file(path, b"data")
+
+
+@pytest.fixture
+def folder_with_a_file(service_auth, fs_factory, request):
+    drive = GoogleDrive(service_auth)
+    base_id = fs_factory()[1]["id"]
+    folder = drive.CreateFile(
+        {
+            "name": uuid.uuid4().hex,
+            "mimeType": "application/vnd.google-apps.folder",
+            "parents": [base_id],
+        }
+    )
+    pydrive_retry(folder.Upload)
+    request.addfinalizer(lambda: pydrive_retry(folder.Delete))
+    file = drive.CreateFile({"name": "a.txt", "parents": [folder["id"]]})
+    file.SetContentString("a")
+    pydrive_retry(file.Upload)
+    return folder["id"]
+
+
+def assert_missing(fs, root):
+    child = f"{root}/a.txt"
+    for path in (root, child):
+        with pytest.raises(FileNotFoundError):
+            fs.ls(path)
+        with pytest.raises(FileNotFoundError):
+            fs.info(path)
+        assert not fs.exists(path)
+    with pytest.raises(FileNotFoundError):
+        fs.cat_file(child)
+    # As for any missing path, find() and walk() return nothing.
+    assert fs.find(root) == []
+    assert fs.find(child) == []
+    assert list(fs.walk(root)) == []
+    # Drive accepts new files in a trashed folder.
+    with pytest.raises(FileNotFoundError):
+        fs.pipe_file(f"{root}/c.txt", b"c")
+    with pytest.raises(FileNotFoundError):
+        fs.rm_file(root)
+
+
+def test_folder_id_root_trashed_by_another_client_is_missing_with_or_without_cache(
+    service_auth, folder_with_a_file
+):
+    root = folder_with_a_file
+    cached = GDriveFileSystem(root, service_auth, skip_instance_cache=True)
+    assert cached.ls(root) == [f"{root}/a.txt"]
+    # After a write the filesystem holds IDs that Drive generated for later ones.
+    cached.pipe_file(f"{root}/b.txt", b"b")
+
+    pydrive_retry(GoogleDrive(service_auth).CreateFile({"id": root}).Trash)
+
+    # The filesystem learns of changes by other clients when told to.
+    cached.invalidate_cache()
+    assert_missing(cached, root)
+    new = GDriveFileSystem(root, service_auth, skip_instance_cache=True)
+    assert_missing(new, root)

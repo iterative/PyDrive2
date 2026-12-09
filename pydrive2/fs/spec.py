@@ -1260,7 +1260,7 @@ class GDriveFileSystem(AbstractFileSystem):
         parents = (
             self._resolver().directory(parent_base, create=True).folders
             if parent_base
-            else [self.root]
+            else [self._get_item_id(parent, create=True)]
         )
         parent_id = min(parents)
         if callback:
