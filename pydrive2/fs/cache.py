@@ -27,6 +27,14 @@ class FolderListing:
         self.files: set[tuple[str, str]] = set()
         self.complete = True
 
+    @property
+    def file_generation(self):
+        return (
+            self.generation
+            if self.unplaced_generation is None
+            else self.unplaced_generation
+        )
+
     def overlaps(self, parents, name):
         return (
             name is None or self.name is None or self.name == name
@@ -197,7 +205,7 @@ class DirectoryCache:
                 break
         return ids
 
-    def has_directory(self, path, mount):
+    def has_directory(self, path, mount, *, folders_only=True):
         # One known folder suffices for exists and makedirs. Operations that
         # select a specific Drive ID must resolve all same-name matches.
         with self.lock:
@@ -205,6 +213,10 @@ class DirectoryCache:
                 return False
             parent_path, _, name = path.rpartition("/")
             parents = self._known_folder_ids(parent_path, verified=True)
+            if not folders_only and any(
+                (parent, name) in self.file_collisions for parent in parents
+            ):
+                return False
             return any(
                 (parent, name) not in self.incomplete
                 and self.children.get(parent, {}).get(name)
