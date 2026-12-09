@@ -769,8 +769,8 @@ def test_GFile_Conversion_Lossless_String(new_file, temp_file):
     pydrive_retry(file1.Upload, media_mime_type="text/plain")
 
     # A plain-text Google Docs export includes a UTF-8 BOM.
-    downloaded_string = file1.GetContentString(
-        mimetype="text/plain", remove_bom=True
+    downloaded_string = pydrive_retry(
+        file1.GetContentString, mimetype="text/plain", remove_bom=True
     )
     assert test_string == downloaded_string
 
