@@ -1350,8 +1350,8 @@ class GDriveFileSystem(AbstractFileSystem):
         )
 
     @_gdrive_retry_repeatable
-    def _gdrive_root_id(self):
-        root = self.client.CreateFile({"id": "root"})
+    def _gdrive_root_id(self, alias):
+        root = self.client.CreateFile({"id": alias})
         root.FetchMetadata(fields="id")
         return root["id"]
 
@@ -1390,8 +1390,8 @@ class GDriveFileSystem(AbstractFileSystem):
             # Read both here, where a failed read is repeated.
             _gdrive_retry_repeatable(file1.FetchMetadata)(fields="parents")
             new_parent = destination_parent
-            if new_parent == "root":
-                new_parent = self._gdrive_root_id()
+            if new_parent in _ROOT_ALIASES:
+                new_parent = self._gdrive_root_id(new_parent)
             file1["parents"] = [new_parent]
         if src_name != dst_name:
             file1["name"] = dst_name
