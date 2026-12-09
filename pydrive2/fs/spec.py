@@ -94,7 +94,7 @@ class _ListedChild:
     id: str
     parent: str | None
     name: str
-    is_folder: bool
+    mime_type: str
     ambiguous: bool
     size: int | None
     checksum: str | None
@@ -106,11 +106,15 @@ class _ListedChild:
             id=item["id"],
             parent=parent,
             name=item["name"],
-            is_folder=item["mimeType"] == FOLDER_MIME_TYPE,
+            mime_type=item["mimeType"],
             ambiguous=len(item.get("parents", ())) > 1,
             size=int(size) if size is not None else None,
             checksum=item.get("md5Checksum"),
         )
+
+    @property
+    def is_folder(self):
+        return self.mime_type == FOLDER_MIME_TYPE
 
     def entry(self, name, detail=True):
         if not detail:
@@ -241,7 +245,7 @@ class _ListedItems:
     """Drive IDs and folder reachability gathered during one transfer listing."""
 
     def __init__(self):
-        self.ids: dict[str, str] = {}
+        self.ids: dict[str, tuple[str, str]] = {}
         # A folder's Drive ID identifies it even when display paths collide.
         self.folders: dict[str, bool] = {}  # folder ID -> reachable by name
         self.complete = True
@@ -259,8 +263,8 @@ class _ListedItems:
         if not reachable:
             return
         known = self.ids.get(path)
-        if known is None or item.id < known:
-            self.ids[path] = item.id
+        if known is None or item.id < known[0]:
+            self.ids[path] = item.id, item.mime_type
 
     def invalidate(self) -> None:
         self.complete = False
@@ -272,21 +276,20 @@ class _ListedItems:
         if self.folders:
             self.folders = {
                 item_id: True
-                for item_id in self.ids.values()
+                for item_id, _ in self.ids.values()
                 if item_id in self.folders
             }
 
-    def lookup(self, path: str) -> tuple[str, bool] | None:
-        item_id = self.ids.get(path)
-        return None if item_id is None else (item_id, item_id in self.folders)
+    def lookup(self, path: str) -> tuple[str, str] | None:
+        return self.ids.get(path)
 
 
 _TRANSFER_LISTING: ContextVar[
     tuple["GDriveFileSystem", _ListedItems] | None
 ] = ContextVar("_transfer_listing", default=None)
-_TRANSFER_ITEM: ContextVar[
-    tuple["GDriveFileSystem", str, str, bool] | None
-] = ContextVar("_transfer_item", default=None)
+_TRANSFER_ITEM: ContextVar[tuple["GDriveFileSystem", str, str, str] | None] = (
+    ContextVar("_transfer_item", default=None)
+)
 
 
 class GDriveAuthError(AuthError):
@@ -376,7 +379,7 @@ def _unwrap_not_retried():
     except _NotRetried as carried:
         cause = carried.__cause__
         assert cause is not None
-        raise cause from None
+        raise cause from cause.__cause__
 
 
 def _is_not_found(exc):
@@ -960,20 +963,29 @@ class GDriveFileSystem(AbstractFileSystem):
         match, _ = self._lookup_path(base)
         return _select_item_id(path, match.ids)
 
-    def _lookup_item(self, path):
-        """Return the ID at a path and whether it is a folder."""
-        _, base = self._split_mounted_path(path)
+    def _lookup_item(self, path, *, lazy_root=False):
+        """Return the selected ID and its MIME type from the same lookup."""
+        root, base = self._split_mounted_path(path)
         hint = _TRANSFER_ITEM.get()
         if hint is not None and hint[0] is self and hint[1] == path:
             # Consume once so callbacks invoked during transfer look up fresh.
             _TRANSFER_ITEM.set(None)
             return hint[2], hint[3]
+        if not base:
+            if root in _ROOT_ALIASES:
+                return root, FOLDER_MIME_TYPE
+            metadata = (
+                self._root_metadata
+                if lazy_root
+                else self._get_root_metadata(path)
+            )
+            return root, metadata.get("mimeType")
         match, _ = self._lookup_path(base)
         item_id = _select_item_id(path, match.ids)
-        if base or self.root in _ROOT_ALIASES:
-            return item_id, item_id in match.folders
-        metadata = self._get_root_metadata(path)
-        return item_id, metadata.get("mimeType") == FOLDER_MIME_TYPE
+        if item_id in match.folders:
+            return item_id, FOLDER_MIME_TYPE
+        item = next(item for item in match.files if item.id == item_id)
+        return item_id, item.mime_type
 
     def _forget_new_ids(self):
         self._new_ids: dict[str, deque[str]] = {
@@ -1256,6 +1268,24 @@ class GDriveFileSystem(AbstractFileSystem):
     def find(
         self, path, maxdepth=None, withdirs=False, detail=False, **kwargs
     ):
+        return self._find(
+            path,
+            maxdepth,
+            withdirs,
+            detail,
+            glob_types_only=kwargs.get("_glob_types_only", False),
+        )
+
+    def _find(
+        self,
+        path,
+        maxdepth,
+        withdirs,
+        detail,
+        *,
+        directory_suffix="",
+        glob_types_only=False,
+    ):
         # PyDrive2 1.x took detail as the second argument, and True is 1.
         if isinstance(maxdepth, bool):
             raise TypeError(
@@ -1272,7 +1302,8 @@ class GDriveFileSystem(AbstractFileSystem):
         resolver = self._resolver()
         try:
             match = resolver.resolve(
-                base, folders_only=not (withdirs and detail)
+                base,
+                folders_only=not ((withdirs and detail) or directory_suffix),
             )
         except FileNotFoundError:
             # The root is in the trash, so nothing under it exists.
@@ -1299,19 +1330,27 @@ class GDriveFileSystem(AbstractFileSystem):
 
         # Only fsspec consumes this mapping. It sorts the paths itself.
         glob_types: dict[str, dict] | None = (
-            {} if detail and kwargs.get("_glob_types_only") else None
+            {} if detail and glob_types_only else None
         )
         file_type = {"type": "file"}
         dir_type = {"type": "directory"}
         contents = []
         if withdirs:
-            entry = _directory_entry(start) if detail else start
-            if detail and file is not None and file.id < min(match.folders):
+            name = start + directory_suffix
+            entry = _directory_entry(name) if detail else name
+            if (
+                not directory_suffix
+                and detail
+                and file is not None
+                and file.id < min(match.folders)
+            ):
                 entry = file.entry(start)
             if glob_types is None:
                 contents.append(entry)
             else:
                 glob_types[start] = entry
+        if directory_suffix and file is not None:
+            contents.append(file.entry(start))
         fields = (
             _LIST_FIELDS if detail and glob_types is None else _NAME_FIELDS
         )
@@ -1328,7 +1367,11 @@ class GDriveFileSystem(AbstractFileSystem):
                 listed = None
             if children:
                 check_empty_root = False
-            preferred = _preferred_ids(children, withdirs) if detail else {}
+            preferred = (
+                _preferred_ids(children, withdirs and not directory_suffix)
+                if detail
+                else {}
+            )
             for item in _drain(children):
                 if item.is_folder and not withdirs and listed is None:
                     continue
@@ -1337,7 +1380,11 @@ class GDriveFileSystem(AbstractFileSystem):
                     listed.record(name, item)
                     if item.is_folder and not withdirs:
                         continue
-                if preferred and item.id != preferred.get(item.name, item.id):
+                key = item.name
+                if item.is_folder and directory_suffix:
+                    key += directory_suffix
+                    name += directory_suffix
+                if preferred and item.id != preferred.get(key, item.id):
                     continue
                 if glob_types is None:
                     contents.append(item.entry(name, detail))
@@ -1398,7 +1445,9 @@ class GDriveFileSystem(AbstractFileSystem):
         ):
             return self.isdir(path)
         known = listed.lookup(path)
-        return self.isdir(path) if known is None else known[1]
+        return (
+            self.isdir(path) if known is None else known[1] == FOLDER_MIME_TYPE
+        )
 
     @staticmethod
     def _transfer_destinations(source, sources, destination, *, dest_is_dir):
@@ -1545,8 +1594,8 @@ class GDriveFileSystem(AbstractFileSystem):
     def cp_file(self, lpath, rpath, **kwargs):
         """Ask Drive to copy the file directly into the destination folder."""
         self._split_mounted_path(rpath)
-        source_id, is_folder = self._lookup_item(lpath)
-        if is_folder:
+        source_id, mime_type = self._lookup_item(lpath)
+        if mime_type == FOLDER_MIME_TYPE:
             self.makedirs(rpath, exist_ok=True)
             return
         parent, name = self._split_file_path(rpath)
@@ -1652,41 +1701,25 @@ class GDriveFileSystem(AbstractFileSystem):
 
     def get_file(self, rpath, lpath, callback=None, block_size=None, **kwargs):
         with _translate_not_found(rpath):
-            item_id, is_folder = self._lookup_item(rpath)
-            if is_folder:
+            item_id, mime_type = self._lookup_item(rpath)
+            if mime_type == FOLDER_MIME_TYPE:
                 os.makedirs(lpath, exist_ok=True)
-                return None
+                return
+            stream = self._open_stream(item_id, mime_type, block_size)
             parent = os.path.dirname(os.fspath(lpath))
             if parent:
                 os.makedirs(parent, exist_ok=True)
-            return self._gdrive_get_file(
-                item_id, lpath, callback=callback, block_size=block_size
-            )
-
-    def _gdrive_get_file(self, item_id, lpath, callback=None, block_size=None):
-        param = {"id": item_id}
-        # it does not create a file on the remote
-        gdrive_file = self.client.CreateFile(param)
-
-        options = {"acknowledge_abuse": self._acknowledge_abuse}
-        if block_size:
-            options["chunksize"] = block_size
-
-        # Each chunk is retried by itself, so a failure resumes the download.
-        stream = _gdrive_retry_repeatable(gdrive_file.GetContentIOBuffer)(
-            **options
-        )
-        reported_size = None
-        with open(lpath, "wb") as fd:
-            for chunk in iter(_gdrive_retry_repeatable(stream.read), None):
-                fd.write(chunk)
-                # Release the response body before the next HTTP request.
-                del chunk
-                if callback:
-                    if stream.size not in (None, reported_size):
-                        callback.set_size(stream.size)
-                        reported_size = stream.size
-                    callback.absolute_update(stream.progress)
+            reported_size = None
+            with open(lpath, "wb") as fd:
+                for chunk in iter(_gdrive_retry_repeatable(stream.read), None):
+                    fd.write(chunk)
+                    # Release the response body before the next HTTP request.
+                    del chunk
+                    if callback:
+                        if stream.size not in (None, reported_size):
+                            callback.set_size(stream.size)
+                            reported_size = stream.size
+                        callback.absolute_update(stream.progress)
 
     def _open(self, path, mode, block_size=None, **kwargs):
         if mode not in {"rb", "wb"}:
@@ -1697,20 +1730,54 @@ class GDriveFileSystem(AbstractFileSystem):
             self._split_file_path(path)
             return GDriveBufferedWriter(self, path)
         with _translate_not_found(path):
-            item_id = self._get_item_id(path)
-            return self._gdrive_open_file(item_id, block_size)
+            # A bare file ID can be downloaded without a metadata request.
+            item_id, mime_type = self._lookup_item(path, lazy_root=True)
+            if mime_type == FOLDER_MIME_TYPE:
+                raise IsADirectoryError(
+                    errno.EISDIR, os.strerror(errno.EISDIR), path
+                )
+            stream = self._open_stream(item_id, mime_type, block_size)
+            return IterStream(
+                iter(_gdrive_retry_repeatable(stream.read), None)
+            )
 
-    def _gdrive_open_file(self, item_id, block_size=None):
-        param = {"id": item_id}
-        # it does not create a file on the remote
-        gdrive_file = self.client.CreateFile(param)
+    def _readable_root_type(self):
+        try:
+            mime_type = self._get_root_metadata().get("mimeType")
+        except Exception as exc:
+            # The metadata lookup already exhausted its own retries.
+            raise _NotRetried from exc
+        if mime_type == FOLDER_MIME_TYPE:
+            raise IsADirectoryError(
+                errno.EISDIR, os.strerror(errno.EISDIR), self.root
+            )
+        return mime_type
+
+    def _open_stream(self, item_id, mime_type, block_size):
+        item = self.client.CreateFile({"id": item_id, "mimeType": mime_type})
         options = {}
         if block_size not in (None, "default") and block_size > 0:
             options["chunksize"] = block_size
-        fd = _gdrive_retry_repeatable(gdrive_file.GetContentIOBuffer)(
-            acknowledge_abuse=self._acknowledge_abuse, **options
+        # Classify a refused bare ID once, including the root's trash status.
+        if item_id == self.root and not mime_type:
+            options["get_source_type"] = self._readable_root_type
+        with _unwrap_not_retried():
+            return _gdrive_retry_repeatable(item._OpenBuffer)(
+                acknowledge_abuse=self._acknowledge_abuse, **options
+            )
+
+    def du(self, path, total=True, maxdepth=None, withdirs=False, **kwargs):
+        """Bytes used below a path, from one listing of the tree.
+
+        An item that Drive gives no size, such as a shortcut, counts as 0.
+        """
+        # File and directory keys are distinct even when Drive gives them the same name.
+        found = self._find(
+            path, maxdepth, withdirs and not total, True, directory_suffix="/"
         )
-        return IterStream(iter(_gdrive_retry_repeatable(fd.read), None))
+        if total:
+            return sum(entry["size"] or 0 for entry in found.values())
+        return {name: entry["size"] or 0 for name, entry in found.items()}
 
     def rmdir(self, path):
         """Remove one empty Drive folder, honoring the trash_only setting."""
@@ -1797,9 +1864,11 @@ class GDriveFileSystem(AbstractFileSystem):
             )
 
     def rm_file(self, path):
-        item_id, known_folder = self._lookup_item(path)
+        item_id, mime_type = self._lookup_item(path)
         self._gdrive_delete_file(item_id)
-        self._invalidate_folder(item_id, path, known_folder=known_folder)
+        self._invalidate_folder(
+            item_id, path, known_folder=mime_type == FOLDER_MIME_TYPE
+        )
 
     def _gdrive_delete_file(self, item_id, *, empty_directory=None):
         attempts = count()
