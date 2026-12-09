@@ -971,8 +971,14 @@ class GoogleDriveFile(ApiResource):
                 fileId=self._FileId(), fields="parents", supportsAllDrives=True
             )
             previous = self._Execute(request).get("parents", [])
-        if previous and parents == ["root"] and "root" not in previous:
-            root = self.auth.service.files().get(fileId="root", fields="id")
+        if (
+            parents
+            and parents[0] in {"root", "appDataFolder"}
+            and parents[0] not in previous
+        ):
+            root = self.auth.service.files().get(
+                fileId=parents[0], fields="id"
+            )
             parents = [self._Execute(root)["id"]]
         if parents and parents[0] not in previous:
             params["addParents"] = parents[0]
