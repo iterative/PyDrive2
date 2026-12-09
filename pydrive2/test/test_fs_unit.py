@@ -372,11 +372,10 @@ def test_detailed_find_and_info_agree_under_duplicate_folders(
     }
     items = listing(directory, file)
     child = dict(file, name="inside", id="N", parents=[folder_id])
-    winner = directory if folder_id < file["id"] else file
     pages = [parents, subdirs, items, listing(child)]
     if warm:
         pages.append(listing(directory, file, child))
-    drive, requests = mock_drive(*pages, items, response(winner))
+    drive, requests = mock_drive(*pages, items)
     fs = filesystem(drive)
     if warm:
         fs.find("root")
@@ -386,9 +385,11 @@ def test_detailed_find_and_info_agree_under_duplicate_folders(
     assert len(requests) - before == (1 if warm else 4)
     assert found[start + "/x/inside"]["type"] == "file"
     path = start + "/x"
+    before = len(requests)
     stat = fs.info(path)
     assert found[path] == dict(stat, name=path)
-    assert urlsplit(requests[-1][0]).path.endswith("/files/" + winner["id"])
+    (lookup,) = requests[before:]
+    assert "name='x'" in query(lookup)["q"][0]
 
 
 def test_detailed_find_selects_the_lowest_file_id_across_pages(mock_drive):
@@ -410,21 +411,21 @@ def test_detailed_find_selects_the_lowest_file_id_across_pages(mock_drive):
 def test_detailed_find_and_info_agree_at_the_start(mock_drive, folder_id):
     file = {"name": "x", "id": "A", "mimeType": "text/plain", "size": "7"}
     directory = folder("x", folder_id)
-    winner = directory if folder_id == "0" else file
     both = listing(file, directory)
     drive, requests = mock_drive(
         both,
         both,
         listing(dict(file, name="inside", id="N")),
         both,
-        response(winner),
     )
     fs = filesystem(drive)
     fs.ls("root")
     found = fs.find("root/x", withdirs=True, detail=True)
     assert found["root/x/inside"]["type"] == "file"
+    before = len(requests)
     assert found["root/x"] == dict(fs.info("root/x"), name="root/x")
-    assert urlsplit(requests[-1][0]).path.endswith("/files/" + winner["id"])
+    (lookup,) = requests[before:]
+    assert "name='x'" in query(lookup)["q"][0]
 
 
 @pytest.fixture
@@ -695,7 +696,6 @@ def test_listed_duplicate_parents_reuse_their_child_folders(
         page,
         listing(),
         page,
-        response(file),
     )
     fs = filesystem(drive)
     for _ in range(2):
@@ -709,8 +709,7 @@ def test_listed_duplicate_parents_reuse_their_child_folders(
         assert query(children)["q"] == ["('S' in parents) and trashed=false"]
 
     assert fs.info("root/dup/sub")["type"] == "file"
-    assert "name='sub'" in query(requests[-2])["q"][0]
-    assert urlsplit(requests[-1][0]).path.endswith("/files/F")
+    assert "name='sub'" in query(requests[-1])["q"][0]
 
 
 def test_incomplete_relisting_rechecks_children_of_duplicate_parents(
@@ -1105,19 +1104,14 @@ def test_repeated_stat_reuses_the_folder_after_a_same_name_file_is_removed(
     file = {"id": "A", "name": "item", "mimeType": "text/plain"}
     directory = folder("item", "Z")
     drive, requests = mock_drive(
-        listing(file, directory),
-        response({}),
-        listing(directory),
-        response(directory),
-        response(directory),
+        listing(file, directory), response({}), listing(directory)
     )
     fs = filesystem(drive)
     fs.rm_file("root/item")
     assert fs.info("root/item")["type"] == "directory"
     before = len(requests)
     assert fs.info("root/item")["type"] == "directory"
-    (metadata,) = requests[before:]
-    assert urlsplit(metadata[0]).path.endswith("/files/Z")
+    assert requests[before:] == []
 
 
 def test_local_rename_preserves_cached_child(mock_drive):
@@ -1257,16 +1251,14 @@ def test_rename_rechecks_destination_after_parent_is_renamed(
         listing(source, sibling),
         response(renamed),
         listing(sibling, renamed),
-        response(renamed),
         on_request=rename_parent,
     )
     fs = filesystem(drive)
     fs.mv("root/parent/before", "root/parent/after")
     fs.info("root/renamed/after")
-    assert query(requests[-2])["q"] == [
+    assert query(requests[-1])["q"] == [
         "('P' in parents) and trashed=false and name='after'"
     ]
-    assert urlsplit(requests[-1][0]).path.endswith("/files/A")
 
 
 def test_file_rename_rechecks_folder_discovered_during_the_move(mock_drive):
@@ -1545,14 +1537,14 @@ def test_ls_warms_folders_alongside_a_shared_file(mock_drive):
     drive, requests = mock_drive(
         listing(shared, sibling, folder("child", "C")),
         listing(sibling, shared),
-        response(shared),
     )
     fs = filesystem(drive)
     assert fs.ls("root") == ["root/item", "root/item/", "root/child/"]
     assert fs.exists("root/child")
     assert len(requests) == 1
     assert fs.info("root/item")["type"] == "file"
-    assert urlsplit(requests[-1][0]).path.endswith("/files/A")
+    assert len(requests) == 2
+    assert "name='item'" in query(requests[-1])["q"][0]
 
 
 def test_ambiguous_parent_row_cannot_hide_a_file_at_the_root_alias(mock_drive):
@@ -2399,13 +2391,12 @@ def test_create_rechecks_a_sibling_discovered_during_the_folder_post(
         listing(sibling),
         response(created),
         listing(sibling, created),
-        response(created),
         on_request=see_sibling,
     )
     fs = filesystem(drive)
     fs.mkdir("root/item")
     assert fs.info("root/item")["type"] == "directory"
-    assert urlsplit(requests[-1][0]).path.endswith("/files/A")
+    assert "name='item'" in query(requests[-1])["q"][0]
 
 
 def test_listing_started_before_move_cannot_hide_the_arriving_folder(
@@ -2427,14 +2418,15 @@ def test_listing_started_before_move_cannot_hide_the_arriving_folder(
         response(moved),
         listing(other),
         listing(other, moved),
-        response(moved),
         on_request=move,
     )
     fs = filesystem(drive)
     fs.ls("root")
     assert fs.ls("root/dest") == ["root/dest/item/"]
     assert fs.info("root/dest/item")["type"] == "directory"
-    assert urlsplit(requests[-1][0]).path.endswith("/files/A")
+    assert query(requests[-1])["q"] == [
+        "('P' in parents) and trashed=false and name='item'"
+    ]
 
 
 def test_delayed_lookup_caches_neither_the_old_name_nor_its_children(
@@ -2911,18 +2903,17 @@ def test_info_and_listing_request_only_required_fields(mock_drive):
         "size": "3",
         "md5Checksum": "abc",
     }
-    drive, requests = mock_drive(response({"files": [item]}), response(item))
+    drive, requests = mock_drive(response({"files": [item]}))
     assert filesystem(drive).info("root/payload") == {
         "name": "root/payload",
         "type": "file",
         "size": 3,
         "checksum": "abc",
     }
-    lookup, get = requests
+    (lookup,) = requests
     assert query(lookup)["fields"] == [
         "nextPageToken,incompleteSearch,files(id,name,parents,mimeType,size,md5Checksum)"
     ]
-    assert query(get)["fields"] == ["mimeType,size,md5Checksum"]
 
 
 @pytest.mark.parametrize(
@@ -3682,9 +3673,9 @@ def test_info_repeats_a_request_that_lost_its_connection(
 ):
     mocker.patch("time.sleep")
     attempts, on_request = fail_requests({1}, failure)
-    drive, _ = mock_drive(listing(NOTE), response(NOTE), on_request=on_request)
+    drive, _ = mock_drive(listing(NOTE), on_request=on_request)
     assert filesystem(drive).info("root/note")["size"] == 5
-    assert len(attempts) == 3
+    assert len(attempts) == 2
 
 
 @pytest.mark.parametrize("timed_out", [1, 2], ids=["lookup", "download"])
@@ -3704,11 +3695,13 @@ def test_get_file_repeats_a_read_that_timed_out(
 def test_info_repeats_a_metadata_read_that_timed_out(mock_drive, mocker):
     mocker.patch("time.sleep")
     attempts, on_request = fail_requests(
-        {2}, TimeoutError("The read operation timed out")
+        {1}, TimeoutError("The read operation timed out")
     )
-    drive, _ = mock_drive(listing(NOTE), response(NOTE), on_request=on_request)
-    assert filesystem(drive).info("root/note")["size"] == 5
-    assert len(attempts) == 3
+    drive, _ = mock_drive(
+        response({"mimeType": FOLDER_MIME_TYPE}), on_request=on_request
+    )
+    assert filesystem(drive).info("root")["type"] == "directory"
+    assert len(attempts) == 2
 
 
 def test_open_repeats_a_first_read_that_timed_out(mock_drive, mocker):

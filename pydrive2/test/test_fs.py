@@ -110,6 +110,81 @@ def test_info(fs, remote_dir):
     assert details["name"] == remote_dir + "/info/"
 
 
+@pytest.fixture
+def drive_calls(monkeypatch):
+    """The Drive API methods called from now on, once each was answered."""
+    calls = []
+    execute = HttpRequest.execute
+
+    def record(request, *args, **kwargs):
+        result = execute(request, *args, **kwargs)
+        calls.append(request.methodId)
+        return result
+
+    monkeypatch.setattr(HttpRequest, "execute", record)
+    return calls
+
+
+WRITTEN_ITEMS = [
+    pytest.param(
+        lambda fs, path: fs.touch(path), ["drive.files.list"], id="file"
+    ),
+    pytest.param(lambda fs, path: fs.makedirs(path), [], id="folder"),
+]
+
+
+@pytest.mark.parametrize("stat", ["info", "size", "isfile", "isdir"])
+@pytest.mark.parametrize(("write", "expected_calls"), WRITTEN_ITEMS)
+def test_stat_after_a_write_sends_at_most_the_name_lookup(
+    fs, remote_dir, drive_calls, stat, write, expected_calls
+):
+    path = remote_dir + "/item"
+    write(fs, path)
+    drive_calls.clear()
+    getattr(fs, stat)(path)
+    assert drive_calls == expected_calls
+
+
+def metadata_entry(drive, item_id, path):
+    """Read reference metadata directly by ID."""
+    item = drive.CreateFile({"id": item_id})
+    pydrive_retry(item.FetchMetadata, fields="mimeType,size,md5Checksum")
+    size = item.get("size")
+    return {
+        "name": path,
+        "type": "file",
+        "size": None if size is None else int(size),
+        "checksum": item.get("md5Checksum"),
+    }
+
+
+def test_info_for_a_binary_file_document_and_shortcut_matches_drive(
+    fs, service_auth, remote_dir, remote_dir_id
+):
+    drive = GoogleDrive(service_auth)
+    plain = create_on_drive(service_auth, remote_dir_id, "plain.txt", "text")
+    doc = drive.CreateFile(
+        {
+            "name": "doc",
+            "parents": [remote_dir_id],
+            "mimeType": "application/vnd.google-apps.document",
+        }
+    )
+    pydrive_retry(doc.Upload)
+    link = drive.CreateFile(
+        {
+            "name": "link",
+            "parents": [remote_dir_id],
+            "mimeType": "application/vnd.google-apps.shortcut",
+            "shortcutDetails": {"targetId": doc["id"]},
+        }
+    )
+    pydrive_retry(link.Upload)
+    for item in (plain, doc, link):
+        path = f"{remote_dir}/{item['name']}"
+        assert fs.info(path) == metadata_entry(drive, item["id"], path)
+
+
 def test_move(fs, remote_dir):
     fs.touch(remote_dir + "/a.txt")
     initial_info = fs.info(remote_dir + "/a.txt")
