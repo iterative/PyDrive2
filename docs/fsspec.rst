@@ -151,7 +151,8 @@ Forms, Sites, Maps and other Google types have no export. A recursive
 
 A shortcut to a file reads as its target, under the shortcut's name.
 A recursive ``get()`` follows a folder shortcut and saves its contents
-under the shortcut's name. If both ``archive/`` and a shortcut to it
+under the shortcut's name. When a real folder and a file or shortcut
+share a Drive name, a recursive download walks the real folder. If both ``archive/`` and a shortcut to it
 appear in the source, each local directory gets a copy. A shortcut back
 to an ancestor on the current path is skipped with a warning. The same
 depth limit applies across shortcuts. A shortcut to a missing or

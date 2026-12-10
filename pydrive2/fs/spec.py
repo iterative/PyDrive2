@@ -250,6 +250,7 @@ class _GetCall:
         path = posixpath.join(root, last)
         if not self.link_folder(fs, path, link.folder_target, frozenset()):
             return _PathMatch([])
+        destination = posixpath.join(root, base)
         for name in base[len(last) + 1 :].split("/"):
             children: list[tuple[_ListedChild, _LinkedDirectory]] = []
             for branch in self.linked_dirs.get(path, {}).values():
@@ -272,12 +273,12 @@ class _GetCall:
                     )
             if path in self.linked_dirs:
                 continue
+            if path != destination:
+                # Only folder shortcuts can supply the next path segment.
+                children = [row for row in children if row[0].folder_target]
             if not children:
                 return _PathMatch([])
-            # A folder shortcut, like a folder, can supply the next segment.
-            item, branch = min(
-                children, key=lambda row: (not row[0].folder_target, row[0].id)
-            )
+            item, branch = min(children, key=lambda row: row[0].id)
             if item.folder_target:
                 ancestors = self.ancestors(
                     branch.fs, branch.id, branch.parents, branch.ancestors
@@ -301,22 +302,28 @@ class _GetCall:
             parent = parents.get(parent)
         return frozenset(ids)
 
-    def _select_shortcuts(self, parent, siblings):
-        names = {item.name for item in siblings if item.folder_target}
-        if not names:
-            return siblings
+    def _select_children(self, parent, siblings):
         real_folders = {item.name for item in siblings if item.is_folder}
+        shadowed = {
+            item.name
+            for item in siblings
+            if not item.is_folder and item.name in real_folders
+        }
         self.real_dirs.update(
-            posixpath.join(parent, name) for name in names & real_folders
+            posixpath.join(parent, name) for name in shadowed
         )
-        names -= real_folders
+        names = {
+            item.name for item in siblings if item.folder_target
+        } - real_folders
+        if not names and not shadowed:
+            return siblings
         preferred = _preferred_ids(
             (item for item in siblings if item.name in names), True
         )
         return [
             item
             for item in siblings
-            if not (item.folder_target and item.name in real_folders)
+            if (item.is_folder or item.name not in shadowed)
             and item.id == preferred.get(item.name, item.id)
         ]
 
@@ -380,13 +387,14 @@ class _GetCall:
                     for item in children
                     if item.is_folder
                 )
+                children = self._select_children(parent, children)
                 if not linked and not any(
                     item.folder_target for item in children
                 ):
                     yield parent, children
                     continue
                 rows = []
-                for item in self._select_shortcuts(parent, children):
+                for item in children:
                     if not linked and not item.folder_target:
                         rows.append(item)
                         continue
@@ -1819,15 +1827,19 @@ class GDriveFileSystem(AbstractFileSystem):
             else:
                 return {start: file.entry(start)} if detail else [start]
 
-        if call and (file is None or file.folder_target):
+        if call:
             call.real_dirs.add(start)
         contents = []
         if withdirs:
             name = start + directory_suffix
             contents.append(_directory_entry(name) if detail else name)
-        if file is not None and (
-            directory_suffix
-            or (withdirs and detail and file.id < min(match.folders))
+        if (
+            not call
+            and file is not None
+            and (
+                directory_suffix
+                or (withdirs and detail and file.id < min(match.folders))
+            )
         ):
             # A detailed find uses the lower ID at start. du keeps both names.
             contents.append(file.entry(start))

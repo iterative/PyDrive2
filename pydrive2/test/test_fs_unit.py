@@ -1344,7 +1344,7 @@ def test_find_bounds_requests_to_locate_one_item_without_parents(
         ).encode()
 
     mocker.patch.object(
-        drive.auth.thread_local.http, "request", side_effect=list_files
+        drive.auth.thread_local.http, "request", new=list_files
     )
     assert filesystem(drive).find("root") == [
         f"root/dir{actual_parent[1:]}/note"
@@ -2615,13 +2615,10 @@ def test_newer_listing_determines_which_id_a_warm_read_uses(
 
         try:
             first[0].set()
-            first[1].exception(timeout=5)
+            check(first)
         finally:
             second[0].set()
-        assert newer[1].result(timeout=5) == b"x"
-        # The older listing saw only a folder at the path.
-        with pytest.raises(IsADirectoryError):
-            older[1].result(timeout=5)
+        check(second)
     with fs.open(path, "rb") as stream:
         assert stream.read() == b"x"
     assert urlsplit(requests[-1][0]).path.endswith("/files/A")
@@ -2979,7 +2976,7 @@ def test_find_asks_once_for_a_name_shared_by_items_without_parents(
         ).encode()
 
     mocker.patch.object(
-        drive.auth.thread_local.http, "request", side_effect=list_files
+        drive.auth.thread_local.http, "request", new=list_files
     )
     assert sorted(filesystem(drive).find("root")) == [
         "root/dir0/note",
@@ -5078,6 +5075,64 @@ def test_bounded_get_filters_a_real_folder_with_a_lower_id_shortcut(
     filesystem(drive).get("root", str(out) + "/", recursive=True, maxdepth=1)
     assert (out / "note").read_bytes() == DOWNLOAD[1]
     assert not (out / "dup").exists()
+
+
+@pytest.mark.parametrize(
+    "source,warm", [("root/dup", False), ("root/dup", True), ("root", False)]
+)
+def test_recursive_get_traverses_a_real_folder_beside_a_lower_id_file(
+    mock_drive, tmp_path, source, warm
+):
+    siblings = listing(dict(NOTE, name="dup", id="0"), folder("dup", "B"))
+    drive, requests = mock_drive(
+        siblings, listing(NOTE), listing(NOTE), DOWNLOAD
+    )
+    fs = filesystem(drive)
+    if warm:
+        fs.ls("root")
+    out = tmp_path / "out"
+    fs.get(source, str(out), recursive=True)
+    dest = out / "dup" if source == "root" else out
+    assert (dest / "note").read_bytes() == DOWNLOAD[1]
+    assert urlsplit(requests[-1][0]).path.endswith("/files/" + NOTE["id"])
+
+
+def test_directory_glob_includes_empty_real_folder_beside_shortcut(
+    mock_drive, tmp_path
+):
+    siblings = listing(
+        folder("dup", "B"), dict(folder_link("dup", "missing"), id="0")
+    )
+    drive, _ = mock_drive(siblings, listing(), listing())
+    out = tmp_path / "out"
+    filesystem(drive).get("root/dup/**/", str(out), recursive=True)
+    assert out.is_dir()
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_folder_shortcut_only_takes_precedence_before_the_last_segment(
+    mock_drive, tmp_path, nested
+):
+    file = dict(NOTE, name="item", id="0")
+    shortcut = dict(folder_link("item", "B"), id="1")
+    drive, requests = mock_drive(
+        listing(folder_link("portal", "A")),
+        response({"mimeType": FOLDER_MIME_TYPE}),
+        listing(file, shortcut),
+        *(
+            [response({"mimeType": FOLDER_MIME_TYPE}), listing(NOTE)]
+            if nested
+            else []
+        ),
+        DOWNLOAD,
+    )
+    path = "root/portal/item" + ("/note" if nested else "")
+    out = tmp_path / "out"
+    filesystem(drive).get(path, str(out), recursive=True)
+    assert out.read_bytes() == DOWNLOAD[1]
+    assert urlsplit(requests[-1][0]).path.endswith(
+        "/files/" + (NOTE["id"] if nested else "0")
+    )
 
 
 def test_recursive_pathlike_source_keeps_its_local_filename(
