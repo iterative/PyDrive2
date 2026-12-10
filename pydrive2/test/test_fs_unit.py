@@ -3655,6 +3655,22 @@ def test_recursive_get_after_listing_a_nameless_folder_keeps_the_sibling_id(
     assert urlsplit(requests[-1][0]).path == "/drive/v3/files/Z"
 
 
+def test_recursive_get_when_a_nameless_folder_moves_mid_listing_keeps_the_sibling(
+    mock_drive, tmp_path
+):
+    drive, requests = mock_drive(
+        listing(folder("source", "S")),
+        listing(folder("r", "R"), folder("", "U"), dict(TEXT_FILE, id="Z")),
+        listing(
+            dict(folder("clean", "U"), parents=["R"]),
+            dict(TEXT_FILE, parents=["U"]),
+        ),
+        DOWNLOAD,
+    )
+    filesystem(drive).get("root/source", str(tmp_path / "out"), recursive=True)
+    assert urlsplit(requests[-1][0]).path.endswith("/files/Z")
+
+
 def test_recursive_get_keeps_the_reachable_file_when_folder_paths_collide(
     mock_drive, tmp_path
 ):

@@ -262,8 +262,6 @@ class _ListedItems:
             if item.is_folder:
                 self._unreachable.add(item.id)
             return
-        if item.is_folder and self._unreachable:
-            self._unreachable.discard(item.id)
         known = self.ids.get(path)
         if known is None or item.id < known[0]:
             self.ids[path] = item.id, item.mime_type
