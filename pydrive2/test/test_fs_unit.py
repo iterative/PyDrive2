@@ -1335,7 +1335,7 @@ def test_find_bounds_requests_to_locate_one_item_without_parents(
         ).encode()
 
     mocker.patch.object(
-        drive.auth.thread_local.http, "request", side_effect=list_files
+        drive.auth.thread_local.http, "request", new=list_files
     )
     assert filesystem(drive).find("root") == [
         f"root/dir{actual_parent[1:]}/note"
@@ -2805,6 +2805,53 @@ def test_write_after_listing_colliding_sibling_parents_replaces_the_file(
     assert urlsplit(requests[-1][0]).path.endswith("/files/A")
 
 
+def test_write_after_separately_listed_folders_gain_the_same_name(mock_drive):
+    left, right = folder("left", "P"), folder("right", "Q")
+    directory = dict(folder("item", "Z"), parents=["P"])
+    item = dict(TEXT_FILE, name="item", parents=["Q"])
+    drive, requests = mock_drive(
+        listing(left, right),
+        listing(directory),
+        listing(item),
+        # Another client renamed right to left.
+        listing(left, dict(right, name="left")),
+        listing(directory, item),
+        response(item),
+    )
+    fs = filesystem(drive)
+    fs.ls("root")
+    fs.ls("root/left")
+    fs.ls("root/right")
+    fs.ls("root")
+    assert fs.exists("root/left/item")
+    fs.pipe_file("root/left/item", b"new")
+    assert [req[1] for req in requests[4:]] == ["GET", "PATCH"]
+    assert urlsplit(requests[-1][0]).path.endswith("/files/A")
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_renaming_a_folder_updates_hidden_descendants_in_the_file_cache(
+    mock_drive, duplicate
+):
+    old = folder("old", "D")
+    folders = [old, folder("old", "E")] if duplicate else [old]
+    drive, _ = mock_drive(
+        listing(*folders), listing(), response(dict(old, name="new"))
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/old")
+    files = fs._dirs.known_files
+    files.add("hidden", "old/nested/file", "A", "text/plain")
+    files.add("other", "older/nested/file", "B", "text/plain")
+    fs.mv("root/old", "root/new")
+    assert (files.get(["hidden"], "file") is None) == duplicate
+    fs.invalidate_cache("root/old")
+    assert (files.get(["hidden"], "file") is None) == duplicate
+    fs.invalidate_cache("root/new")
+    assert files.get(["hidden"], "file") is None
+    assert files.get(["other"], "file").id == "B"
+
+
 def test_write_remembers_a_lookup_two_levels_below_a_hidden_parent(mock_drive):
     hidden = listing(folder("hidden", "H"))
     nested = listing(folder("nested", "N"))
@@ -3457,7 +3504,7 @@ def test_find_asks_once_for_a_name_shared_by_items_without_parents(
         ).encode()
 
     mocker.patch.object(
-        drive.auth.thread_local.http, "request", side_effect=list_files
+        drive.auth.thread_local.http, "request", new=list_files
     )
     assert sorted(filesystem(drive).find("root")) == [
         "root/dir0/note",
