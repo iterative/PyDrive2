@@ -84,7 +84,7 @@ class DirectoryCache:
         self._pending: dict[FolderListing, None] = {}
         self.children: dict[str, dict[str, tuple[str, ...]]] = {}
         # A full listing accounts for absent folder names under this parent.
-        self._listed_parents: set[str] = set()
+        self._listed_parents: dict[str, int] = {}
         # Each child records its parent/name and the revision that placed it.
         self.parents: dict[str, FolderLocation] = {}
         # A mutation can leave the set of matching folders uncertain.
@@ -181,7 +181,7 @@ class DirectoryCache:
             parent = pending.pop()
             self.known_files.forget_children(parent)
             self.parents.pop(parent, None)
-            self._listed_parents.discard(parent)
+            self._listed_parents.pop(parent, None)
             for name, ids in self.children.pop(parent, {}).items():
                 self.incomplete.discard((parent, name))
                 self.file_collisions.discard((parent, name))
@@ -213,16 +213,31 @@ class DirectoryCache:
                 return False
             parent_path, _, name = path.rpartition("/")
             parents = self._known_folder_ids(parent_path, verified=True)
-            if not folders_only and any(
-                (parent, name) in self.file_collisions
-                or (parent, name) in self.incomplete
-                or (
-                    parent not in self._listed_parents
-                    and name not in self.children.get(parent, {})
+            if not folders_only:
+                if len(parents) == 1:
+                    return bool(
+                        self._folders(parents, name, folders_only=False)
+                    )
+                # A full listing only records file names that collided with a
+                # folder in that same listing. A separately listed sibling
+                # might contain a file even if its folder map lacks this name.
+                folder_revisions: set[int] = set()
+                missing_revisions: set[int | None] = set()
+                for parent in parents:
+                    edge = (parent, name)
+                    if edge in self.file_collisions or edge in self.incomplete:
+                        return False
+                    ids = self.children.get(parent, {}).get(name)
+                    if ids is None:
+                        missing_revisions.add(self._listed_parents.get(parent))
+                    else:
+                        folder_revisions.update(
+                            self.parents[i].revision for i in ids
+                        )
+                return (
+                    bool(folder_revisions)
+                    and missing_revisions <= folder_revisions
                 )
-                for parent in parents
-            ):
-                return False
             return any(
                 (parent, name) not in self.incomplete
                 and self.children.get(parent, {}).get(name)
@@ -262,7 +277,7 @@ class DirectoryCache:
             if not folders_only:
                 self.known_files.forget_path(path, parents, name)
             for parent in parents:
-                self._listed_parents.discard(parent)
+                self._listed_parents.pop(parent, None)
                 self._drop_subtrees(self._remove_name(parent, name))
 
     def removed(self, item_id, path):
@@ -281,7 +296,7 @@ class DirectoryCache:
         if self.children.get(parent, {}).get(name):
             self.incomplete.add((parent, name))
         else:
-            self._listed_parents.discard(parent)
+            self._listed_parents.pop(parent, None)
             self._remove_name(parent, name)
 
     def _recheck_path(self, path):
@@ -298,7 +313,16 @@ class DirectoryCache:
             for parent in parents:
                 self._remove_name(parent, name)
 
-    def moved(self, generation, item_id, parent, source, destination):
+    def moved(
+        self,
+        generation,
+        item_id,
+        parent,
+        source,
+        destination,
+        *,
+        unique_source,
+    ):
         """Relink the folder by ID, keeping its descendants warm."""
         name = destination.rpartition("/")[2]
         with self.lock:
@@ -326,6 +350,7 @@ class DirectoryCache:
                 parent, name, next(self._revisions)
             )
             self.incomplete.add((parent, name))
+            self.known_files.move_unplaced(source, destination, unique_source)
             self._discard_empty_siblings(source)
             self.generation += 1
 
@@ -338,7 +363,7 @@ class DirectoryCache:
             )
             if listing.generation != self.generation:
                 self._recheck_name(parent, listing.name)
-            self._listed_parents.discard(parent)
+            self._listed_parents.pop(parent, None)
             listing.folders[parent][listing.name] = [item_id]
 
     def _invalidate_pending_reads(self, parents, name, *, keep=None):
@@ -372,7 +397,8 @@ class DirectoryCache:
                     if listing.complete:
                         self._publish(listing)
                     else:
-                        self._listed_parents.difference_update(listing.folders)
+                        for parent in listing.folders:
+                            self._listed_parents.pop(parent, None)
         finally:
             with self.lock:
                 del self._pending[listing]
@@ -394,7 +420,7 @@ class DirectoryCache:
         for parent, names in groups.items():
             previous = self.children.get(parent, {})
             if name is None:
-                self._listed_parents.add(parent)
+                self._listed_parents[parent] = listing.revision
                 for missing in previous.keys() - names.keys():
                     retired.extend(self._remove_name(parent, missing))
             elif has_folder:
@@ -590,6 +616,16 @@ class KnownFiles:
         for parent in parents:
             self._forget((parent, name))
         self.forget_unplaced(path)
+
+    def move_unplaced(self, source, destination, unique_source):
+        """Update stored spellings below a folder whose descendants lack parent edges."""
+        for key, path in list(self._unplaced.items()):
+            if path.startswith(source + "/"):
+                if unique_source:
+                    self._unplaced[key] = destination + path[len(source) :]
+                else:
+                    # The same spelling could belong to a folder left behind.
+                    self._forget(key)
 
     def forget_unplaced(self, path):
         prefix = path + "/"

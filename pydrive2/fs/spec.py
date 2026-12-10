@@ -1700,6 +1700,7 @@ class GDriveFileSystem(AbstractFileSystem):
                     destination_parent,
                     source,
                     destination,
+                    unique_source=len(match.folders) == 1,
                 )
                 super().invalidate_cache(path1)
                 super().invalidate_cache(dst_path)
