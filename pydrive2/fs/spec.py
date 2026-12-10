@@ -203,7 +203,7 @@ class _GetCall:
     )
     linked_files: dict[str, _ListedChild] = field(default_factory=dict)
     targets: dict[str, "GDriveFileSystem | None"] = field(default_factory=dict)
-    root_ids: dict[str, str] = field(default_factory=dict)
+    real_dirs: set[str] = field(default_factory=set)
 
     def link_folder(self, fs, path, target, ancestors):
         if target in ancestors:
@@ -297,11 +297,53 @@ class _GetCall:
         while parent is not None and parent not in ids:
             ids.add(parent)
             if parent in _ROOT_ALIASES:
-                if parent not in self.root_ids:
-                    self.root_ids[parent] = fs._gdrive_root_id(parent)
-                ids.add(self.root_ids[parent])
+                ids.add(fs._canonical_id(parent))
             parent = parents.get(parent)
         return frozenset(ids)
+
+    def _select_shortcuts(self, parent, siblings):
+        names = {item.name for item in siblings if item.folder_target}
+        if not names:
+            return siblings
+        real_folders = {item.name for item in siblings if item.is_folder}
+        self.real_dirs.update(
+            posixpath.join(parent, name) for name in names & real_folders
+        )
+        names -= real_folders
+        preferred = _preferred_ids(
+            (item for item in siblings if item.name in names), True
+        )
+        return [
+            item
+            for item in siblings
+            if not (item.folder_target and item.name in real_folders)
+            and item.id == preferred.get(item.name, item.id)
+        ]
+
+    def _follow_shortcut(
+        self, mount, path, item, parents, inherited, prefix, limit, pending
+    ):
+        chain = self.ancestors(mount, item.parent, parents, inherited)
+        branch = self.link_folder(mount, path, item.folder_target, chain)
+        if branch is None:
+            return None
+        remaining = (
+            None
+            if limit is None
+            else limit - (path.count("/") - prefix.count("/"))
+        )
+        if remaining is None or remaining > 0:
+            pending.append(
+                (
+                    branch.fs,
+                    path,
+                    [branch.id],
+                    branch.fs._dirs.generation,
+                    remaining,
+                    chain,
+                )
+            )
+        return replace(item, mime_type=FOLDER_MIME_TYPE)
 
     def walk(self, fs, start, ids, generation, maxdepth, fields):
         pending = [(fs, start, ids, generation, maxdepth, frozenset[str]())]
@@ -333,17 +375,18 @@ class _GetCall:
                 fields,
                 download_ancestors=inherited,
             ):
-                if not linked:
-                    parents.update(
-                        (item.id, item.parent)
-                        for item in children
-                        if item.is_folder
-                    )
-                    if not any(item.folder_target for item in children):
-                        yield parent, children
-                        continue
+                parents.update(
+                    (item.id, item.parent)
+                    for item in children
+                    if item.is_folder
+                )
+                if not linked and not any(
+                    item.folder_target for item in children
+                ):
+                    yield parent, children
+                    continue
                 rows = []
-                for item in children:
+                for item in self._select_shortcuts(parent, children):
                     if not linked and not item.folder_target:
                         rows.append(item)
                         continue
@@ -356,39 +399,25 @@ class _GetCall:
                         )
                     path = posixpath.join(parent, item.name)
                     if item.is_folder:
-                        parents[item.id] = item.parent
                         self.linked_dirs.setdefault(path, {})[item.id] = (
                             _LinkedDirectory(
                                 mount, item.id, inherited, parents
                             )
                         )
                     elif item.folder_target:
-                        chain = self.ancestors(
-                            mount, item.parent, parents, inherited
+                        item = self._follow_shortcut(
+                            mount,
+                            path,
+                            item,
+                            parents,
+                            inherited,
+                            prefix,
+                            limit,
+                            pending,
                         )
-                        branch = self.link_folder(
-                            mount, path, item.folder_target, chain
-                        )
-                        if branch is None:
+                        if item is None:
                             continue
-                        remaining = (
-                            None
-                            if limit is None
-                            else limit - (path.count("/") - prefix.count("/"))
-                        )
-                        if remaining is None or remaining > 0:
-                            pending.append(
-                                (
-                                    branch.fs,
-                                    path,
-                                    [branch.id],
-                                    branch.fs._dirs.generation,
-                                    remaining,
-                                    chain,
-                                )
-                            )
-                        item = replace(item, mime_type=FOLDER_MIME_TYPE)
-                    elif linked:
+                    else:
                         previous = self.linked_files.get(path)
                         if previous is None or item.id < previous.id:
                             self.linked_files[path] = item
@@ -411,7 +440,7 @@ class _RecursiveDownload(AbstractFileSystem):
 
     def isdir(self, path):
         path = self.fs._canonical_path(path)
-        if path in self.call.linked_dirs:
+        if path in self.call.real_dirs or path in self.call.linked_dirs:
             return True
         if path in self.call.linked_files:
             return False
@@ -1007,6 +1036,7 @@ class GDriveFileSystem(AbstractFileSystem):
         self._root_lock = threading.RLock()
         self._root_metadata: dict = {}
         self._creation_locks: WeakValueDictionary = WeakValueDictionary()
+        self._alias_ids: dict[str, str] = {}
         self._forget_new_ids()
 
         if not google_auth:
@@ -1285,6 +1315,16 @@ class GDriveFileSystem(AbstractFileSystem):
         resolver = self._resolver()
         match = resolver.resolve(path, folders_only=folders_only)
         return match, resolver.generation
+
+    def _canonical_id(self, folder_id):
+        """Return the ID that Drive reports as the parent for a root alias."""
+        if folder_id not in _ROOT_ALIASES:
+            return folder_id
+        if folder_id not in self._alias_ids:
+            item = self.client.CreateFile({"id": folder_id})
+            _gdrive_retry_repeatable(item.FetchMetadata)(fields="id")
+            self._alias_ids[folder_id] = item["id"]
+        return self._alias_ids[folder_id]
 
     def _get_item_id(self, path, create=False):
         _, base = self._split_mounted_path(path)
@@ -1624,7 +1664,7 @@ class GDriveFileSystem(AbstractFileSystem):
         maxdepth,
         fields,
         *,
-        download_ancestors=None,
+        download_ancestors=(),
     ):
         frontier = dict.fromkeys(start_ids, start)
         to_list = self._dirs.warm_parents(frontier, maxdepth, generation)
@@ -1649,43 +1689,18 @@ class GDriveFileSystem(AbstractFileSystem):
                     by_path[parent_path].extend(children.pop(parent))
                 else:
                     by_path[parent_path] = children.pop(parent)
-            if download_ancestors is not None:
+            if download_ancestors:
                 for parent_path, siblings in by_path.items():
-                    if download_ancestors:
-                        visible = []
-                        for item in siblings:
-                            if (
-                                item.is_folder
-                                and item.id in download_ancestors
-                            ):
-                                logger.warning(
-                                    "Skipping %s: folder is already an ancestor",
-                                    posixpath.join(parent_path, item.name),
-                                )
-                            else:
-                                visible.append(item)
-                        siblings = by_path[parent_path] = visible
-                    names = {
-                        item.name for item in siblings if item.folder_target
-                    }
-                    if names:
-                        real_folders = {
-                            item.name for item in siblings if item.is_folder
-                        }
-                        names -= real_folders
-                        preferred = _preferred_ids(
-                            (item for item in siblings if item.name in names),
-                            True,
-                        )
-                        by_path[parent_path] = [
-                            item
-                            for item in siblings
-                            if not (
-                                item.folder_target
-                                and item.name in real_folders
+                    visible = []
+                    for item in siblings:
+                        if item.is_folder and item.id in download_ancestors:
+                            logger.warning(
+                                "Skipping %s: folder is already an ancestor",
+                                posixpath.join(parent_path, item.name),
                             )
-                            and item.id == preferred.get(item.name, item.id)
-                        ]
+                        else:
+                            visible.append(item)
+                    by_path[parent_path] = visible
             if depth == maxdepth:
                 yield from by_path.items()
                 return
@@ -1804,6 +1819,8 @@ class GDriveFileSystem(AbstractFileSystem):
             else:
                 return {start: file.entry(start)} if detail else [start]
 
+        if call and (file is None or file.folder_target):
+            call.real_dirs.add(start)
         contents = []
         if withdirs:
             name = start + directory_suffix
@@ -1911,12 +1928,6 @@ class GDriveFileSystem(AbstractFileSystem):
             )
         )
 
-    @_gdrive_retry_repeatable
-    def _gdrive_root_id(self, alias):
-        root = self.client.CreateFile({"id": alias})
-        root.FetchMetadata(fields="id")
-        return root["id"]
-
     def mv(self, path1, path2, recursive=False, maxdepth=None, **kwargs):
         # The third argument used to be maxdepth.
         if maxdepth is not None or not isinstance(recursive, bool):
@@ -1951,10 +1962,7 @@ class GDriveFileSystem(AbstractFileSystem):
             # The move needs the current parents and the root's real ID.
             # Read both here, where a failed read is repeated.
             _gdrive_retry_repeatable(file1.FetchMetadata)(fields="parents")
-            new_parent = destination_parent
-            if new_parent in _ROOT_ALIASES:
-                new_parent = self._gdrive_root_id(new_parent)
-            file1["parents"] = [new_parent]
+            file1["parents"] = [self._canonical_id(destination_parent)]
         if src_name != dst_name:
             file1["name"] = dst_name
 
@@ -2054,7 +2062,7 @@ class GDriveFileSystem(AbstractFileSystem):
             else None
         )
         try:
-            if call and rpath in call.linked_dirs:
+            if call and (rpath in call.real_dirs or rpath in call.linked_dirs):
                 os.makedirs(lpath, exist_ok=True)
                 return
             item = call.linked_files.get(rpath) if call else None

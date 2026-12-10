@@ -4421,8 +4421,9 @@ def test_recursive_get_from_a_folder_shortcut_uses_its_target_drive(
     assert all(q["driveId"] == ["other-drive"] for q in child_listings)
 
 
+@pytest.mark.parametrize("root", ["root", "appDataFolder"])
 def test_recursive_get_cuts_a_shortcut_cycle_at_the_canonical_root(
-    mock_drive, tmp_path, caplog
+    mock_drive, tmp_path, caplog, root
 ):
     portal = folder_link("portal", "A")
     drive, _ = mock_drive(
@@ -4433,11 +4434,11 @@ def test_recursive_get_cuts_a_shortcut_cycle_at_the_canonical_root(
         DOWNLOAD,
     )
     out = tmp_path / "out"
-    filesystem(drive).get("root", str(out), recursive=True)
+    filesystem(drive, root).get(root, str(out), recursive=True)
     assert (out / "portal" / "note").read_bytes() == DOWNLOAD[1]
     assert not (out / "portal" / "back").exists()
     assert caplog.messages == [
-        "Skipping root/portal/back: folder shortcut points to an ancestor"
+        f"Skipping {root}/portal/back: folder shortcut points to an ancestor"
     ]
 
 
@@ -5047,6 +5048,36 @@ def test_recursive_get_keeps_all_real_folders_beside_a_folder_shortcut(
     out = tmp_path / "out"
     filesystem(drive).get("root/portal", str(out), recursive=True)
     assert {p.name for p in (out / "dup").iterdir()} == {"left", "right"}
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_recursive_get_keeps_an_empty_real_folder_beside_a_lower_id_shortcut(
+    mock_drive, tmp_path, caplog, explicit
+):
+    siblings = listing(
+        folder("dup", "B"), dict(folder_link("dup", "missing"), id="0")
+    )
+    drive, requests = mock_drive(siblings, listing())
+    out = tmp_path / "out"
+    filesystem(drive).get(
+        "root/dup" if explicit else "root", str(out), recursive=True
+    )
+    assert (out if explicit else out / "dup").is_dir()
+    assert "Skipping" not in caplog.text
+    assert len(requests) == 2
+
+
+def test_bounded_get_filters_a_real_folder_with_a_lower_id_shortcut(
+    mock_drive, tmp_path
+):
+    siblings = listing(
+        folder("dup", "B"), dict(folder_link("dup", "missing"), id="0"), NOTE
+    )
+    drive, _ = mock_drive(siblings, listing(NOTE), listing(NOTE), DOWNLOAD)
+    out = tmp_path / "out"
+    filesystem(drive).get("root", str(out) + "/", recursive=True, maxdepth=1)
+    assert (out / "note").read_bytes() == DOWNLOAD[1]
+    assert not (out / "dup").exists()
 
 
 def test_recursive_pathlike_source_keeps_its_local_filename(
