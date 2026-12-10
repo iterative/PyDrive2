@@ -4240,6 +4240,75 @@ def test_head_with_an_unbounded_size_reads_the_whole_file(mock_drive, size):
     assert "range" not in {name.lower() for name in requests[-1][3]}
 
 
+@pytest.mark.parametrize("size", [0, 2])
+@pytest.mark.parametrize("bare", [False, True])
+def test_ranged_shortcut_is_refused_without_requesting_its_content(
+    mock_drive, size, bare
+):
+    item = dict(NOTE, mimeType=SHORTCUT_MIME_TYPE)
+    drive, requests = mock_drive(response(item) if bare else listing(item))
+    fs = filesystem(drive, item["id"] if bare else "root")
+    path = item["id"] if bare else "root/note"
+    if bare:
+        fs.info(path)
+    with pytest.raises(FileNotDownloadableError, match="shortcuts"):
+        fs.head(path, size)
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize("bare", [False, True])
+def test_ranged_doc_reads_its_export_once(mock_drive, bare):
+    doc = dict(NOTE, mimeType="application/vnd.google-apps.document")
+    drive, requests = mock_drive(
+        response(doc) if bare else listing(doc), DOWNLOAD
+    )
+    fs = filesystem(drive, doc["id"] if bare else "root")
+    path = doc["id"] if bare else "root/note"
+    if bare:
+        fs.info(path)
+    assert fs.head(path, 2) == b"da"
+    assert len(requests) == 2
+    assert urlsplit(requests[-1][0]).path.endswith("/export")
+
+
+@pytest.mark.parametrize("kind", ["document", "shortcut", "binary", "folder"])
+def test_refused_cold_id_range_uses_its_type_before_retrying(mock_drive, kind):
+    mime = (
+        "text/plain"
+        if kind == "binary"
+        else f"application/vnd.google-apps.{kind}"
+    )
+    export = [DOWNLOAD] if kind == "document" else []
+    drive, requests = mock_drive(
+        error_response(403, "fileNotDownloadable"),
+        response({"mimeType": mime}),
+        *export,
+    )
+    fs = filesystem(drive, "I")
+    if kind == "document":
+        assert fs.head("I", 2) == b"da"
+        assert urlsplit(requests[-1][0]).path.endswith("/export")
+    else:
+        error = {
+            "folder": IsADirectoryError,
+            "shortcut": FileNotDownloadableError,
+            "binary": ApiRequestError,
+        }[kind]
+        with pytest.raises(error):
+            fs.head("I", 2)
+    assert len(requests) == 2 + len(export)
+
+
+def test_ranged_binary_refusal_is_preserved(mock_drive):
+    drive, requests = mock_drive(
+        listing(NOTE), error_response(403, "fileNotDownloadable")
+    )
+    with pytest.raises(ApiRequestError) as caught:
+        filesystem(drive).head("root/note", 2)
+    assert caught.value.GetField("reason") == "fileNotDownloadable"
+    assert len(requests) == 2
+
+
 # The answer ends early, as when the connection drops during the body.
 CUT_ANSWER = ({"status": "200", "content-length": "3"}, b"xy")
 REST = ({"status": "206", "content-range": "bytes 2-2/3"}, b"z")

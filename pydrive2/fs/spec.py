@@ -40,8 +40,12 @@ from pydrive2.auth import (
 from pydrive2.drive import GoogleDrive
 from pydrive2.files import (
     FOLDER_MIME_TYPE,
+    SHORTCUT_MIME_TYPE,
+    WORKSPACE_EXPORT_TYPES,
     ApiRequestError,
+    FileNotDownloadableError,
     _FileMetadataPages,
+    _is_binary_mime_type,
 )
 from pydrive2.fs.cache import DirectoryCache
 from pydrive2.fs.utils import IterStream
@@ -1577,11 +1581,14 @@ class GDriveFileSystem(AbstractFileSystem):
                 raise IsADirectoryError(
                     errno.EISDIR, os.strerror(errno.EISDIR), path
                 )
-            stream = self._open_stream(item_id, mime_type, block_size)
-            return IterStream(
-                iter(_gdrive_retry_repeatable(stream.read), None),
-                on_close=stream.close,
-            )
+            return self._open_reader(item_id, mime_type, block_size)
+
+    def _open_reader(self, item_id, mime_type, block_size):
+        stream = self._open_stream(item_id, mime_type, block_size)
+        return IterStream(
+            iter(_gdrive_retry_repeatable(stream.read), None),
+            on_close=stream.close,
+        )
 
     def _readable_root_type(self):
         try:
@@ -1637,57 +1644,79 @@ class GDriveFileSystem(AbstractFileSystem):
         )
         need_size = first < 0 and last is not None and last >= 0
         with _translate_not_found(path):
-            item_id, size = self._file_for_range(path, need_size or empty)
+            item_id, mime_type, size = self._file_for_range(
+                path, empty or need_size
+            )
+            self._check_range_type(path, mime_type)
             if empty:
                 return b""
             if size is not None:
                 first, last, _ = slice(first, last).indices(size)
                 if last <= first:
                     return b""
-            elif need_size:
-                return super().cat_file(path, **kwargs)[start:end]
-            # A negative end is cut from the bytes read to the end.
-            cut = last if last is not None and last < 0 else None
-            file = self.client.CreateFile({"id": item_id})
-            try:
-                data = _gdrive_retry_repeatable(file._GetContentRange)(
-                    first,
-                    None if last is None or cut else last - 1,
-                    acknowledge_abuse=self._acknowledge_abuse,
-                )
-            except ApiRequestError as error:
-                if error.GetField("reason") != "fileNotDownloadable":
-                    raise
-            else:
-                return data[:cut]
-        if item_id == self.root:
-            # A folder opened by its ID cannot be downloaded either.
-            self._file_for_range(path, need_size=True)
-        return super().cat_file(path, **kwargs)[start:end]
+            if mime_type not in WORKSPACE_EXPORT_TYPES and not (
+                need_size and size is None
+            ):
+                file = self.client.CreateFile({"id": item_id})
+                cut = last if last is not None and last < 0 else None
+                try:
+                    data = _gdrive_retry_repeatable(file._GetContentRange)(
+                        first,
+                        None if last is None or cut else last - 1,
+                        acknowledge_abuse=self._acknowledge_abuse,
+                    )
+                except ApiRequestError as error:
+                    if (
+                        error.error.get("code") != 403
+                        or error.GetField("reason") != "fileNotDownloadable"
+                        or _is_binary_mime_type(mime_type)
+                    ):
+                        raise
+                    if not mime_type and item_id == self.root:
+                        mime_type = self._get_root_metadata(path).get(
+                            "mimeType"
+                        )
+                        self._check_range_type(path, mime_type)
+                        if _is_binary_mime_type(mime_type):
+                            raise
+                else:
+                    return data[:cut]
+            # An export has no stored byte range. Slice its content by the
+            # ID we resolved, even if the Drive name changes in the meantime.
+            with self._open_reader(
+                item_id, mime_type, kwargs.get("block_size")
+            ) as reader:
+                return reader.read()[start:end]
 
     def _file_for_range(self, path, need_size):
-        """The ID of the file at the path and, when needed, its size."""
-        _, base = self._split_mounted_path(path)
-        if base or self.root in _ROOT_ALIASES:
-            match, _ = self._lookup_path(base)
-            item_id = _select_item_id(path, match.ids)
-            if item_id in match.folders:
-                raise IsADirectoryError(
-                    errno.EISDIR, os.strerror(errno.EISDIR), path
-                )
-            file = next(file for file in match.files if file.id == item_id)
-            return item_id, _content_size(file.size, file.checksum)
-        if not need_size:
-            return self.root, None
-        item = self._get_root_metadata(
-            path, fresh=True, fields=f"driveId,trashed,{_INFO_FIELDS}"
+        item_id, mime_type, item = self._lookup_listed_item(
+            path, lazy_root=True
         )
-        if item["mimeType"] == FOLDER_MIME_TYPE:
+        if item is not None:
+            return item_id, mime_type, _content_size(item.size, item.checksum)
+        if need_size and (not mime_type or _is_binary_mime_type(mime_type)):
+            metadata = self._get_root_metadata(
+                path, fresh=True, fields=f"driveId,trashed,{_INFO_FIELDS}"
+            )
+            return (
+                item_id,
+                metadata.get("mimeType"),
+                _content_size(
+                    metadata.get("size"), metadata.get("md5Checksum")
+                ),
+            )
+        return item_id, mime_type, None
+
+    @staticmethod
+    def _check_range_type(path, mime_type):
+        if mime_type == FOLDER_MIME_TYPE:
             raise IsADirectoryError(
                 errno.EISDIR, os.strerror(errno.EISDIR), path
             )
-        size = _content_size(item.get("size"), item.get("md5Checksum"))
-        return self.root, size
+        if mime_type == SHORTCUT_MIME_TYPE:
+            raise FileNotDownloadableError(
+                "Folders and shortcuts have no content"
+            )
 
     def head(self, path, size=1024):
         if size is None or size < 0:
