@@ -1465,7 +1465,7 @@ def answered_requests(service_auth, monkeypatch):
     return answered
 
 
-def downloads(requests):
+def media_requests(requests):
     return [
         uri
         for _, uri in requests
@@ -1502,7 +1502,7 @@ def test_get_after_making_a_tree_sends_only_its_listing_and_downloads(
     getter.get(source, str(target), recursive=recursive)
 
     count = len(expected_files)
-    assert len(downloads(answered_requests)) == count
+    assert len(media_requests(answered_requests)) == count
     assert len(answered_requests) == listing + count
     downloaded = {
         path.relative_to(target).as_posix(): path.read_bytes()
