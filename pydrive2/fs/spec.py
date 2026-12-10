@@ -983,7 +983,7 @@ class GDriveFileSystem(AbstractFileSystem):
         return item_id, mime_type
 
     def _lookup_listed_item(self, path, *, lazy_root=False):
-        """Return the selected ID and its MIME type from the same lookup."""
+        """Return the selected ID, MIME type and available listing metadata."""
         root, base = self._split_mounted_path(path)
         if not base:
             if root in _ROOT_ALIASES:
@@ -1611,15 +1611,12 @@ class GDriveFileSystem(AbstractFileSystem):
             item_id, size = self._file_for_range(path, need_size or empty)
             if empty:
                 return b""
-            if need_size and size is None:
-                return super().cat_file(path, **kwargs)[start:end]
-            # The size from a path lookup makes any range exact.
             if size is not None:
                 first, last, _ = slice(first, last).indices(size)
-            # Bounds on the same side of the file are empty if out of order.
-            same_side = last is not None and (first < 0) == (last < 0)
-            if same_side and last <= first:
-                return b""
+                if last <= first:
+                    return b""
+            elif need_size:
+                return super().cat_file(path, **kwargs)[start:end]
             # A negative end is cut from the bytes read to the end.
             cut = last if last is not None and last < 0 else None
             file = self.client.CreateFile({"id": item_id})

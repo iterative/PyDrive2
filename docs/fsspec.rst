@@ -125,9 +125,9 @@ the file was overwritten with one of the same size. As rclone does,
 ``fs.get_file()`` checks every download instead: it compares the size and
 MD5 of the bytes it wrote with the ones the path lookup returned, without
 another request. If they differ, ``get_file()`` raises ``OSError`` with
-``errno.EIO``. It does not download the file again. A Google
-Workspace file has no checksum, and a filesystem opened at a file ID makes
-no lookup, so neither download is checked. A file read with ``open()`` is
+``errno.EIO``. It does not download the file again. A Google Workspace file has
+no checksum. For a bare file ID, the metadata lookup checks the type and
+trash status and omits the size and checksum. Neither download is verified. A file read with ``open()`` is
 not checked either, as in ``rclone mount``.
 
 ``get_file()`` writes to a temporary file on the destination filesystem.

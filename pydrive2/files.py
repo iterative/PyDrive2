@@ -392,11 +392,9 @@ class _MediaStream:
             timeout=self._timeout,
             verify=self._session.verify,
         )
-        if response.status_code not in (200, 206) and not (
-            self.progress and response.status_code in (404, 410, 416)
-        ):
-            raise ApiRequestError(_http_error(response, self._uri))
         if self.progress:
+            if response.status_code not in (200, 206, 404, 410, 416):
+                raise ApiRequestError(_http_error(response, self._uri))
             answer = _range_answer(response)
             if (
                 answer is None
@@ -411,6 +409,8 @@ class _MediaStream:
                 )
             self.size = answer[1]
         else:
+            if response.status_code not in (200, 206):
+                raise ApiRequestError(_http_error(response, self._uri))
             length = response.headers.get("content-length")
             self.size = int(length) if length else None
         self._response = response
