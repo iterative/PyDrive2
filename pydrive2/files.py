@@ -29,11 +29,11 @@ DEFAULT_FILE_FIELDS = (
 
 # File-level refusals keep Drive's message. Format refusals name the requested type.
 _EXPORT_FILE_REFUSALS = {"cannotExportFile", "fileNotExportable"}
-_EXPORT_REFUSALS = _EXPORT_FILE_REFUSALS | {
-    "badRequest",
+_EXPORT_FORMAT_REFUSALS = _EXPORT_FILE_REFUSALS | {
     "conversionUnsupported",
     "exportFormatNotFound",
 }
+_EXPORT_REFUSALS = _EXPORT_FORMAT_REFUSALS | {"badRequest"}
 _NO_CONTENT_TYPES = frozenset({FOLDER_MIME_TYPE, SHORTCUT_MIME_TYPE})
 
 WORKSPACE_EXPORT_TYPES = frozenset(

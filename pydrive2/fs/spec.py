@@ -37,7 +37,9 @@ from pydrive2.auth import (
 )
 from pydrive2.drive import GoogleDrive
 from pydrive2.files import (
+    _EXPORT_FORMAT_REFUSALS,
     FOLDER_MIME_TYPE,
+    SHORTCUT_MIME_TYPE,
     ApiRequestError,
     FileNotDownloadableError,
     _FileMetadataPages,
@@ -79,15 +81,10 @@ _LIST_ALL_SCOPES = {
     for suffix in ("", ".readonly", ".metadata", ".metadata.readonly")
 }
 _APP_DATA_SCOPES = {_DRIVE_SCOPE + ".appdata", _DRIVE_SCOPE + ".appfolder"}
-_SHORTCUT_MIME_TYPE = "application/vnd.google-apps.shortcut"
 _GOOGLE_MIME_PREFIX = "application/vnd.google-apps."
-_EXPORT_REFUSALS = {
+_EXPORT_REFUSALS = _EXPORT_FORMAT_REFUSALS | {
     "cannotDownloadFile",
-    "cannotExportFile",
-    "conversionUnsupported",
-    "exportFormatNotFound",
     "exportSizeLimitExceeded",
-    "fileNotExportable",
 }
 # rclone's default --drive-export-formats: the extension and export type.
 _EXPORT_FORMATS = {
@@ -163,7 +160,7 @@ class _ListedChild:
     @property
     def folder_target(self):
         if (
-            self.mime_type == _SHORTCUT_MIME_TYPE
+            self.mime_type == SHORTCUT_MIME_TYPE
             and self.target_mime_type == FOLDER_MIME_TYPE
         ):
             return self.target_id
@@ -429,7 +426,7 @@ class _SkippedDownload(Exception):
 
 
 def _download_of(path, item_id, mime_type, target_id=None, target_type=None):
-    shortcut = mime_type == _SHORTCUT_MIME_TYPE
+    shortcut = mime_type == SHORTCUT_MIME_TYPE
     if shortcut:
         if not target_id:
             raise FileNotDownloadableError(f"{path} has no shortcut target ID")
@@ -997,7 +994,6 @@ class GDriveFileSystem(AbstractFileSystem):
         self._dirs = DirectoryCache(self.root)
         self._mount_lock = threading.RLock()
         self._root_lock = threading.RLock()
-        # The get() call running in this thread, if any.
         self._root_metadata: dict = {}
         self._creation_locks: WeakValueDictionary = WeakValueDictionary()
         self._forget_new_ids()
@@ -1328,7 +1324,7 @@ class GDriveFileSystem(AbstractFileSystem):
             raise IsADirectoryError(
                 errno.EISDIR, os.strerror(errno.EISDIR), path
             )
-        if mime_type != _SHORTCUT_MIME_TYPE:
+        if mime_type != SHORTCUT_MIME_TYPE:
             return _download_of(path, self.root, mime_type)
         # Only a shortcut opened by its own ID needs a request for its target.
         root = self.client.CreateFile({"id": self.root})
@@ -1760,7 +1756,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 if entry["type"] == "file":
                     if (
                         not call
-                        or metadata.get("mimeType") != _SHORTCUT_MIME_TYPE
+                        or metadata.get("mimeType") != SHORTCUT_MIME_TYPE
                     ):
                         return {start: entry} if detail else [start]
                     item = _ListedChild.from_drive(
