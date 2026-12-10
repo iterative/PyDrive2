@@ -1645,7 +1645,7 @@ class GDriveFileSystem(AbstractFileSystem):
         need_size = first < 0 and last is not None and last >= 0
         with _translate_not_found(path):
             item_id, mime_type, size = self._file_for_range(
-                path, empty or need_size
+                path, need_type=empty, need_size=need_size
             )
             self._check_range_type(path, mime_type)
             if empty:
@@ -1688,9 +1688,9 @@ class GDriveFileSystem(AbstractFileSystem):
             ) as reader:
                 return reader.read()[start:end]
 
-    def _file_for_range(self, path, need_size):
+    def _file_for_range(self, path, *, need_type, need_size):
         item_id, mime_type, item = self._lookup_listed_item(
-            path, lazy_root=True
+            path, lazy_root=not need_type
         )
         if item is not None:
             return item_id, mime_type, _content_size(item.size, item.checksum)

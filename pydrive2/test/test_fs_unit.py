@@ -1356,7 +1356,7 @@ def test_find_bounds_requests_to_locate_one_item_without_parents(
         ).encode()
 
     mocker.patch.object(
-        drive.auth.thread_local.http, "request", side_effect=list_files
+        drive.auth.thread_local.http, "request", new=list_files
     )
     assert filesystem(drive).find("root") == [
         f"root/dir{actual_parent[1:]}/note"
@@ -2990,7 +2990,7 @@ def test_find_asks_once_for_a_name_shared_by_items_without_parents(
         ).encode()
 
     mocker.patch.object(
-        drive.auth.thread_local.http, "request", side_effect=list_files
+        drive.auth.thread_local.http, "request", new=list_files
     )
     assert sorted(filesystem(drive).find("root")) == [
         "root/dir0/note",
@@ -4297,6 +4297,21 @@ def test_refused_cold_id_range_uses_its_type_before_retrying(mock_drive, kind):
         with pytest.raises(error):
             fs.head("I", 2)
     assert len(requests) == 2 + len(export)
+
+
+def test_empty_range_reuses_the_bare_file_type_until_invalidated(mock_drive):
+    drive, requests = mock_drive(
+        response(NOTE), response(dict(NOTE, trashed=True))
+    )
+    fs = filesystem(drive, NOTE["id"])
+    assert fs.head(NOTE["id"], 0) == b""
+    assert fs.tail(NOTE["id"], 0) == b""
+    assert len(requests) == 1
+    assert "md5Checksum" not in query(requests[0])["fields"][0]
+    fs.invalidate_cache()
+    with pytest.raises(FileNotFoundError):
+        fs.head(NOTE["id"], 0)
+    assert len(requests) == 2
 
 
 def test_ranged_binary_refusal_is_preserved(mock_drive):
