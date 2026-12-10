@@ -2782,6 +2782,49 @@ def test_write_after_cp_file_onto_a_found_file_replaces_the_one_reads_return(
     ] == [("PATCH", "A"), ("GET", "root")]
 
 
+@pytest.mark.parametrize("list_tree", ["ls", "find"])
+def test_write_after_listing_colliding_sibling_parents_replaces_the_file(
+    mock_drive, list_tree
+):
+    item = dict(TEXT_FILE, name="item", parents=["Q"])
+    found = listing(dict(folder("item", "Z"), parents=["P"]), item)
+    drive, requests = mock_drive(
+        listing(folder("dup", "P"), folder("dup", "Q")),
+        found,
+        found,
+        response(item),
+    )
+    fs = filesystem(drive)
+    if list_tree == "ls":
+        fs.ls("root/dup")
+    else:
+        fs.find("root/dup", maxdepth=1)
+    assert fs.exists("root/dup/item")
+    fs.pipe_file("root/dup/item", b"new")
+    assert [r[1] for r in requests] == ["GET", "GET", "GET", "PATCH"]
+    assert urlsplit(requests[-1][0]).path.endswith("/files/A")
+
+
+def test_write_remembers_a_lookup_two_levels_below_a_hidden_parent(mock_drive):
+    hidden = listing(folder("hidden", "H"))
+    nested = listing(folder("nested", "N"))
+    item = dict(TEXT_FILE, parents=["N"])
+    drive, requests = mock_drive(
+        listing(folder("dup", "P"), folder("dup", "Q")),
+        hidden,
+        nested,
+        listing(item),
+        hidden,
+        nested,
+        response(item),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/dup/hidden/nested/a.txt")
+    fs.pipe_file("root/dup/hidden/nested/a.txt", b"new")
+    assert requests[-1][1] == "PATCH"
+    assert urlsplit(requests[-1][0]).path.endswith("/files/A")
+
+
 def test_write_replaces_the_lower_id_file_despite_a_same_name_folder(
     mock_drive,
 ):

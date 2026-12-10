@@ -1349,7 +1349,7 @@ class GDriveFileSystem(AbstractFileSystem):
                         return item
                     candidates.remove(known.parent)
                 item = self._gdrive_upload_fobj(name, parent_id, stream)
-            self._dirs.file_added(parent_id, name)
+            self._dirs.file_added(parent_id, name, parent_path=parent_base)
             if parent_id in _ROOT_ALIASES and item.get("parents"):
                 self._alias_ids.setdefault(parent_id, item["parents"][0])
             self._dirs.known_files.add(
@@ -1443,7 +1443,9 @@ class GDriveFileSystem(AbstractFileSystem):
         parent, name = self._split_file_path(rpath)
         parent_id = self._get_item_id(parent, create=True)
         item = self._gdrive_copy_file(source_id, parent_id, name)
-        self._dirs.file_added(parent_id, name)
+        self._dirs.file_added(
+            parent_id, name, parent_path=destination.rpartition("/")[0]
+        )
         self._dirs.known_files.add(
             parent_id, destination, item["id"], item.get("mimeType")
         )

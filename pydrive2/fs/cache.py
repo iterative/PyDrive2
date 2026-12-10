@@ -48,14 +48,23 @@ class FolderListing:
         if not any(self.folders.values()):
             return
 
-        # A named lookup can find a folder under another same-name parent.
-        # For a full listing only names shared within one parent can collide.
+        # A displayed path can span several physical parent folders. Mark the
+        # folder edges as well as the file's own edge on a named lookup.
+        folder_names = {
+            name for names in self.folders.values() for name in names
+        }
+        colliding = set()
         for child in children:
-            if not child.is_folder and (
-                self.name is not None
-                or child.name in self.folders[child.parent]
-            ):
-                self.files.add((child.parent, child.name))
+            if not child.is_folder and child.name in folder_names:
+                colliding.add(child.name)
+                if self.name is not None:
+                    self.files.add((child.parent, child.name))
+        if colliding:
+            self.files.update(
+                (parent, name)
+                for parent, names in self.folders.items()
+                for name in names.keys() & colliding
+            )
 
 
 class DirectoryCache:
@@ -205,7 +214,13 @@ class DirectoryCache:
             parent_path, _, name = path.rpartition("/")
             parents = self._known_folder_ids(parent_path, verified=True)
             if not folders_only and any(
-                (parent, name) in self.file_collisions for parent in parents
+                (parent, name) in self.file_collisions
+                or (parent, name) in self.incomplete
+                or (
+                    parent not in self._listed_parents
+                    and name not in self.children.get(parent, {})
+                )
+                for parent in parents
             ):
                 return False
             return any(
@@ -331,15 +346,13 @@ class DirectoryCache:
             if pending is not keep and pending.overlaps(parents, name):
                 pending.generation = None
 
-    def file_added(self, parent_id, name, *, parent_path=None):
+    def file_added(self, parent_id, name, *, parent_path):
         with self.lock:
             # A rename can leave the physical parent unchanged without ever
             # requesting its ID. Recheck the name under each possible parent.
-            parents = (
-                self._known_folder_ids(parent_path)
-                if parent_id is None
-                else (parent_id,)
-            )
+            parents = set(self._known_folder_ids(parent_path))
+            if parent_id is not None:
+                parents.add(parent_id)
             self._invalidate_pending_reads(parents, name)
             for parent in parents:
                 if name in self.children.get(parent, {}):
@@ -372,7 +385,7 @@ class DirectoryCache:
             for parent, names in listing.folders.items()
             if parent == self.root or parent in self.parents
         }
-        if not groups or not self._relink(groups, listing.revision):
+        if not self._relink(groups, listing.revision):
             listing.generation = None
             return
 
@@ -411,7 +424,7 @@ class DirectoryCache:
         for older in self._pending:
             if older is listing:
                 break
-            if retired or older.overlaps(groups, name):
+            if retired or older.overlaps(listing.folders, name):
                 older.generation = None
 
     def _rooted_moves(self, moves):
