@@ -1352,7 +1352,7 @@ def test_find_bounds_requests_to_locate_one_item_without_parents(
         ).encode()
 
     mocker.patch.object(
-        drive.auth.thread_local.http, "request", side_effect=list_files
+        drive.auth.thread_local.http, "request", new=list_files
     )
     assert filesystem(drive).find("root") == [
         f"root/dir{actual_parent[1:]}/note"
@@ -2984,7 +2984,7 @@ def test_find_asks_once_for_a_name_shared_by_items_without_parents(
         ).encode()
 
     mocker.patch.object(
-        drive.auth.thread_local.http, "request", side_effect=list_files
+        drive.auth.thread_local.http, "request", new=list_files
     )
     assert sorted(filesystem(drive).find("root")) == [
         "root/dir0/note",
