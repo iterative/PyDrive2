@@ -1907,8 +1907,12 @@ class GDriveFileSystem(AbstractFileSystem):
         """Return the ID, folder flag and any file entry needed for eviction."""
         root, base = self._split_mounted_path(path)
         if not base:
-            _, mime_type = self._lookup_item(path)
-            return root, mime_type == FOLDER_MIME_TYPE, None
+            is_folder = (
+                root in _ROOT_ALIASES
+                or self._get_root_metadata(path).get("mimeType")
+                == FOLDER_MIME_TYPE
+            )
+            return root, is_folder, None
         match, _ = self._lookup_path(base)
         item_id = _select_item_id(path, match.ids)
         is_folder = item_id in match.folders

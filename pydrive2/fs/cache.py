@@ -671,11 +671,11 @@ class KnownFiles:
             current = observed is not None and observed == self.removal_state
             self._forget((parent, name))
             if aliases_of is not None:
-                # Only legacy multi-parent files can have another cached path.
+                # An externally renamed file may still be cached under an old name.
                 for key in [
                     k
                     for k, (file_id, _, _) in self._files.items()
-                    if k[1] == name and file_id == aliases_of
+                    if file_id == aliases_of
                 ]:
                     self._forget(key)
             self.revision += 1
