@@ -457,6 +457,18 @@ class DirectoryCache:
         return True
 
 
+class _CachedFile(NamedTuple):
+    id: str
+    mime_type: str | None
+    revision: int
+
+
+class KnownFile(NamedTuple):
+    id: str
+    mime_type: str | None
+    parent: str
+
+
 class KnownFiles:
     """The latest files written or found by path, by parent ID and name."""
 
@@ -470,9 +482,7 @@ class KnownFiles:
         # File additions and removals share a clock with path lookups.
         self.revision = 0
         self._last_removal = 0
-        self._files: OrderedDict[
-            tuple[str, str], tuple[str, str | None, int]
-        ] = OrderedDict()
+        self._files: OrderedDict[tuple[str, str], _CachedFile] = OrderedDict()
 
     def add(self, parent, path, file_id, mime_type):
         """Remember a file; it does not displace a lower ID, as reads pick."""
@@ -493,7 +503,7 @@ class KnownFiles:
             # Keep files learned since this lookup began.
             for parent in match.searched:
                 known = self._files.get((parent, name))
-                if known is not None and known[2] <= revision:
+                if known is not None and known.revision <= revision:
                     self._forget((parent, name))
             for item in match.files:
                 if item.parent is not None:
@@ -510,9 +520,9 @@ class KnownFiles:
             self._unplaced[key] = path
         else:
             self._unplaced.pop(key, None)
-        if known is None or file_id < known[0]:
+        if known is None or file_id < known.id:
             self.revision += 1
-            self._files[key] = (file_id, mime_type, self.revision)
+            self._files[key] = _CachedFile(file_id, mime_type, self.revision)
         self._files.move_to_end(key)
         if len(self._files) > self.limit:
             self._forget(next(iter(self._files)))
@@ -545,14 +555,14 @@ class KnownFiles:
 
     def get(self, parents, name):
         """Return (ID, type, parent) of the lowest known ID, as reads pick."""
-        found: list[tuple[str, str | None, str]] = []
+        found: list[KnownFile] = []
         with self._dirs.lock:
             for parent in parents:
                 key = (parent, name)
                 if key in self._files:
                     self._files.move_to_end(key)
                     file_id, mime_type, _ = self._files[key]
-                    found.append((file_id, mime_type, parent))
+                    found.append(KnownFile(file_id, mime_type, parent))
         return min(found, default=None)
 
     def discard_item(self, item):

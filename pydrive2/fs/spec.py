@@ -1316,7 +1316,7 @@ class GDriveFileSystem(AbstractFileSystem):
                     known = self._dirs.known_files.get(candidates, name)
                     folder = self._dirs.first_child_folder(parents, name)
                     if folder is not None and (
-                        known is None or folder < known[0]
+                        known is None or folder < known.id
                     ):
                         raise IsADirectoryError(
                             errno.EISDIR, os.strerror(errno.EISDIR), rpath
@@ -1328,7 +1328,7 @@ class GDriveFileSystem(AbstractFileSystem):
                     )
                     if item is not None:
                         return item
-                    candidates.remove(known[2])
+                    candidates.remove(known.parent)
                 item = self._gdrive_upload_fobj(name, parent_id, stream)
             self._dirs.file_added(parent_id, name)
             if parent_id in _ROOT_ALIASES and item.get("parents"):
@@ -1437,12 +1437,6 @@ class GDriveFileSystem(AbstractFileSystem):
             )
         )
 
-    @_gdrive_retry_repeatable
-    def _gdrive_root_id(self, alias):
-        root = self.client.CreateFile({"id": alias})
-        root.FetchMetadata(fields="id")
-        return root["id"]
-
     def mv(self, path1, path2, recursive=False, maxdepth=None, **kwargs):
         # The third argument used to be maxdepth.
         if maxdepth is not None or not isinstance(recursive, bool):
@@ -1480,10 +1474,7 @@ class GDriveFileSystem(AbstractFileSystem):
             # The move needs the current parents and the root's real ID.
             # Read both here, where a failed read is repeated.
             _gdrive_retry_repeatable(file1.FetchMetadata)(fields="parents")
-            new_parent = destination_parent
-            if new_parent in _ROOT_ALIASES:
-                new_parent = self._gdrive_root_id(new_parent)
-            file1["parents"] = [new_parent]
+            file1["parents"] = [self._canonical_id(destination_parent)]
         if src_name != dst_name:
             file1["name"] = dst_name
 
