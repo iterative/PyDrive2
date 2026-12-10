@@ -1303,9 +1303,9 @@ def test_write_after_another_client_changed_the_known_file_creates_a_new_one(
 
 
 def test_write_after_another_client_moved_a_known_root_file_creates_a_new_one(
-    service_auth, fs, remote_dir_id, request
+    service_auth, fs, remote_dir_id, request, run_folder
 ):
-    name = uuid.uuid4().hex
+    name = f"{run_folder['name']}-root-file"
     request.addfinalizer(
         lambda: [
             delete(service_auth, file_id, "root")

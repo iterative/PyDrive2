@@ -266,6 +266,7 @@ class DirectoryCache:
             if old := self.parents.get(item_id):
                 self._unlink(old.parent, old.name, (item_id,))
             self._drop_subtrees([item_id])
+            self.known_files.forget_unplaced(path)
             self._recheck_path(path)
 
     def _recheck_name(self, parent, name):
@@ -574,6 +575,9 @@ class KnownFiles:
     def forget_path(self, path, parents, name):
         for parent in parents:
             self._forget((parent, name))
+        self.forget_unplaced(path)
+
+    def forget_unplaced(self, path):
         prefix = path + "/"
         for key in [
             key
