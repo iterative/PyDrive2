@@ -288,6 +288,26 @@ the grant must cover app data. If the granted scopes are unknown,
 the granted scopes alongside the token. Drive checks emptiness and performs the
 removal in separate requests, so coordinate concurrent writers when using
 this operation.</p>
+<p><code class="docutils literal notranslate"><span class="pre">fs.rm(path)</span></code> and <code class="docutils literal notranslate"><span class="pre">fs.rm_file(path)</span></code> remove a folder the same way: only
+when it is empty. <code class="docutils literal notranslate"><span class="pre">fs.rm(path,</span> <span class="pre">recursive=True)</span></code> removes a folder and
+everything in it with one request, moving it to the trash or deleting it
+for good as <code class="docutils literal notranslate"><span class="pre">trash_only</span></code> says. It first lists the folder’s contents and
+raises <code class="docutils literal notranslate"><span class="pre">PermissionError</span></code>, removing nothing, if this account cannot remove
+some of them, such as files that other people own. With
+<code class="docutils literal notranslate"><span class="pre">trash_only=False</span></code> the listing includes files already in the trash,
+which the removal deletes too. Like <code class="docutils literal notranslate"><span class="pre">rmdir</span></code>, it needs credentials that
+can list everything in the folder, and it raises <code class="docutils literal notranslate"><span class="pre">FileExistsError</span></code> for a
+path where a folder shares its name with any other item. Drive checks and removes in separate
+requests, so coordinate concurrent writers here too. A Drive root cannot
+be removed.</p>
+<p>With <code class="docutils literal notranslate"><span class="pre">recursive=True</span></code> and a finite <code class="docutils literal notranslate"><span class="pre">maxdepth</span></code>, the starting folder is
+at depth zero. PyDrive2 removes files through the requested depth, then
+removes each folder that becomes empty, including the starting folder.
+For example, given <code class="docutils literal notranslate"><span class="pre">dir/a.txt</span></code>, <code class="docutils literal notranslate"><span class="pre">dir/empty/</span></code>, and <code class="docutils literal notranslate"><span class="pre">dir/sub/b.txt</span></code>,
+<code class="docutils literal notranslate"><span class="pre">fs.rm(&quot;root/dir&quot;,</span> <span class="pre">recursive=True,</span> <span class="pre">maxdepth=1)</span></code> removes <code class="docutils literal notranslate"><span class="pre">a.txt</span></code> and
+<code class="docutils literal notranslate"><span class="pre">empty/</span></code> and returns successfully. It leaves <code class="docutils literal notranslate"><span class="pre">sub/b.txt</span></code> and both its
+parent folders in place. Permission, listing, and deletion errors still
+raise, and earlier removals may already have taken effect.</p>
 </section>
 <section id="one-root-per-filesystem">
 <h2>One root per filesystem<a class="headerlink" href="#one-root-per-filesystem" title="Link to this heading">¶</a></h2>
@@ -565,7 +585,7 @@ about and manipulating files, refer to fsspec docs on
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=27102345"></script>
+</div><script src="../_static/documentation_options.js?v=5ba19ab9"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>
