@@ -1366,18 +1366,6 @@ def test_write_after_mv_to_the_path_replaces_the_moved_file(
     assert other.cat_file(remote_dir + "/target") == b"new"
 
 
-def left_on_drive(service_auth, file_id):
-    """Whether Drive keeps a file, has it in the trash, or deleted it."""
-    file = GoogleDrive(service_auth).CreateFile({"id": file_id})
-    try:
-        pydrive_retry(file.FetchMetadata, fields="trashed")
-    except ApiRequestError as error:
-        if error.error.get("code") == 404:
-            return "deleted"
-        raise
-    return "trashed" if file["trashed"] else "kept"
-
-
 def test_cp_file_after_a_write_to_the_target_replaces_it_and_trashes_the_old_file(
     service_auth, fs, remote_dir, remote_dir_id, drive_calls
 ):
@@ -1398,7 +1386,7 @@ def test_cp_file_after_a_write_to_the_target_replaces_it_and_trashes_the_old_fil
     [new_id] = ids_in(service_auth, remote_dir_id, "target")
     assert new_id != old_id
     assert content_on_drive(service_auth, new_id) == b"new"
-    assert left_on_drive(service_auth, old_id) == "trashed"
+    assert state_on_drive(service_auth, old_id) == "is in the trash"
 
 
 def test_cp_file_after_exists_found_the_target_deletes_it_without_trash(
@@ -1416,7 +1404,7 @@ def test_cp_file_after_exists_found_the_target_deletes_it_without_trash(
     [new_id] = ids_in(service_auth, remote_dir_id, "target")
     assert new_id != old_id
     assert content_on_drive(service_auth, new_id) == b"new"
-    assert left_on_drive(service_auth, old_id) == "deleted"
+    assert state_on_drive(service_auth, old_id) == "is gone"
 
 
 def test_mv_after_another_client_made_the_target_replaces_it_and_keeps_the_moved_id(
@@ -1433,7 +1421,7 @@ def test_mv_after_another_client_made_the_target_replaces_it_and_keeps_the_moved
     assert ids_in(service_auth, sub_id) == [source_id]
     assert ids_in(service_auth, remote_dir_id, "source") == []
     assert content_on_drive(service_auth, source_id) == b"new"
-    assert left_on_drive(service_auth, old_id) == "trashed"
+    assert state_on_drive(service_auth, old_id) == "is in the trash"
 
 
 def test_mv_after_a_write_to_the_target_in_the_same_folder_deletes_the_old_file(
@@ -1457,7 +1445,7 @@ def test_mv_after_a_write_to_the_target_in_the_same_folder_deletes_the_old_file(
     ]
     assert ids_in(service_auth, remote_dir_id) == [source_id]
     assert content_on_drive(service_auth, source_id) == b"new"
-    assert left_on_drive(service_auth, old_id) == "deleted"
+    assert state_on_drive(service_auth, old_id) == "is gone"
 
 
 def test_write_after_makedirs_of_the_path_raises_and_creates_no_file(

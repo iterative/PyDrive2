@@ -2891,6 +2891,46 @@ def sent(requests):
     ]
 
 
+@pytest.mark.parametrize("replace_sibling", [False, True])
+@pytest.mark.parametrize("operation", ["cp_file", "mv"])
+def test_write_after_an_overtaken_replacement_lookup_rechecks_a_stale_lower_id(
+    mock_drive, operation, replace_sibling
+):
+    old = dict(TEXT_FILE, name="item", id="A", parents=["P"])
+    other = dict(old, id="B", parents=["Q"])
+    new = dict(old, id="C")
+    source = dict(new, name="source")
+    visible = listing(other) if replace_sibling else listing()
+    lookups = (
+        [listing(source), visible]
+        if operation == "cp_file"
+        else [visible, listing(source)]
+    )
+    drive, requests = mock_drive(
+        listing(folder("dup", "P"), folder("dup", "Q")),
+        listing(old),
+        *lookups,
+        response(new),
+        *([response({})] if replace_sibling else []),
+        listing(new),
+        response(new),
+    )
+    fs = filesystem(drive)
+    destination = "root/dup/item"
+    assert fs.exists(destination)
+
+    def invalidate_during_lookup(request):
+        if "name='item'" in query(request).get("q", [""])[0]:
+            fs.invalidate_cache("root/unrelated")
+            drive.auth.thread_local.http.on_request = None
+
+    drive.auth.thread_local.http.on_request = invalidate_during_lookup
+    getattr(fs, operation)("root/dup/source", destination)
+    before = len(requests)
+    fs.pipe_file(destination, b"update")
+    assert sent(requests[before:]) == [("GET", "files"), ("PATCH", "C")]
+
+
 @pytest.mark.parametrize("old_is_gone", [False, True])
 def test_write_after_cp_file_replaced_the_lower_of_two_files_updates_the_other(
     mock_drive,

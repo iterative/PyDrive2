@@ -1540,13 +1540,18 @@ class GDriveFileSystem(AbstractFileSystem):
             self._dirs.file_added(parent_id, name, parent_path=parent_base)
             try:
                 if replaced is not None:
-                    self._remove_replaced(
+                    observed = self._remove_replaced(
                         base, replaced, item["id"], match, observed
                     )
             finally:
                 # A copy that a failed removal left beside the old file counts too.
-                self._dirs.known_files.add(
-                    parent_id, base, item["id"], item.get("mimeType")
+                self._dirs.known_files.add_replacement(
+                    parent_id,
+                    base,
+                    item["id"],
+                    item.get("mimeType"),
+                    match,
+                    observed,
                 )
 
     def _remove_replaced(
@@ -1580,7 +1585,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 )
                 if replaced.id < replacement_id:
                     self._dirs.known_files.require_lookup(match.searched, path)
-                return
+                return observed
         with self._dirs.lock:
             known = self._dirs.known_files
             current = known.discard_item(replaced, observed=observed)
@@ -1597,6 +1602,7 @@ class GDriveFileSystem(AbstractFileSystem):
             elif current is not None:
                 for item in survivors:
                     known.add(item.parent, path, item.id, item.mime_type)
+            return current
 
     def _gdrive_copy_file(self, source_id, parent_id, name):
         source = self.client.CreateFile({"id": source_id})
@@ -1710,7 +1716,7 @@ class GDriveFileSystem(AbstractFileSystem):
             try:
                 # The old target goes only after the move has succeeded.
                 if replaced is not None:
-                    self._remove_replaced(
+                    observed = self._remove_replaced(
                         destination, replaced, file1_id, target_match, observed
                     )
             finally:
@@ -1735,8 +1741,13 @@ class GDriveFileSystem(AbstractFileSystem):
                         destination,
                     )
                 elif parent is not None:
-                    self._dirs.known_files.add(
-                        parent, destination, file1_id, moved.mime_type
+                    self._dirs.known_files.add_replacement(
+                        parent,
+                        destination,
+                        file1_id,
+                        moved.mime_type,
+                        target_match,
+                        observed,
                     )
 
     def get_file(self, rpath, lpath, callback=None, block_size=None, **kwargs):
