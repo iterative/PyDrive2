@@ -2507,6 +2507,26 @@ def test_invalidating_a_folder_with_a_hidden_parent_forgets_its_file(
     assert [r[1] for r in requests] == ["GET", "GET", "POST", "GET", "POST"]
 
 
+def test_recursive_removal_forgets_unplaced_files_only_below_its_path(
+    mock_drive,
+):
+    drive, _ = mock_drive(
+        listing(folder("tree", "D")),
+        response({"capabilities": {"canTrash": True}}),
+        listing(),
+        response({"trashed": True}),
+    )
+    fs = filesystem(drive)
+    known = fs._dirs.known_files
+    known.add("hidden", "tree/nested/file", "A", "text/plain")
+    known.add("other", "treehouse/nested/file", "B", "text/plain")
+
+    fs.rm("root/tree", recursive=True)
+
+    assert known.get(["hidden"], "file") is None
+    assert known.get(["other"], "file").id == "B"
+
+
 @pytest.mark.parametrize("invalidated", [None, "root/item"])
 def test_write_after_invalidate_cache_during_a_lookup_creates_a_file(
     mock_drive,
