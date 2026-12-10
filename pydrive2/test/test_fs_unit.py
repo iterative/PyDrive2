@@ -3187,6 +3187,49 @@ def test_move_warns_once_if_cleanup_retries_run_out(
     ]
 
 
+@pytest.mark.parametrize("list_tree", ["ls", "find"])
+def test_write_after_listing_colliding_sibling_parents_replaces_the_file(
+    mock_drive, list_tree
+):
+    item = dict(TEXT_FILE, name="item", parents=["Q"])
+    found = listing(dict(folder("item", "Z"), parents=["P"]), item)
+    drive, requests = mock_drive(
+        listing(folder("dup", "P"), folder("dup", "Q")),
+        found,
+        found,
+        response(item),
+    )
+    fs = filesystem(drive)
+    if list_tree == "ls":
+        fs.ls("root/dup")
+    else:
+        fs.find("root/dup", maxdepth=1)
+    assert fs.exists("root/dup/item")
+    fs.pipe_file("root/dup/item", b"new")
+    assert [r[1] for r in requests] == ["GET", "GET", "GET", "PATCH"]
+    assert urlsplit(requests[-1][0]).path.endswith("/files/A")
+
+
+def test_write_remembers_a_lookup_two_levels_below_a_hidden_parent(mock_drive):
+    hidden = listing(folder("hidden", "H"))
+    nested = listing(folder("nested", "N"))
+    item = dict(TEXT_FILE, parents=["N"])
+    drive, requests = mock_drive(
+        listing(folder("dup", "P"), folder("dup", "Q")),
+        hidden,
+        nested,
+        listing(item),
+        hidden,
+        nested,
+        response(item),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/dup/hidden/nested/a.txt")
+    fs.pipe_file("root/dup/hidden/nested/a.txt", b"new")
+    assert requests[-1][1] == "PATCH"
+    assert urlsplit(requests[-1][0]).path.endswith("/files/A")
+
+
 def test_write_replaces_the_lower_id_file_despite_a_same_name_folder(
     mock_drive,
 ):
@@ -5541,8 +5584,67 @@ def test_exists_learns_file_beside_a_listed_folder(mock_drive):
     assert urlsplit(requests[-1][0]).path.endswith("/files/A")
 
 
+def test_copy_refuses_a_bare_mount_trashed_after_source_lookup(mock_drive):
+    def invalidate_mount(request):
+        if "q" in query(request):
+            fs.invalidate_cache("D")
+
+    drive, requests = mock_drive(
+        response(folder("dir", "D")),
+        listing(NOTE),
+        response(dict(folder("dir", "D"), trashed=True)),
+        on_request=invalidate_mount,
+    )
+    fs = filesystem(drive, "D")
+    with pytest.raises(FileNotFoundError):
+        fs.cp_file("D/note", "D/copy")
+    assert sent(requests) == [("GET", "D"), ("GET", "files"), ("GET", "D")]
+
+
+def test_write_after_upload_overlaps_rename_rechecks_the_lower_id(mock_drive):
+    old = dict(WRITTEN_FILE, id="B", parents=["D"])
+    moved = dict(old, id="A")
+    created = dict(old, id="Z")
+    mover, _ = mock_drive(
+        listing(old),
+        listing(dict(moved, name="source")),
+        response(moved),
+        response({}),
+    )
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        listing(old),
+        error_response(404, "notFound"),
+        response(created),
+        listing(moved, created),
+        response(moved),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/dir/item")
+    threads = drive.auth.thread_local
+    writer_http = threads.http
+
+    def rename_before_update_reply(request):
+        if request[1] == "PATCH" and urlsplit(request[0]).path.endswith(
+            "/files/B"
+        ):
+            threads.http = mover.auth.thread_local.http
+            try:
+                fs.mv("root/dir/source", "root/dir/item")
+            finally:
+                threads.http = writer_http
+
+    writer_http.on_request = rename_before_update_reply
+    fs.pipe_file("root/dir/item", b"first")
+    before = len(requests)
+    fs.pipe_file("root/dir/item", b"second")
+    assert sent(requests[before:]) == [("GET", "files"), ("PATCH", "A")]
+
+
+@pytest.mark.parametrize("read_first", [False, True])
 def test_write_after_rename_with_hidden_parent_rechecks_the_surviving_id(
     mock_drive,
+    read_first,
 ):
     source = dict(WRITTEN_FILE, name="source", id="A")
     old = dict(WRITTEN_FILE, id="B", parents=["P"])
@@ -5555,11 +5657,14 @@ def test_write_after_rename_with_hidden_parent_rechecks_the_surviving_id(
         listing(source),
         response(moved),
         response(dict(old, trashed=True)),
+        *([listing(moved, other)] if read_first else []),
         listing(placed, other),
         response(placed),
     )
     fs = filesystem(drive)
     fs.mv("root/dup/source", "root/dup/item")
+    if read_first:
+        assert fs.exists("root/dup/item")
     before = len(requests)
     fs.pipe_file("root/dup/item", b"write")
     assert sent(requests[before:]) == [("GET", "files"), ("PATCH", "A")]
