@@ -1612,14 +1612,14 @@ class GDriveFileSystem(AbstractFileSystem):
                 for item in expanded
             }
         )
-        if not recursive or bounded:
-            for item in items:
-                self._refuse_drive_root(item, fresh=not checked_root)
-            if recursive:
-                self._rm_bounded(items)
-            else:
-                for item in reversed(items):
-                    self.rm_file(item)
+        if not checked_root and items and items[0] == self.root:
+            self._refuse_drive_root(self.root, fresh=not recursive or bounded)
+        if not recursive:
+            for item in reversed(items):
+                self.rm_file(item)
+            return
+        if bounded:
+            self._rm_bounded(items)
             return
         targets: dict[str, tuple[str, bool]] = {}
         folders: set[str] = set()
@@ -1627,7 +1627,6 @@ class GDriveFileSystem(AbstractFileSystem):
         for item in items:
             if not folders.isdisjoint(_ancestors(item)):
                 continue
-            self._refuse_drive_root(item)
             # Like rmdir, refuse a path that two folders share.
             item_id, mime_type = self._lookup_item(
                 item, removing=True, recursive=True
@@ -1635,7 +1634,7 @@ class GDriveFileSystem(AbstractFileSystem):
             is_folder = mime_type == FOLDER_MIME_TYPE
             targets.setdefault(item_id, (item, is_folder))
             if is_folder:
-                folders.add(item.rstrip("/"))
+                folders.add(item)
         for item_id, (item, is_folder) in targets.items():
             if is_folder:
                 self._check_removable_folder(item_id, item)

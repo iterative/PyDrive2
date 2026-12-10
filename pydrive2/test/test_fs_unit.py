@@ -3745,8 +3745,9 @@ def test_exists_rechecks_a_trashed_mount_before_using_a_cached_folder(
 
 def test_makedirs_after_trashing_and_restoring_the_mount(mock_drive):
     root = {"mimeType": FOLDER_MIME_TYPE}
-    drive, _ = mock_drive(
+    drive, requests = mock_drive(
         response(root),
+        response(root),  # rm_file refreshes the mount before removing it.
         listing(),  # The folder is empty.
         response({"trashed": True}),
         response(dict(root, trashed=True)),
@@ -3755,6 +3756,10 @@ def test_makedirs_after_trashing_and_restoring_the_mount(mock_drive):
     fs = filesystem(drive, "FolderID", trash_only=True)
     fs.makedirs("FolderID", exist_ok=True)
     fs.rm_file("FolderID")
+    assert [r[1] for r in requests] == ["GET", "GET", "GET", "PATCH"]
+    assert query(requests[2])["q"] == [
+        "'FolderID' in parents and trashed=false"
+    ]
     with pytest.raises(FileNotFoundError):
         fs.makedirs("FolderID", exist_ok=True)
     fs.makedirs("FolderID", exist_ok=True)

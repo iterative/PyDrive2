@@ -68,8 +68,9 @@ Both raise ``FileExistsError`` if the folder already exists. Use
 Non-recursive ``rm()`` and ``rm_file()`` now require folders to be empty.
 An unbounded recursive removal checks the entire subtree before removing
 a folder. Insufficient capabilities or scopes that cannot list all children
-raise ``PermissionError``. A path shared by two folders raises
-``FileExistsError``. A finite ``maxdepth`` removes files and empty folders
+raise ``PermissionError``. Recursive removal raises ``FileExistsError`` if a
+folder shares its name with any other item. Non-recursive removal also raises
+this error if the selected item is such a folder. A finite ``maxdepth`` removes files and empty folders
 through the limit and returns successfully even if deeper contents keep
 the starting folder in place. See :doc:`fsspec` for an example.
 
