@@ -121,8 +121,8 @@ identified the surviving files. The write selects the lowest Drive ID,
 as a read does.
 
 If Drive completes the copy or move but PyDrive2 cannot confirm removal
-of the old file, the call returns normally. The ``pydrive2.fs.spec``
-logger emits a warning with the destination path and both Drive IDs.
+of the old file, the call returns normally. Enable warnings on the ``pydrive2.fs``
+logger to see the destination path and both Drive IDs.
 The old file may still share the destination name. Use its ID to check
 or remove it. After a move, the source is already at the destination.
 

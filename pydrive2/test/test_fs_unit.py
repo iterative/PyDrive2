@@ -3120,8 +3120,9 @@ def test_failed_move_raises_before_removing_existing_destination(
     assert not any(r.name == "pydrive2.fs.spec" for r in caplog.records)
 
 
+@pytest.mark.parametrize("old_survives", [False, True])
 def test_move_warns_once_if_cleanup_retries_run_out(
-    mock_drive, mocker, caplog
+    mock_drive, mocker, caplog, old_survives
 ):
     mocker.patch("time.sleep")
     attempts = []
@@ -3133,17 +3134,31 @@ def test_move_warns_once_if_cleanup_retries_run_out(
 
     target = {"id": "A", "name": "dest", "mimeType": "text/plain"}
     source = dict(target, id="S", name="source")
+    replacement = dict(source, name="dest", parents=["RealRoot"])
+    remaining = [target, replacement] if old_survives else [replacement]
+    selected = target if old_survives else replacement
     drive, requests = mock_drive(
         listing(target),
         listing(source),
-        response(dict(source, name="dest")),
+        response(replacement),
+        listing(*remaining),
+        response(dict(selected, parents=["RealRoot"])),
+        response({"id": "RealRoot"}),
         on_request=lose_delete_response,
     )
-    filesystem(drive, trash_only=False).mv("root/source", "root/dest")
+    fs = filesystem(drive, trash_only=False)
+    fs.mv("root/source", "root/dest")
     assert len(attempts) == 4
     assert [r[1] for r in requests] == ["GET", "GET", "PATCH"]
     (warning,) = caplog.messages
     assert "old ID A" in warning and "delete timed out" in warning
+
+    fs.pipe_file("root/dest", b"new")
+    assert sent(requests[3:]) == [
+        ("GET", "files"),
+        ("PATCH", selected["id"]),
+        ("GET", "root"),
+    ]
 
 
 def test_write_replaces_the_lower_id_file_despite_a_same_name_folder(
@@ -5105,7 +5120,7 @@ def test_writes_recheck_an_unplaced_parent_only_once(mock_drive):
     file = dict(WRITTEN_FILE, parents=["Q"])
     drive, requests = mock_drive(listing(file))
     fs = filesystem(drive)
-    fs._dirs.known_files.add("Q", "dup/q/item", None, None)
+    fs._dirs.known_files.require_lookup(["Q"], "dup/q/item")
     for _ in range(2):
         target, _ = fs._write_target(["Q"], ["Q"], "dup/q", "item")
         assert target == ("A", "text/plain", "Q")

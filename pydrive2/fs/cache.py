@@ -471,6 +471,22 @@ class DirectoryCache:
         return True
 
 
+class _CachedFile(NamedTuple):
+    id: str | None
+    mime_type: str | None
+    revision: int
+
+
+class KnownFile(NamedTuple):
+    id: str | None
+    mime_type: str | None
+    parent: str
+
+    @property
+    def needs_lookup(self):
+        return self.id is None
+
+
 class KnownFiles:
     """The latest files written or found by path, by parent ID and name."""
 
@@ -484,16 +500,21 @@ class KnownFiles:
         # File additions and removals share a clock with path lookups.
         self.revision = 0
         self._last_removal = 0
-        self._files: OrderedDict[
-            tuple[str, str], tuple[str | None, str | None, int]
-        ] = OrderedDict()
+        self._files: OrderedDict[tuple[str, str], _CachedFile] = OrderedDict()
 
-    def add(self, parent, path, file_id, mime_type):
-        """Remember the lowest ID, or None if a fresh lookup is needed."""
+    def add(self, parent, path, file_id: str, mime_type):
+        """Remember the lowest known file ID for a parent and name."""
         with self._dirs.lock:
             self._add(
                 (parent, path.rpartition("/")[2]), path, file_id, mime_type
             )
+
+    def require_lookup(self, parents, path):
+        """Check these parents again before writing to this path."""
+        name = path.rpartition("/")[2]
+        with self._dirs.lock:
+            for parent in parents:
+                self._add((parent, name), path, None, None)
 
     def found(self, path, match, generation, revision):
         """Publish a lookup unless a folder change or file removal overtook it."""
@@ -507,7 +528,7 @@ class KnownFiles:
             # Keep files learned since this lookup began.
             for parent in match.searched:
                 known = self._files.get((parent, name))
-                if known is not None and known[2] <= revision:
+                if known is not None and known.revision <= revision:
                     self._forget((parent, name))
             for item in match.files:
                 if item.parent is not None:
@@ -527,10 +548,10 @@ class KnownFiles:
         if (
             known is None
             or file_id is None
-            or (known[0] is not None and file_id < known[0])
+            or (known.id is not None and file_id < known.id)
         ):
             self.revision += 1
-            self._files[key] = (file_id, mime_type, self.revision)
+            self._files[key] = _CachedFile(file_id, mime_type, self.revision)
         self._files.move_to_end(key)
         if len(self._files) > self.limit:
             self._forget(next(iter(self._files)))
@@ -563,7 +584,7 @@ class KnownFiles:
 
     def get(self, parents, name):
         """Return (ID, type, parent). A missing ID requests a fresh lookup."""
-        found: list[tuple[str, str | None, str]] = []
+        found: list[KnownFile] = []
         with self._dirs.lock:
             for parent in parents:
                 key = (parent, name)
@@ -571,8 +592,8 @@ class KnownFiles:
                     self._files.move_to_end(key)
                     file_id, mime_type, _ = self._files[key]
                     if file_id is None:
-                        return None, None, parent
-                    found.append((file_id, mime_type, parent))
+                        return KnownFile(None, None, parent)
+                    found.append(KnownFile(file_id, mime_type, parent))
         return min(found, default=None)
 
     @property

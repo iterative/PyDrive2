@@ -39,7 +39,7 @@ from pydrive2.files import (
     ApiRequestError,
     _FileMetadataPages,
 )
-from pydrive2.fs.cache import DirectoryCache
+from pydrive2.fs.cache import DirectoryCache, KnownFile
 from pydrive2.fs.utils import IterStream
 from pydrive2.settings import InvalidConfigError
 
@@ -1338,7 +1338,7 @@ class GDriveFileSystem(AbstractFileSystem):
     def _write_target(self, parents, candidates, parent_base, name):
         known_files = self._dirs.known_files
         known = known_files.get(candidates, name)
-        if known is None or known[0] is not None:
+        if known is None or not known.needs_lookup:
             return known, self._dirs.first_child_folder(parents, name)
 
         # Overlapping moves can finish in a different order on Drive.
@@ -1355,7 +1355,7 @@ class GDriveFileSystem(AbstractFileSystem):
             default=None,
         )
         known = (
-            (file.id, file.mime_type, file.parent)
+            KnownFile(file.id, file.mime_type, file.parent)
             if file is not None
             else None
         )
@@ -1382,7 +1382,7 @@ class GDriveFileSystem(AbstractFileSystem):
                         parents, candidates, parent_base, name
                     )
                     if folder is not None and (
-                        known is None or folder < known[0]
+                        known is None or folder < known.id
                     ):
                         raise IsADirectoryError(
                             errno.EISDIR, os.strerror(errno.EISDIR), rpath
@@ -1394,7 +1394,7 @@ class GDriveFileSystem(AbstractFileSystem):
                     )
                     if item is not None:
                         return item
-                    candidates.remove(known[2])
+                    candidates.remove(known.parent)
                 item = self._gdrive_upload_fobj(name, parent_id, stream)
             self._dirs.file_added(parent_id, name)
             if parent_id in _ROOT_ALIASES and item.get("parents"):
@@ -1518,12 +1518,13 @@ class GDriveFileSystem(AbstractFileSystem):
                     )
             finally:
                 # A copy that a failed removal left beside the old file counts too.
-                self._dirs.known_files.add(
-                    parent_id,
-                    base,
-                    None if move.overlapping else item["id"],
-                    item.get("mimeType"),
-                )
+                known_files = self._dirs.known_files
+                if move.overlapping:
+                    known_files.require_lookup([parent_id], base)
+                else:
+                    known_files.add(
+                        parent_id, base, item["id"], item.get("mimeType")
+                    )
 
     def _remove_replaced(
         self, path, replaced, replacement_id, match, observed
@@ -1554,6 +1555,8 @@ class GDriveFileSystem(AbstractFileSystem):
                     replaced.id,
                     detail,
                 )
+                if replaced.id < replacement_id:
+                    self._dirs.known_files.require_lookup(match.searched, path)
                 return
         with self._dirs.lock:
             known = self._dirs.known_files
@@ -1567,8 +1570,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 or (current is None and item.id < replacement_id)
                 for item in survivors
             ):
-                for parent in match.searched:
-                    known.add(parent, path, None, None)
+                known.require_lookup(match.searched, path)
             elif current is not None:
                 for item in survivors:
                     known.add(item.parent, path, item.id, item.mime_type)
@@ -1580,12 +1582,6 @@ class GDriveFileSystem(AbstractFileSystem):
                 {"id": parent_id}, name, {"fields": "id,mimeType"}, new_id
             )
         )
-
-    @_gdrive_retry_repeatable
-    def _gdrive_root_id(self, alias):
-        root = self.client.CreateFile({"id": alias})
-        root.FetchMetadata(fields="id")
-        return root["id"]
 
     def mv(self, path1, path2, recursive=False, maxdepth=None, **kwargs):
         # The third argument used to be maxdepth.
@@ -1660,10 +1656,7 @@ class GDriveFileSystem(AbstractFileSystem):
             # The move needs the current parents and the root's real ID.
             # Read both here, where a failed read is repeated.
             _gdrive_retry_repeatable(file1.FetchMetadata)(fields="parents")
-            new_parent = destination_parent
-            if new_parent in _ROOT_ALIASES:
-                new_parent = self._gdrive_root_id(new_parent)
-            file1["parents"] = [new_parent]
+            file1["parents"] = [self._canonical_id(destination_parent)]
         if src_name != dst_name:
             file1["name"] = dst_name
 
@@ -1727,12 +1720,10 @@ class GDriveFileSystem(AbstractFileSystem):
                     is not None
                 ):
                     # Drive may have hidden the physical parent of a same-folder rename.
-                    for candidate in (
-                        [parent] if parent is not None else match.searched
-                    ):
-                        self._dirs.known_files.add(
-                            candidate, destination, None, None
-                        )
+                    self._dirs.known_files.require_lookup(
+                        [parent] if parent is not None else match.searched,
+                        destination,
+                    )
                 elif parent is not None:
                     self._dirs.known_files.add(
                         parent, destination, file1_id, moved.mime_type
