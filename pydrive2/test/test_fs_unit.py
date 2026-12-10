@@ -2680,7 +2680,15 @@ def test_write_after_exists_found_a_lower_id_file_with_two_parents_replaces_it(
 
 
 @pytest.mark.parametrize(
-    "operation", ["trash", "delete", "recursive", "missing", "rename"]
+    "operation",
+    [
+        "trash",
+        "delete",
+        "recursive",
+        "missing",
+        "rename",
+        "externally-renamed",
+    ],
 )
 def test_removing_a_two_parent_file_forgets_its_other_path(
     mock_drive, operation
@@ -2691,6 +2699,12 @@ def test_removing_a_two_parent_file_forgets_its_other_path(
         "mimeType": "text/plain",
         "parents": ["L", "R"],
     }
+    # Another client can rename the file after we learn the right-hand alias.
+    alias = (
+        dict(item, name="previous")
+        if operation == "externally-renamed"
+        else item
+    )
     other = dict(item, id="U", parents=["S"])
     mutation = (
         [listing(), listing(item), response(dict(item, name="new"))]
@@ -2706,16 +2720,18 @@ def test_removing_a_two_parent_file_forgets_its_other_path(
         listing(folder("left", "L")),
         listing(item),
         listing(folder("right", "R")),
-        listing(item),
+        listing(alias),
         listing(folder("sibling", "S")),
         listing(other),
         *mutation,
-        response(dict(item, id="G", parents=["R"])),
+        response(dict(alias, id="G", parents=["R"])),
         response(other),
     )
     fs = filesystem(drive, trash_only=operation != "delete")
-    for parent in ("left", "right", "sibling"):
-        assert fs.exists(f"root/{parent}/item")
+    assert fs.exists("root/left/item")
+    right_path = "root/right/" + alias["name"]
+    assert fs.exists(right_path)
+    assert fs.exists("root/sibling/item")
     if operation == "rename":
         fs.mv("root/left/item", "root/left/new")
     elif operation == "missing":
@@ -2727,7 +2743,7 @@ def test_removing_a_two_parent_file_forgets_its_other_path(
         fs.rm_file("root/left/item")
 
     before = len(requests)
-    fs.pipe_file("root/right/item", b"new file")
+    fs.pipe_file(right_path, b"new file")
     fs.pipe_file("root/sibling/item", b"overwrite")
     assert [r[1] for r in requests[before:]] == ["POST", "PATCH"]
     assert urlsplit(requests[-1][0]).path.endswith("/files/U")
