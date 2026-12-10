@@ -65,6 +65,15 @@ Filesystem directories
 Both raise ``FileExistsError`` if the folder already exists. Use
 ``fs.makedirs(path, exist_ok=True)`` when repeating a setup step.
 
+Non-recursive ``rm()`` and ``rm_file()`` now require folders to be empty.
+An unbounded recursive removal checks the entire subtree before removing
+a folder. Insufficient capabilities or scopes that cannot list all children
+raise ``PermissionError``. Recursive removal raises ``FileExistsError`` if a
+folder shares its name with any other item. Non-recursive removal also raises
+this error if the selected item is such a folder. A finite ``maxdepth`` removes files and empty folders
+through the limit and returns successfully even if deeper contents keep
+the starting folder in place. See :doc:`fsspec` for an example.
+
 Writing with ``pipe_file()``, ``put_file()`` or ``open(path, "wb")`` to
 the path of a file that the filesystem wrote, copied or found by that path
 now replaces that file's content. It used to add a second file with the

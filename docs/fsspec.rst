@@ -58,6 +58,28 @@ the granted scopes alongside the token. Drive checks emptiness and performs the
 removal in separate requests, so coordinate concurrent writers when using
 this operation.
 
+``fs.rm(path)`` and ``fs.rm_file(path)`` remove a folder the same way: only
+when it is empty. ``fs.rm(path, recursive=True)`` removes a folder and
+everything in it with one request, moving it to the trash or deleting it
+for good as ``trash_only`` says. It first lists the folder's contents and
+raises ``PermissionError``, removing nothing, if this account cannot remove
+some of them, such as files that other people own. With
+``trash_only=False`` the listing includes files already in the trash,
+which the removal deletes too. Like ``rmdir``, it needs credentials that
+can list everything in the folder, and it raises ``FileExistsError`` for a
+path where a folder shares its name with any other item. Drive checks and removes in separate
+requests, so coordinate concurrent writers here too. A Drive root cannot
+be removed.
+
+With ``recursive=True`` and a finite ``maxdepth``, the starting folder is
+at depth zero. PyDrive2 removes files through the requested depth, then
+removes each folder that becomes empty, including the starting folder.
+For example, given ``dir/a.txt``, ``dir/empty/``, and ``dir/sub/b.txt``,
+``fs.rm("root/dir", recursive=True, maxdepth=1)`` removes ``a.txt`` and
+``empty/`` and returns successfully. It leaves ``sub/b.txt`` and both its
+parent folders in place. Permission, listing, and deletion errors still
+raise, and earlier removals may already have taken effect.
+
 One root per filesystem
 -----------------------
 
