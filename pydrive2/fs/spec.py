@@ -247,7 +247,7 @@ class _ListedItems:
     def __init__(self):
         self.ids: dict[str, tuple[str, str]] = {}
         # A folder's Drive ID identifies it even when display paths collide.
-        self.folders: dict[str, bool] = {}  # folder ID -> reachable by name
+        self._unreachable: set[str] = set()
         self.complete = True
 
     def record(self, path: str, item: _ListedChild) -> None:
@@ -256,12 +256,14 @@ class _ListedItems:
         reachable = (
             bool(item.name)
             and "/" not in item.name
-            and (item.parent is None or self.folders.get(item.parent, True))
+            and item.parent not in self._unreachable
         )
-        if item.is_folder:
-            self.folders[item.id] = reachable
         if not reachable:
+            if item.is_folder:
+                self._unreachable.add(item.id)
             return
+        if item.is_folder and self._unreachable:
+            self._unreachable.discard(item.id)
         known = self.ids.get(path)
         if known is None or item.id < known[0]:
             self.ids[path] = item.id, item.mime_type
@@ -269,16 +271,12 @@ class _ListedItems:
     def invalidate(self) -> None:
         self.complete = False
         self.ids.clear()
-        self.folders.clear()
+        self._unreachable.clear()
 
-    def keep(self, paths) -> None:
-        self.ids = {p: self.ids[p] for p in paths if p in self.ids}
-        if self.folders:
-            self.folders = {
-                item_id: True
-                for item_id, _ in self.ids.values()
-                if item_id in self.folders
-            }
+    def finish(self, paths=None) -> None:
+        self._unreachable.clear()
+        if paths is not None:
+            self.ids = {p: self.ids[p] for p in paths if p in self.ids}
 
     def lookup(self, path: str) -> tuple[str, str] | None:
         return self.ids.get(path)
@@ -1253,13 +1251,19 @@ class GDriveFileSystem(AbstractFileSystem):
                 if item_id not in children
             }
 
+    def _uses_default(self, name):
+        method = getattr(self, name)
+        return name not in vars(self) and getattr(
+            method, "__func__", None
+        ) is getattr(GDriveFileSystem, name)
+
     def glob(self, path, maxdepth=None, **kwargs):
         active = _TRANSFER_LISTING.get()
         if (
             active is not None
             and active[0] is self
             and not kwargs.get("detail")
-            and getattr(self.find, "__func__", None) is GDriveFileSystem.find
+            and self._uses_default("find")
         ):
             # fsspec's path-only glob asks find(detail=True) to identify dirs.
             kwargs["_glob_types_only"] = True
@@ -1426,28 +1430,22 @@ class GDriveFileSystem(AbstractFileSystem):
         finally:
             _TRANSFER_LISTING.reset(token)
 
-        if not recursive:
-            listed.keep(paths)
+        listed.finish(None if recursive else paths)
         if isinstance(source, str) and (not recursive or maxdepth is not None):
-            paths = [
-                p
-                for p in paths
-                if not trailing_sep(p) and not self._is_listed_dir(p, listed)
-            ]
-        return paths, listed
+            use_listed = self._uses_default("isdir") and self._uses_default(
+                "info"
+            )
 
-    def _is_listed_dir(self, path, listed):
-        if (
-            type(self).isdir is not GDriveFileSystem.isdir
-            or type(self).info is not GDriveFileSystem.info
-            or "isdir" in vars(self)
-            or "info" in vars(self)
-        ):
-            return self.isdir(path)
-        known = listed.lookup(path)
-        return (
-            self.isdir(path) if known is None else known[1] == FOLDER_MIME_TYPE
-        )
+            def isdir(path):
+                known = listed.lookup(path) if use_listed else None
+                return (
+                    self.isdir(path)
+                    if known is None
+                    else known[1] == FOLDER_MIME_TYPE
+                )
+
+            paths = [p for p in paths if not trailing_sep(p) and not isdir(p)]
+        return paths, listed
 
     @staticmethod
     def _transfer_destinations(source, sources, destination, *, dest_is_dir):
