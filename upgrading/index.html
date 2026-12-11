@@ -323,7 +323,17 @@ If another client moves or removes a folder, list its parent again or
 call <code class="docutils literal notranslate"><span class="pre">fs.invalidate_cache(&quot;root/data&quot;)</span></code> before checking the old path.</p>
 <p>Filesystem listings and path lookups read Drive metadata pages directly.
 If your application intercepts requests through <code class="docutils literal notranslate"><span class="pre">GoogleDrive.ListFile()</span></code>,
-use the HTTP transport to observe those filesystem requests.</p>
+observe metadata requests on the httplib2 transport. Filesystem downloads from
+<code class="docutils literal notranslate"><span class="pre">open()</span></code> and <code class="docutils literal notranslate"><span class="pre">get_file()</span></code> use a per-thread requests session.
+Requests is now a direct dependency and supplies the download proxy settings.
+<code class="docutils literal notranslate"><span class="pre">REQUESTS_CA_BUNDLE</span></code> and <code class="docutils literal notranslate"><span class="pre">CURL_CA_BUNDLE</span></code> can select a CA file for both
+transports. A bundle directory applies only to requests. See <a class="reference internal" href="../oauth/"><span class="doc">Authentication</span></a>
+for precedence. A changed or corrupted download can raise <code class="docutils literal notranslate"><span class="pre">OSError</span></code> with
+<code class="docutils literal notranslate"><span class="pre">errno.EIO</span></code>. Filesystem downloads now replace the local destination only
+after a successful transfer and any available integrity checks. A failed
+overwrite keeps the previous copy. A successful overwrite replaces a
+destination symlink itself and leaves other hard links to the old file
+intact. See <a class="reference internal" href="../fsspec/"><span class="doc">fsspec filesystem</span></a> for permission handling.</p>
 </section>
 <section id="content-download-errors">
 <h2>Content download errors<a class="headerlink" href="#content-download-errors" title="Link to this heading">¶</a></h2>
@@ -509,7 +519,7 @@ other fsspec filesystems do. Pass <code class="docutils literal notranslate"><sp
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=c06c9cf0"></script>
+</div><script src="../_static/documentation_options.js?v=40cfe090"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>

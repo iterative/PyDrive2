@@ -289,7 +289,9 @@ an existing cache from an earlier release, see <a class="reference internal" hre
 <h2>Request timeout<a class="headerlink" href="#request-timeout" title="Link to this heading">¶</a></h2>
 <p>Drive requests and token refreshes use a socket timeout of 60 seconds. A
 connect, send or read that makes no progress for that long fails, and a
-Drive call then raises <code class="docutils literal notranslate"><span class="pre">TimeoutError</span></code>. A request that keeps making
+Drive call using httplib2 then raises <code class="docutils literal notranslate"><span class="pre">TimeoutError</span></code>. Streaming downloads
+use Requests, which can raise <code class="docutils literal notranslate"><span class="pre">requests.exceptions.Timeout</span></code> or another
+<code class="docutils literal notranslate"><span class="pre">OSError</span></code> subclass when reading the response. A request that keeps making
 progress can take longer. Change the limit with
 <code class="docutils literal notranslate"><span class="pre">GoogleAuth(http_timeout=120)</span></code>, or pass <code class="docutils literal notranslate"><span class="pre">http_timeout=None</span></code> to wait
 without a limit. <code class="docutils literal notranslate"><span class="pre">GDriveFileSystem</span></code> takes the same option for the
@@ -297,6 +299,14 @@ sign-in it does itself.</p>
 <p>The timeout does not cover the browser sign-in: <code class="docutils literal notranslate"><span class="pre">LocalWebserverAuth()</span></code>
 and <code class="docutils literal notranslate"><span class="pre">CommandLineAuth()</span></code> exchange the authorization code over a separate
 connection.</p>
+</section>
+<section id="ca-certificates">
+<h2>CA certificates<a class="headerlink" href="#ca-certificates" title="Link to this heading">¶</a></h2>
+<p>Every request checks the server’s certificate against the first CA bundle
+set in <code class="docutils literal notranslate"><span class="pre">HTTPLIB2_CA_CERTS</span></code>, <code class="docutils literal notranslate"><span class="pre">REQUESTS_CA_BUNDLE</span></code> or <code class="docutils literal notranslate"><span class="pre">CURL_CA_BUNDLE</span></code>,
+or against each library’s default bundle when none is set. A directory of
+certificates applies only to the downloads of <code class="docutils literal notranslate"><span class="pre">fs.open()</span></code> and
+<code class="docutils literal notranslate"><span class="pre">fs.get_file()</span></code>, because httplib2 accepts only a file.</p>
 </section>
 <section id="settings-reference">
 <h2>Settings reference<a class="headerlink" href="#settings-reference" title="Link to this heading">¶</a></h2>
@@ -447,6 +457,7 @@ changes in PyDrive2 2.0.</p>
 <li><a class="reference internal" href="#sign-in-from-a-local-application">Sign in from a local application</a></li>
 <li><a class="reference internal" href="#save-credentials-across-runs">Save credentials across runs</a></li>
 <li><a class="reference internal" href="#request-timeout">Request timeout</a></li>
+<li><a class="reference internal" href="#ca-certificates">CA certificates</a></li>
 <li><a class="reference internal" href="#settings-reference">Settings reference</a></li>
 <li><a class="reference internal" href="#building-your-own-authentication-flow">Building your own authentication flow</a></li>
 <li><a class="reference internal" href="#authentication-with-a-service-account">Authentication with a service account</a></li>
@@ -462,7 +473,7 @@ changes in PyDrive2 2.0.</p>
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=c06c9cf0"></script>
+</div><script src="../_static/documentation_options.js?v=40cfe090"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>

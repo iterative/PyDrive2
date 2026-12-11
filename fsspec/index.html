@@ -426,7 +426,29 @@ account has access.</p>
 <p>The filesystem repeats a request that Drive answers with a server error or
 a rate limit. Every request is also repeated, up to three times, after a
 timeout or a lost connection. A download, or a read from a file opened with
-<code class="docutils literal notranslate"><span class="pre">open()</span></code>, resumes at the chunk that failed.</p>
+<code class="docutils literal notranslate"><span class="pre">open()</span></code>, resumes at the first byte it has not returned yet. If the file
+now has another size, or Drive starts a Google Workspace export over, the
+read raises <code class="docutils literal notranslate"><span class="pre">OSError</span></code> with <code class="docutils literal notranslate"><span class="pre">errno.EIO</span></code>. Catch <code class="docutils literal notranslate"><span class="pre">OSError</span></code> for transport
+failures after retries are exhausted, including Requests download timeouts.</p>
+<p>Drive sends no version with a download, so a resumed read cannot tell that
+the file was overwritten with one of the same size. As rclone does,
+<code class="docutils literal notranslate"><span class="pre">fs.get_file()</span></code> checks every download instead: it compares the size and
+MD5 of the bytes it wrote with the ones the path lookup returned, without
+another request. If they differ, <code class="docutils literal notranslate"><span class="pre">get_file()</span></code> raises <code class="docutils literal notranslate"><span class="pre">OSError</span></code> with
+<code class="docutils literal notranslate"><span class="pre">errno.EIO</span></code>. It does not download the file again. A Google Workspace file has
+no checksum. For a bare file ID, the metadata lookup checks the type and
+trash status and omits the size and checksum. Neither download is verified. A file read with <code class="docutils literal notranslate"><span class="pre">open()</span></code> is
+not checked either, as in <code class="docutils literal notranslate"><span class="pre">rclone</span> <span class="pre">mount</span></code>.</p>
+<p><code class="docutils literal notranslate"><span class="pre">get_file()</span></code> writes to a temporary file on the destination filesystem.
+After the file closes and any available integrity checks pass, it
+atomically replaces the destination name. If the download fails, the old
+copy stays in place. A first download that fails leaves the name unused.
+During an overwrite, the old and new copies both need disk space.</p>
+<p>An existing regular file keeps its POSIX read, write, and execute bits.
+A new file uses the directory’s usual file creation permissions. If the
+destination is a symlink, the downloaded file replaces the link and its
+target stays untouched. Other hard links keep the previous contents.
+Directories and special files cannot be replaced by a downloaded file.</p>
 <p>Drive can return HTTP 409 with reason <code class="docutils literal notranslate"><span class="pre">conflict</span></code> when a file is
 permanently deleted just after a write. The filesystem retries the delete
 immediately on the same Drive ID, up to twice. If all three attempts
@@ -558,9 +580,19 @@ repeated lookups. After an external move or deletion, use
 <code class="docutils literal notranslate"><span class="pre">fs.invalidate_cache()</span></code> to clear the whole cache.</p>
 <p>When listing a single Drive folder, <code class="docutils literal notranslate"><span class="pre">ls()</span></code> returns entries in page order.
 A file renamed during pagination can appear under both names.</p>
-<p>For sequential reads, pass a positive <code class="docutils literal notranslate"><span class="pre">block_size</span></code> to <code class="docutils literal notranslate"><span class="pre">fs.open()</span></code> to set
-the Drive download request size in bytes. A writer buffers data locally,
-using a temporary file for larger uploads. Calling <code class="docutils literal notranslate"><span class="pre">flush()</span></code> flushes the
+<p>A file opened for reading, and <code class="docutils literal notranslate"><span class="pre">fs.get_file()</span></code>, download the whole file
+with one request, as rclone does, and take <code class="docutils literal notranslate"><span class="pre">fs.blocksize</span></code> bytes (4 MiB
+by default) from the connection at a time. Pass a positive <code class="docutils literal notranslate"><span class="pre">block_size</span></code>
+to <code class="docutils literal notranslate"><span class="pre">fs.open()</span></code> or <code class="docutils literal notranslate"><span class="pre">fs.get_file()</span></code> to take another number of bytes at a
+time. A download holds about two blocks in memory, whatever the size of
+the file. Closing a file before its end closes the connection.
+<code class="docutils literal notranslate"><span class="pre">fs.head()</span></code>, <code class="docutils literal notranslate"><span class="pre">fs.tail()</span></code> and <code class="docutils literal notranslate"><span class="pre">fs.cat_file(path,</span> <span class="pre">start,</span> <span class="pre">end)</span></code>
+download only the bytes they return, with three exceptions. On a
+filesystem opened at a file ID, a negative <code class="docutils literal notranslate"><span class="pre">end</span></code> downloads from
+<code class="docutils literal notranslate"><span class="pre">start</span></code> to the end of the file. A read with <code class="docutils literal notranslate"><span class="pre">compression</span></code> downloads
+blocks from the beginning of the file. Drive exports a Google Workspace
+file whole. A writer buffers data locally, using a
+temporary file for larger uploads. Calling <code class="docutils literal notranslate"><span class="pre">flush()</span></code> flushes the
 local buffer. Closing the writer uploads the file to Drive and reports any
 upload error.</p>
 <p>Filesystem instance offers a large number of methods for getting information
@@ -652,7 +684,7 @@ about and manipulating files, refer to fsspec docs on
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=c06c9cf0"></script>
+</div><script src="../_static/documentation_options.js?v=40cfe090"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>
