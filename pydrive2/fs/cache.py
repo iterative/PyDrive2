@@ -659,17 +659,30 @@ class KnownFiles:
         return self.discard(
             item.parent,
             item.name,
+            file_id=item.id,
             aliases_of=item.id
             if item.ambiguous or item.parent is None
             else None,
             observed=observed,
         )
 
-    def discard(self, parent, name, *, aliases_of=None, observed=None):
+    def discard(
+        self, parent, name, *, file_id=None, aliases_of=None, observed=None
+    ):
         """Forget a target and advance a current observation past our own removal."""
         with self._dirs.lock:
             current = observed is not None and observed == self.removal_state
-            self._forget((parent, name))
+            key = (parent, name)
+            known = self._files.get(key)
+            if (
+                file_id is not None
+                and known is not None
+                and known.id != file_id
+            ):
+                # A later lookup learned a different file or requested a recheck.
+                current = False
+            else:
+                self._forget(key)
             if aliases_of is not None:
                 # An externally renamed file may still be cached under an old name.
                 for key in [

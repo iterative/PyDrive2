@@ -2958,6 +2958,51 @@ def test_write_after_an_overtaken_replacement_lookup_rechecks_a_stale_lower_id(
     assert sent(requests[before:]) == [("GET", "files"), ("PATCH", "C")]
 
 
+@pytest.mark.parametrize("operation", ["cp_file", "mv"])
+def test_replacement_preserves_a_lower_file_learned_during_cleanup(
+    mock_drive,
+    operation,
+):
+    old = dict(TEXT_FILE, name="item", id="B", parents=["D"])
+    lower = dict(old, id="A")
+    replacement = dict(old, id="C")
+    source = dict(replacement, name="source")
+    lookups = [listing(source), listing(old)]
+    if operation == "mv":
+        lookups.reverse()
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        listing(old),
+        *lookups,
+        response(replacement),
+        response({}),
+        listing(lower, replacement),
+        response(lower),
+    )
+    fs = filesystem(drive)
+    dest = "root/dir/item"
+    assert fs.exists(dest)
+    threads = drive.auth.thread_local
+    writer = threads.http
+
+    def observe_lower_file(request):
+        if request[1] == "PATCH" and urlsplit(request[0]).path.endswith(
+            "/files/B"
+        ):
+            reader, _ = mock_drive(listing(lower, old))
+            threads.http = reader.auth.thread_local.http
+            try:
+                assert fs.exists(dest)
+            finally:
+                threads.http = writer
+
+    writer.on_request = observe_lower_file
+    getattr(fs, operation)("root/dir/source", dest)
+    before = len(requests)
+    fs.pipe_file(dest, b"update")
+    assert sent(requests[before:]) == [("GET", "files"), ("PATCH", "A")]
+
+
 @pytest.mark.parametrize("old_is_gone", [False, True])
 def test_write_after_cp_file_replaced_the_lower_of_two_files_updates_the_other(
     mock_drive,
