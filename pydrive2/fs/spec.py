@@ -17,7 +17,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import wraps
 from glob import has_magic
-from http.client import IncompleteRead
+from http.client import HTTPException, IncompleteRead
 from itertools import count, islice, pairwise
 from operator import attrgetter
 from weakref import WeakValueDictionary
@@ -32,7 +32,7 @@ from fsspec.spec import AbstractFileSystem
 from fsspec.utils import check_contained, other_paths
 from google.auth.exceptions import TransportError
 from google.oauth2 import service_account
-from httplib2 import ServerNotFoundError
+from httplib2 import HttpLib2Error, ServerNotFoundError
 
 from pydrive2.auth import (
     AuthenticationError,
@@ -48,7 +48,7 @@ from pydrive2.files import (
     ApiRequestError,
     _FileMetadataPages,
 )
-from pydrive2.fs.cache import DirectoryCache
+from pydrive2.fs.cache import DirectoryCache, KnownFile
 from pydrive2.fs.utils import IterStream
 from pydrive2.settings import InvalidConfigError
 
@@ -130,6 +130,12 @@ class _ListedChild:
 
 
 @dataclass
+class _MoveTarget:
+    active: int = 0
+    overlapping: bool = False
+
+
+@dataclass
 class _PathMatch:
     folders: list[str]
     files: list[_ListedChild] = field(default_factory=list)
@@ -170,13 +176,8 @@ class _PathResolver:
             if folders:
                 return _PathMatch(folders), False
 
-            match = _PathMatch([], searched=list(parents))
             with cache.listing(self.generation, parents, name=name) as listing:
-                for item in self.fs._list_children(listing):
-                    if item.is_folder:
-                        match.folders.append(item.id)
-                    else:
-                        match.files.append(item)
+                match = self.fs._match_children(listing)
                 created = create and not match
                 if created:
                     item_id = self.fs._gdrive_create_dir(parent, name)["id"]
@@ -293,6 +294,15 @@ _TRANSFER_LISTING: ContextVar[
 _TRANSFER_ITEM: ContextVar[tuple["GDriveFileSystem", str, str, str] | None] = (
     ContextVar("_transfer_item", default=None)
 )
+
+
+def _check_replaceable(path, mime_type):
+    if (mime_type or "").startswith(_WORKSPACE_TYPE_PREFIX):
+        raise PermissionError(
+            errno.EPERM,
+            "Cannot replace a Google Workspace file or Drive shortcut",
+            path,
+        )
 
 
 class GDriveAuthError(AuthError):
@@ -701,6 +711,7 @@ class GDriveFileSystem(AbstractFileSystem):
         self._root_lock = threading.RLock()
         self._root_metadata: dict = {}
         self._creation_locks: WeakValueDictionary = WeakValueDictionary()
+        self._move_targets: dict[str, _MoveTarget] = {}
         self._alias_ids: dict[str, str] = {}
         self._forget_new_ids()
 
@@ -890,6 +901,17 @@ class GDriveFileSystem(AbstractFileSystem):
                 raise OSError(errno.EIO, "Incomplete Drive listing")
             yield from page
 
+    def _match_children(self, listing, *, require_parent=False):
+        match = _PathMatch([], searched=list(listing.folders))
+        for item in self._list_children(
+            listing, require_parent=require_parent
+        ):
+            if item.is_folder:
+                match.folders.append(item.id)
+            else:
+                match.files.append(item)
+        return match
+
     def _list_children(
         self, listing, *, require_parent=False, fields=_LIST_FIELDS
     ):
@@ -968,6 +990,33 @@ class GDriveFileSystem(AbstractFileSystem):
                 lock = self._creation_locks[key] = threading.RLock()
             return lock
 
+    @contextmanager
+    def _moving_to(self, path):
+        with self._dirs.lock:
+            move = self._move_targets.setdefault(path, _MoveTarget())
+            move.active += 1
+            if move.active > 1:
+                move.overlapping = True
+        try:
+            yield move
+        finally:
+            with self._dirs.lock:
+                move.active -= 1
+                if not move.active:
+                    del self._move_targets[path]
+
+    @contextmanager
+    def _writing_to(self, parent_id, base):
+        with (
+            self._creation_lock(parent_id, posixpath.basename(base)),
+            self._moving_to(posixpath.join(self.root, base)) as move,
+        ):
+            try:
+                yield
+            finally:
+                if move.overlapping:
+                    self._dirs.known_files.require_lookup([parent_id], base)
+
     def _lookup_path(self, path, *, folders_only=False):
         if not path:
             return _PathMatch([self.root]), self._dirs.generation
@@ -978,6 +1027,14 @@ class GDriveFileSystem(AbstractFileSystem):
         if not folders_only:
             known_files.found(path, match, resolver.generation, revision)
         return match, resolver.generation
+
+    def _lookup_replacement(self, path):
+        observed = self._dirs.known_files.removal_state
+        match, generation = self._lookup_path(path)
+        # A folder-cache hit or an overtaken listing did not refresh known files.
+        if not match.searched or generation != observed[0]:
+            return match, None
+        return match, observed
 
     def _canonical_id(self, folder_id):
         """Return the ID that Drive reports as the parent for a root alias."""
@@ -1600,6 +1657,32 @@ class GDriveFileSystem(AbstractFileSystem):
                     raise
         return None
 
+    def _write_target(self, parents, candidates, parent_base, name):
+        known_files = self._dirs.known_files
+        known = known_files.get(candidates, name)
+        if known is None or not known.needs_lookup:
+            return known, self._dirs.first_child_folder(parents, name)
+
+        # Overlapping moves can finish in a different order on Drive.
+        revision = known_files.revision
+        with self._dirs.listing(
+            self._dirs.generation, parents, name=name
+        ) as listing:
+            match = self._match_children(listing, require_parent=True)
+        path = posixpath.join(parent_base, name)
+        known_files.found(path, match, listing.generation, revision)
+        file = min(
+            (item for item in match.files if item.parent in candidates),
+            key=attrgetter("id"),
+            default=None,
+        )
+        known = (
+            KnownFile(file.id, file.mime_type, file.parent)
+            if file is not None
+            else None
+        )
+        return known, min(match.folders, default=None)
+
     def upload_fobj(self, stream, rpath, callback=None, **kwargs):
         """Write a file, replacing one this filesystem knows at the path."""
         parent, name = self._split_file_path(rpath)
@@ -1613,12 +1696,14 @@ class GDriveFileSystem(AbstractFileSystem):
         if callback:
             stream = _ReadProgress(stream, callback.relative_update)
         # Threads of this filesystem that write the same path take turns.
-        with self._creation_lock(parent_id, name):
+        base = posixpath.join(parent_base, name)
+        with self._writing_to(parent_id, base):
             candidates = list(parents)
             with _unwrap_not_retried():
                 while True:
-                    known = self._dirs.known_files.get(candidates, name)
-                    folder = self._dirs.first_child_folder(parents, name)
+                    known, folder = self._write_target(
+                        parents, candidates, parent_base, name
+                    )
                     if folder is not None and (
                         known is None or folder < known.id
                     ):
@@ -1639,7 +1724,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 self._alias_ids.setdefault(parent_id, item["parents"][0])
             self._dirs.known_files.add(
                 parent_id,
-                posixpath.join(parent_base, name),
+                base,
                 item["id"],
                 item.get("mimeType"),
             )
@@ -1648,13 +1733,7 @@ class GDriveFileSystem(AbstractFileSystem):
     def _gdrive_replace_known(self, path, name, known, stream):
         """Replace a known file's content, or return None if it has left."""
         file_id, mime_type, parent = known
-        if (mime_type or "").startswith(_WORKSPACE_TYPE_PREFIX):
-            raise PermissionError(
-                errno.EPERM,
-                "Drive cannot replace a Google Workspace file or a "
-                "shortcut with bytes",
-                path,
-            )
+        _check_replaceable(path, mime_type)
 
         metadata = {"id": file_id}
         if mime_type:
@@ -1719,29 +1798,114 @@ class GDriveFileSystem(AbstractFileSystem):
         return self._gdrive_create(send)
 
     def cp_file(self, lpath, rpath, **kwargs):
-        """Ask Drive to copy the file directly into the destination folder."""
-        _, destination = self._split_mounted_path(rpath)
+        """Copy a file on Drive, replacing a file this filesystem knows there."""
+        _, base = self._split_mounted_path(rpath)
         source_id, mime_type = self._lookup_item(lpath)
         if mime_type == FOLDER_MIME_TYPE:
             self.makedirs(rpath, exist_ok=True)
             return
+        if self._split_mounted_path(lpath)[1] == base:
+            return
         parent, name = self._split_file_path(rpath)
-        parent_id = self._get_item_id(parent, create=True)
+        _, parent_base = self._split_mounted_path(parent)
+        parents = (
+            self._resolver().directory(parent_base, create=True).folders
+            if parent_base
+            else [self._get_item_id(parent, create=True)]
+        )
+        parent_id = min(parents)
+        with self._writing_to(parent_id, base):
+            replaced = None
+            match = _PathMatch([])
+            observed = self._dirs.known_files.removal_state
+            if self._dirs.known_files.get(parents, name) is not None:
+                # Look again, so only a file still at the path is removed.
+                match, observed = self._lookup_replacement(base)
+                if not match.folders:
+                    replaced = min(
+                        match.files, key=attrgetter("id"), default=None
+                    )
+            if replaced is not None:
+                if replaced.id == source_id:
+                    return
+                _check_replaceable(rpath, replaced.mime_type)
+            try:
+                item = self._gdrive_copy_file(source_id, parent_id, name)
+            except ApiRequestError as exc:
+                # A missing destination folder is also a 404 on the copy.
+                if _is_not_found(exc):
+                    source = self.client.CreateFile({"id": source_id})
+                    with _translate_not_found(lpath, cause=exc):
+                        _gdrive_retry_repeatable(source.FetchMetadata)(
+                            fields="id"
+                        )
+                raise
+            self._dirs.file_added(parent_id, name, parent_path=parent_base)
+            try:
+                if replaced is not None:
+                    observed = self._remove_replaced(
+                        base, replaced, item["id"], match, observed
+                    )
+            finally:
+                # A copy that a failed removal left beside the old file counts too.
+                self._dirs.known_files.add_replacement(
+                    parent_id,
+                    base,
+                    item["id"],
+                    item.get("mimeType"),
+                    parents,
+                    observed,
+                )
+
+    def _remove_replaced(
+        self, path, replaced, replacement_id, match, observed
+    ):
+        """Best-effort removal after the replacement is already at the path."""
         try:
-            item = self._gdrive_copy_file(source_id, parent_id, name)
-        except ApiRequestError as exc:
-            # A missing destination folder is also a 404 on the copy.
-            if _is_not_found(exc):
-                source = self.client.CreateFile({"id": source_id})
-                with _translate_not_found(lpath, cause=exc):
-                    _gdrive_retry_repeatable(source.FetchMetadata)(fields="id")
-            raise
-        self._dirs.file_added(
-            parent_id, name, parent_path=destination.rpartition("/")[0]
-        )
-        self._dirs.known_files.add(
-            parent_id, destination, item["id"], item.get("mimeType")
-        )
+            self._gdrive_delete_file(replaced.id)
+        except (
+            OSError,
+            HTTPException,
+            HttpLib2Error,
+            TransportError,
+            AuthError,
+        ) as error:
+            if not _is_not_found(error):
+                if isinstance(error, ApiRequestError):
+                    reason = error.GetField("reason") or error.error.get(
+                        "message", ""
+                    )
+                    detail = f"HTTP {error.error['code']} {reason}".rstrip()
+                else:
+                    detail = str(error)
+                logger.warning(
+                    "Replacement at %r succeeded (replacement ID %s). "
+                    "Could not confirm removal of old ID %s: %s",
+                    posixpath.join(self.root, path),
+                    replacement_id,
+                    replaced.id,
+                    detail,
+                )
+                if replaced.id < replacement_id:
+                    self._dirs.known_files.require_lookup(match.searched, path)
+                return observed
+        with self._dirs.lock:
+            known = self._dirs.known_files
+            current = known.discard_item(replaced, observed=observed)
+            survivors = [
+                item for item in match.files if item.id != replaced.id
+            ]
+            # An interrupted lookup cannot tell us which lower IDs survived.
+            if any(
+                item.parent is None
+                or (current is None and item.id < replacement_id)
+                for item in survivors
+            ):
+                known.require_lookup(match.searched, path)
+            elif current is not None:
+                for item in survivors:
+                    known.add(item.parent, path, item.id, item.mime_type)
+            return current
 
     def _gdrive_copy_file(self, source_id, parent_id, name):
         source = self.client.CreateFile({"id": source_id})
@@ -1758,23 +1922,53 @@ class GDriveFileSystem(AbstractFileSystem):
 
         path1 = posixpath.join(*self._split_mounted_path(path1)).rstrip("/")
         path2 = posixpath.join(*self._split_mounted_path(path2)).rstrip("/")
+        _, target = self._split_mounted_path(path2)
+        known_directory = (
+            self._dirs.has_directory(target, self.base)
+            if target
+            else self.exists(path2)
+        )
+        if not known_directory:
+            with self._moving_to(path2) as move:
+                match, observed = (
+                    self._lookup_replacement(target)
+                    if target
+                    else (_PathMatch([]), None)
+                )
+                if not match.folders:
+                    self._move(path1, path2, move, match, observed)
+                    return
+        destination = posixpath.join(path2, posixpath.basename(path1))
+        with self._moving_to(destination) as move:
+            self._move(path1, destination, move)
+
+    def _move(self, path1, dst_path, move, target_match=None, observed=None):
         src_name = posixpath.basename(path1)
         src_parent = self._parent(path1)
-
-        _, target = self._split_mounted_path(path2)
-        if (
-            target and self._dirs.has_directory(target, self.base)
-        ) or self.exists(path2):
-            dst_name = src_name
-            dst_parent = path2
-        else:
-            dst_name = posixpath.basename(path2)
-            dst_parent = self._parent(path2)
-
+        dst_parent = self._parent(dst_path)
+        dst_name = posixpath.basename(dst_path)
         _, source = self._split_mounted_path(path1)
+        _, destination = self._split_mounted_path(dst_path)
         _, parent_path = self._split_mounted_path(dst_parent)
         match, generation = self._lookup_path(source)
         file1_id = _select_item_id(path1, match.ids)
+        if target_match is None:
+            if source == destination:
+                return
+            target_match = _PathMatch([])
+            if file1_id not in match.folders:
+                target_match, observed = self._lookup_replacement(destination)
+                if target_match.folders:
+                    raise IsADirectoryError(
+                        errno.EISDIR, os.strerror(errno.EISDIR), dst_path
+                    )
+        replaced = min(target_match.files, key=attrgetter("id"), default=None)
+        if replaced is not None:
+            if replaced.id == file1_id:
+                return
+            if file1_id in match.folders:
+                raise NotADirectoryError(dst_path)
+            _check_replaceable(dst_path, replaced.mime_type)
         file1 = self.client.CreateFile({"id": file1_id})
 
         destination_parent = None
@@ -1798,7 +1992,6 @@ class GDriveFileSystem(AbstractFileSystem):
             file1_id in match.folders
             or file1.get("mimeType") == FOLDER_MIME_TYPE
         ):
-            destination = posixpath.join(dst_parent, dst_name)
             if file1_id == self.root:
                 self.invalidate_cache(self.root)
             else:
@@ -1807,34 +2000,53 @@ class GDriveFileSystem(AbstractFileSystem):
                     file1_id,
                     destination_parent,
                     source,
-                    posixpath.join(parent_path, dst_name),
+                    destination,
                     unique_source=len(match.folders) == 1,
                 )
                 super().invalidate_cache(path1)
-                super().invalidate_cache(destination)
+                super().invalidate_cache(dst_path)
         else:
-            if destination_parent is None:
-                destination_parent = next(
-                    (
-                        item.parent
-                        for item in match.files
-                        if item.id == file1_id and not item.ambiguous
-                    ),
-                    None,
-                )
+            moved = next(item for item in match.files if item.id == file1_id)
+            if destination_parent is None and not moved.ambiguous:
+                destination_parent = moved.parent
             self._dirs.file_added(
                 destination_parent, dst_name, parent_path=parent_path
             )
-            moved = next(item for item in match.files if item.id == file1_id)
-            self._dirs.known_files.discard_item(moved)
-            # A rename keeps every parent, including the one it was found in.
-            if (parent := destination_parent or moved.parent) is not None:
-                self._dirs.known_files.add(
-                    parent,
-                    posixpath.join(parent_path, dst_name),
-                    file1_id,
-                    moved.mime_type,
-                )
+            observed = self._dirs.known_files.discard_item(
+                moved, observed=observed
+            )
+            try:
+                # The old target goes only after the move has succeeded.
+                if replaced is not None:
+                    observed = self._remove_replaced(
+                        destination, replaced, file1_id, target_match, observed
+                    )
+            finally:
+                parent = destination_parent or moved.parent
+                if parent is None:
+                    parent = next(
+                        (
+                            p
+                            for p in file1.get("parents", ())
+                            if p in match.searched
+                        ),
+                        None,
+                    )
+                if move.overlapping or parent is None:
+                    # Drive may have hidden the physical parent of a same-folder rename.
+                    self._dirs.known_files.require_lookup(
+                        [parent] if parent is not None else match.searched,
+                        destination,
+                    )
+                else:
+                    self._dirs.known_files.add_replacement(
+                        parent,
+                        destination,
+                        file1_id,
+                        moved.mime_type,
+                        target_match.searched,
+                        observed,
+                    )
 
     def get_file(self, rpath, lpath, callback=None, block_size=None, **kwargs):
         with _translate_not_found(rpath):

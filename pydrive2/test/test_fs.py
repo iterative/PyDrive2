@@ -1366,6 +1366,88 @@ def test_write_after_mv_to_the_path_replaces_the_moved_file(
     assert other.cat_file(remote_dir + "/target") == b"new"
 
 
+def test_cp_file_after_a_write_to_the_target_replaces_it_and_trashes_the_old_file(
+    service_auth, fs, remote_dir, remote_dir_id, drive_calls
+):
+    fs.pipe_file(remote_dir + "/target", b"old")
+    fs.pipe_file(remote_dir + "/source", b"new")
+    [old_id] = ids_in(service_auth, remote_dir_id, "target")
+    drive_calls.clear()
+
+    fs.cp_file(remote_dir + "/source", remote_dir + "/target")
+
+    # The source and the target are looked up, then copied and trashed.
+    assert drive_calls == [
+        "drive.files.list",
+        "drive.files.list",
+        "drive.files.copy",
+        "drive.files.update",
+    ]
+    [new_id] = ids_in(service_auth, remote_dir_id, "target")
+    assert new_id != old_id
+    assert content_on_drive(service_auth, new_id) == b"new"
+    assert state_on_drive(service_auth, old_id) == "is in the trash"
+
+
+def test_cp_file_after_exists_found_the_target_deletes_it_without_trash(
+    base_remote_dir, service_auth, remote_dir, remote_dir_id
+):
+    old_id = create_on_drive(service_auth, remote_dir_id, "target", "old")[
+        "id"
+    ]
+    create_on_drive(service_auth, remote_dir_id, "source", "new")
+    fs = GDriveFileSystem(base_remote_dir, service_auth, trash_only=False)
+    assert fs.exists(remote_dir + "/target")
+
+    fs.cp_file(remote_dir + "/source", remote_dir + "/target")
+
+    [new_id] = ids_in(service_auth, remote_dir_id, "target")
+    assert new_id != old_id
+    assert content_on_drive(service_auth, new_id) == b"new"
+    assert state_on_drive(service_auth, old_id) == "is gone"
+
+
+def test_mv_after_another_client_made_the_target_replaces_it_and_keeps_the_moved_id(
+    service_auth, fs, remote_dir, remote_dir_id
+):
+    sub_id = create_on_drive(service_auth, remote_dir_id, "sub")["id"]
+    old_id = create_on_drive(service_auth, sub_id, "target", "old")["id"]
+    source_id = create_on_drive(service_auth, remote_dir_id, "source", "new")[
+        "id"
+    ]
+
+    fs.mv(remote_dir + "/source", remote_dir + "/sub/target")
+
+    assert ids_in(service_auth, sub_id) == [source_id]
+    assert ids_in(service_auth, remote_dir_id, "source") == []
+    assert content_on_drive(service_auth, source_id) == b"new"
+    assert state_on_drive(service_auth, old_id) == "is in the trash"
+
+
+def test_mv_after_a_write_to_the_target_in_the_same_folder_deletes_the_old_file(
+    base_remote_dir, service_auth, remote_dir, remote_dir_id, drive_calls
+):
+    fs = GDriveFileSystem(base_remote_dir, service_auth, trash_only=False)
+    fs.pipe_file(remote_dir + "/target", b"old")
+    fs.pipe_file(remote_dir + "/source", b"new")
+    [old_id] = ids_in(service_auth, remote_dir_id, "target")
+    [source_id] = ids_in(service_auth, remote_dir_id, "source")
+    drive_calls.clear()
+
+    fs.mv(remote_dir + "/source", remote_dir + "/target")
+
+    # The target and the source are looked up, then renamed and deleted.
+    assert drive_calls == [
+        "drive.files.list",
+        "drive.files.list",
+        "drive.files.update",
+        "drive.files.delete",
+    ]
+    assert ids_in(service_auth, remote_dir_id) == [source_id]
+    assert content_on_drive(service_auth, source_id) == b"new"
+    assert state_on_drive(service_auth, old_id) == "is gone"
+
+
 def test_write_after_makedirs_of_the_path_raises_and_creates_no_file(
     fs, fs_factory, remote_dir
 ):
@@ -1386,13 +1468,21 @@ def test_write_after_mv_of_a_folder_to_the_path_raises_and_creates_no_file(
 
 
 @pytest.mark.parametrize("suffix", ["", "-link"], ids=["doc", "shortcut"])
-def test_write_after_exists_found_a_doc_or_shortcut_raises_permission_error(
-    fs, workspace_files, suffix
+def test_write_copy_and_move_refuse_to_replace_a_doc_or_shortcut(
+    fs, workspace_files, suffix, remote_dir, drive_calls
 ):
     path = f"root/{workspace_files}{suffix}"
+    source = remote_dir + "/source"
+    fs.pipe_file(source, b"data")
     assert fs.exists(path)
     with pytest.raises(PermissionError):
         fs.pipe_file(path, b"data")
+    for operation in (fs.cp_file, fs.mv):
+        drive_calls.clear()
+        with pytest.raises(PermissionError) as error:
+            operation(source, path)
+        assert error.value.errno == errno.EPERM
+        assert set(drive_calls) == {"drive.files.list"}
 
 
 def make_tree(fs, path):

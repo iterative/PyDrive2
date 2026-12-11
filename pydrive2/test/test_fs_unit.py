@@ -2,6 +2,7 @@ import errno
 import gc
 import io
 import json
+import logging
 import multiprocessing
 import posixpath
 import re
@@ -1184,15 +1185,6 @@ WRITTEN_FILE = {"name": "item", "id": "A", "mimeType": "text/plain"}
             ],
             id="copy",
         ),
-        pytest.param(
-            lambda fs: fs.mv("root/item", "root/dest"),
-            [
-                listing(WRITTEN_FILE),
-                response({"parents": ["root"]}),
-                response(WRITTEN_FILE),
-            ],
-            id="move",
-        ),
     ],
 )
 def test_file_written_beside_cached_folder_can_be_read(
@@ -1752,6 +1744,7 @@ def test_move_into_a_folder_that_shares_its_name_with_a_file(mock_drive):
     drive, requests = mock_drive(
         listing(file, dest),
         listing(source),
+        listing(),
         response({"parents": ["root"]}),
         response(source),
     )
@@ -1761,16 +1754,107 @@ def test_move_into_a_folder_that_shares_its_name_with_a_file(mock_drive):
     update = requests[-1]
     assert update[1] == "PATCH"
     assert query(update)["addParents"] == ["Z"]
-    assert len(requests) == 4
+    assert len(requests) == 5
 
 
-def test_move_rejects_a_file_as_the_destination_parent(mock_drive):
+def test_mv_after_a_file_at_the_target_renames_the_source_then_trashes_it(
+    mock_drive,
+):
     file = {"id": "A", "name": "dest", "mimeType": "text/plain"}
     source = dict(file, id="source", name="source")
-    drive, requests = mock_drive(listing(file), listing(source), listing(file))
+    drive, requests = mock_drive(
+        listing(file),
+        listing(source),
+        response(dict(source, name="dest")),
+        response(dict(file, trashed=True)),
+    )
+    filesystem(drive).mv("root/source", "root/dest")
+    assert [
+        (method, urlsplit(uri).path.rsplit("/", 1)[-1], body)
+        for uri, method, body, _ in requests[2:]
+    ] == [
+        ("PATCH", "source", json.dumps({"name": "dest"})),
+        ("PATCH", "A", json.dumps({"trashed": True})),
+    ]
+
+
+@pytest.mark.parametrize("operation", ["cp_file", "mv"])
+@pytest.mark.parametrize("trash_only", [True, False])
+@pytest.mark.parametrize("kind", ["document", "shortcut"])
+def test_copy_or_move_refuses_to_replace_a_workspace_file_or_shortcut(
+    mock_drive, operation, trash_only, kind
+):
+    target = {
+        "id": "T",
+        "name": "dest",
+        "mimeType": f"application/vnd.google-apps.{kind}",
+        "parents": ["root"],
+    }
+    source = dict(target, id="S", name="source", mimeType="text/plain")
+    if operation == "cp_file":
+        # Another client replaced the ordinary file we knew at this path.
+        old = dict(target, id="old", mimeType="text/plain")
+        drive, requests = mock_drive(
+            listing(old), listing(source), listing(target)
+        )
+    else:
+        drive, requests = mock_drive(listing(target), listing(source))
+    fs = filesystem(drive, trash_only=trash_only)
+    if operation == "cp_file":
+        assert fs.exists("root/dest")
+        requests.clear()
+
+    with pytest.raises(PermissionError) as error:
+        getattr(fs, operation)("root/source", "root/dest")
+
+    assert error.value.errno == errno.EPERM
+    assert error.value.filename == "root/dest"
+    assert [req[1] for req in requests] == ["GET", "GET"]
+
+
+def test_cp_file_to_an_unknown_name_skips_the_destination_lookup(mock_drive):
+    source = {"id": "S", "name": "source", "mimeType": "text/plain"}
+    drive, requests = mock_drive(
+        listing(source), response(dict(source, id="C"))
+    )
+    filesystem(drive).cp_file("root/source", "root/dest")
+    lookup, copy = requests
+    assert lookup[1] == "GET" and "name='source'" in query(lookup)["q"][0]
+    assert copy[1] == "POST" and urlsplit(copy[0]).path.endswith("/S/copy")
+
+
+def test_mv_of_a_folder_after_a_file_at_the_target_raises_and_changes_nothing(
+    mock_drive,
+):
+    file = {"id": "A", "name": "dest", "mimeType": "text/plain"}
+    drive, requests = mock_drive(listing(file), listing(folder("dir", "D")))
     with pytest.raises(NotADirectoryError):
-        filesystem(drive).mv("root/source", "root/dest")
-    assert all(r[1] == "GET" for r in requests)
+        filesystem(drive).mv("root/dir", "root/dest")
+    assert [r[1] for r in requests] == ["GET", "GET"]
+
+
+def test_mv_of_a_file_onto_its_own_path_changes_nothing(mock_drive):
+    file = {"id": "A", "name": "file", "mimeType": "text/plain"}
+    drive, requests = mock_drive(listing(file), listing(file))
+    filesystem(drive).mv("root/file", "root/file")
+    assert [r[1] for r in requests] == ["GET", "GET"]
+
+
+@pytest.mark.parametrize(
+    "parents", [["root"], ["root", "other"]], ids=["one", "two"]
+)
+def test_cp_file_of_a_file_onto_its_own_path_changes_nothing(
+    mock_drive, parents
+):
+    file = {
+        "id": "A",
+        "name": "file",
+        "mimeType": "text/plain",
+        "parents": parents,
+    }
+    drive, requests = mock_drive(listing(file))
+    filesystem(drive).cp_file("root/file", "root/file")
+    assert [r[1] for r in requests] == ["GET"]
 
 
 @pytest.mark.parametrize("alias", ["root", "appDataFolder"])
@@ -2781,22 +2865,173 @@ def test_write_after_mv_renamed_a_file_with_two_parents_replaces_it(
     )
     fs = filesystem(drive)
     fs.mv("root/dir/old", "root/dir/new")
+    before = len(requests)
 
     fs.pipe_file("root/dir/new", b"data")
 
-    assert requests[-1][1] == "PATCH"
-    assert urlsplit(requests[-1][0]).path.endswith("/files/A")
+    assert sent(requests[before:]) == [("PATCH", "A")]
 
 
-def test_write_after_cp_file_onto_a_found_file_replaces_the_one_reads_return(
+def test_write_after_cp_file_onto_a_found_file_replaces_the_copy(
     mock_drive,
 ):
-    found = {"id": "A", "name": "item", "mimeType": "text/plain"}
+    found = {
+        "id": "A",
+        "name": "item",
+        "mimeType": "text/plain",
+        "parents": ["RealRoot", "P"],
+    }
     drive, requests = mock_drive(
+        listing(folder("other", "P")),
         listing(found),
-        listing(dict(found, id="S", name="source")),
-        response(dict(found, id="B")),
-        response(dict(found, parents=["RealRoot"])),
+        listing(found),
+        listing(dict(found, id="S", name="source", parents=["RealRoot"])),
+        listing(found),
+        response(dict(found, id="B", parents=["RealRoot"])),
+        response(dict(found, trashed=True)),
+        response(dict(found, id="B", parents=["RealRoot"])),
+        response({"id": "RealRoot"}),
+        response(dict(found, id="C", parents=["P"])),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/other/item")
+    assert fs.exists("root/item")
+    fs.cp_file("root/source", "root/item")
+
+    fs.pipe_file("root/item", b"new")
+
+    fs.pipe_file("root/other/item", b"new at the old alias")
+    assert [
+        (method, urlsplit(uri).path.rsplit("/", 1)[-1])
+        for uri, method, *_ in requests[5:]
+    ] == [
+        ("POST", "copy"),
+        ("PATCH", "A"),
+        ("PATCH", "B"),
+        ("GET", "root"),
+        ("POST", "files"),
+    ]
+
+
+def sent(requests):
+    return [
+        (method, urlsplit(uri).path.rsplit("/", 1)[-1])
+        for uri, method, *_ in requests
+    ]
+
+
+@pytest.mark.parametrize("interrupt", ["invalidate", "ls"])
+@pytest.mark.parametrize("replace_sibling", [False, True])
+@pytest.mark.parametrize("operation", ["cp_file", "mv"])
+def test_write_after_an_overtaken_replacement_lookup_rechecks_a_stale_lower_id(
+    mock_drive, operation, replace_sibling, interrupt
+):
+    old = dict(TEXT_FILE, name="item", id="A", parents=["P"])
+    other = dict(old, id="B", parents=["Q"])
+    new = dict(old, id="C")
+    source = dict(new, name="source")
+    visible = listing(other) if replace_sibling else listing()
+    lookups = (
+        [listing(source), visible]
+        if operation == "cp_file"
+        else [visible, listing(source)]
+    )
+    drive, requests = mock_drive(
+        listing(folder("dup", "P"), folder("dup", "Q")),
+        listing(old),
+        *lookups,
+        response(new),
+        *([response({})] if replace_sibling else []),
+        listing(new),
+        response(new),
+    )
+    fs = filesystem(drive)
+    destination = "root/dup/item"
+    assert fs.exists(destination)
+
+    def invalidate_during_lookup(request):
+        if "name='item'" in query(request).get("q", [""])[0]:
+            threads = drive.auth.thread_local
+            original = threads.http
+            original.on_request = None
+            if interrupt == "invalidate":
+                fs.invalidate_cache("root/unrelated")
+            else:
+                reader, _ = mock_drive(listing())
+                threads.http = reader.auth.thread_local.http
+                try:
+                    fs.ls("root/dup")
+                finally:
+                    threads.http = original
+
+    drive.auth.thread_local.http.on_request = invalidate_during_lookup
+    getattr(fs, operation)("root/dup/source", destination)
+    before = len(requests)
+    fs.pipe_file(destination, b"update")
+    assert sent(requests[before:]) == [("GET", "files"), ("PATCH", "C")]
+
+
+@pytest.mark.parametrize("operation", ["cp_file", "mv"])
+def test_replacement_preserves_a_lower_file_learned_during_cleanup(
+    mock_drive,
+    operation,
+):
+    old = dict(TEXT_FILE, name="item", id="B", parents=["D"])
+    lower = dict(old, id="A")
+    replacement = dict(old, id="C")
+    source = dict(replacement, name="source")
+    lookups = [listing(source), listing(old)]
+    if operation == "mv":
+        lookups.reverse()
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        listing(old),
+        *lookups,
+        response(replacement),
+        response({}),
+        listing(lower, replacement),
+        response(lower),
+    )
+    fs = filesystem(drive)
+    dest = "root/dir/item"
+    assert fs.exists(dest)
+    threads = drive.auth.thread_local
+    writer = threads.http
+
+    def observe_lower_file(request):
+        if request[1] == "PATCH" and urlsplit(request[0]).path.endswith(
+            "/files/B"
+        ):
+            reader, _ = mock_drive(listing(lower, old))
+            threads.http = reader.auth.thread_local.http
+            try:
+                assert fs.exists(dest)
+            finally:
+                threads.http = writer
+
+    writer.on_request = observe_lower_file
+    getattr(fs, operation)("root/dir/source", dest)
+    before = len(requests)
+    fs.pipe_file(dest, b"update")
+    assert sent(requests[before:]) == [("GET", "files"), ("PATCH", "A")]
+
+
+@pytest.mark.parametrize("old_is_gone", [False, True])
+def test_write_after_cp_file_replaced_the_lower_of_two_files_updates_the_other(
+    mock_drive,
+    old_is_gone,
+):
+    first = {"id": "A", "name": "item", "mimeType": "text/plain"}
+    second = dict(first, id="B")
+    drive, requests = mock_drive(
+        listing(first, second),
+        listing(dict(first, id="S", name="source")),
+        listing(first, second),
+        response(dict(first, id="C")),
+        error_response(404, "notFound")
+        if old_is_gone
+        else response(dict(first, trashed=True)),
+        response(dict(second, parents=["RealRoot"])),
         response({"id": "RealRoot"}),
     )
     fs = filesystem(drive)
@@ -2805,10 +3040,276 @@ def test_write_after_cp_file_onto_a_found_file_replaces_the_one_reads_return(
 
     fs.pipe_file("root/item", b"new")
 
-    assert [
-        (method, urlsplit(uri).path.rsplit("/", 1)[-1])
-        for uri, method, *_ in requests[3:]
-    ] == [("PATCH", "A"), ("GET", "root")]
+    # Reads return B, the lowest ID left at the path, so the write goes there.
+    assert sent(requests[3:]) == [
+        ("POST", "copy"),
+        ("PATCH", "A"),
+        ("PATCH", "B"),
+        ("GET", "root"),
+    ]
+
+
+@pytest.mark.parametrize("operation", ["cp_file", "mv"])
+def test_concurrent_removal_during_replacement_cannot_restore_a_sibling(
+    mock_drive, operation
+):
+    a = {"id": "A", "name": "item", "parents": ["D"], "mimeType": "text/plain"}
+    b, c = dict(a, id="B"), dict(a, id="C")
+    src = dict(c, name="source")
+    lookups = (
+        [listing(src), listing(a, b)]
+        if operation == "cp_file"
+        else [listing(a, b), listing(src)]
+    )
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        listing(a, b),
+        *lookups,
+        response(c),
+        response(dict(a, trashed=True)),
+        listing(c),
+        response(c),
+    )
+    remover, _ = mock_drive(listing(b, c), response(dict(b, trashed=True)))
+    fs = filesystem(drive)
+    assert fs.exists("root/dir/item")
+    threads = drive.auth.thread_local
+    replacing_http = threads.http
+
+    def remove_b_while_a_is_being_trashed(request):
+        if request[1] == "PATCH" and urlsplit(request[0]).path.endswith(
+            "/files/A"
+        ):
+            threads.http = remover.auth.thread_local.http
+            try:
+                fs.rm_file("root/dir/item")
+            finally:
+                threads.http = replacing_http
+
+    replacing_http.on_request = remove_b_while_a_is_being_trashed
+    getattr(fs, operation)("root/dir/source", "root/dir/item")
+    before = len(requests)
+    fs.pipe_file("root/dir/item", b"overwrite")
+    assert sent(requests[before:]) == [("GET", "files"), ("PATCH", "C")]
+
+
+@pytest.mark.parametrize("trash_only", [True, False])
+@pytest.mark.parametrize("first_move_visible", [False, True])
+@pytest.mark.parametrize("read_before_write", [False, True])
+@pytest.mark.parametrize("second_operation", ["mv", "cp_file"])
+def test_write_after_overlapping_transfers_updates_the_file_a_fresh_lookup_reads(
+    mock_drive,
+    trash_only,
+    first_move_visible,
+    read_before_write,
+    second_operation,
+):
+    old = {
+        "id": "O",
+        "name": "report",
+        "mimeType": "text/plain",
+        "parents": ["D"],
+    }
+    a = dict(old, id="A", md5Checksum="digest-A")
+    z = dict(old, id="Z", md5Checksum="digest-Z")
+    delayed, fast = (a, z) if first_move_visible else (z, a)
+    survivors = [z] if first_move_visible else [z, a]
+    expected = min(f["id"] for f in survivors)
+    renaming, resume = Event(), Event()
+
+    def delay_rename_reply(request):
+        if request[1] == "PATCH" and urlsplit(request[0]).path.endswith(
+            "/" + delayed["id"]
+        ):
+            renaming.set()
+            assert resume.wait(5)
+
+    early, _ = mock_drive(
+        listing(old),
+        listing(dict(delayed, name="slow")),
+        response(delayed),
+        error_response(404, "notFound")
+        if not trash_only and not first_move_visible
+        else response({}),
+        on_request=delay_rename_reply,
+    )
+    # The second lookup can see the first rename before its reply arrives.
+    visible = [old, delayed] if first_move_visible else [old]
+    lookups = [listing(*visible), listing(dict(fast, name="fast"))]
+    if second_operation == "cp_file":
+        lookups.reverse()
+    other, _ = mock_drive(
+        *lookups,
+        response(fast),
+        response({}),
+    )
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        listing(*survivors),
+        response(dict(old, id=expected)),
+        response(dict(old, id=expected)),
+    )
+    fs = filesystem(drive, trash_only=trash_only)
+    assert fs.exists("root/dir")
+    dest = "root/dir/report"
+    threads = drive.auth.thread_local
+    main_http = threads.http
+    early_http = early.auth.thread_local.http
+
+    def move_slow():
+        threads.http = early_http
+        fs.mv("root/dir/slow", dest)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(move_slow)
+        try:
+            assert renaming.wait(5)
+            threads.http = other.auth.thread_local.http
+            getattr(fs, second_operation)("root/dir/fast", dest)
+        finally:
+            resume.set()
+            threads.http = main_http
+        future.result(timeout=5)
+
+    if read_before_write:
+        assert fs.exists(dest)
+    fs.pipe_file(dest, b"first write")
+    fs.pipe_file(dest, b"second write")
+    assert sent(requests[1:]) == [
+        ("GET", "files"),
+        ("PATCH", expected),
+        ("PATCH", expected),
+    ]
+
+    reader, reads = mock_drive(
+        listing(folder("dir", "D")),
+        listing(*survivors),
+    )
+    assert filesystem(reader).info(dest)["checksum"] == f"digest-{expected}"
+    assert sent(reads) == [("GET", "files"), ("GET", "files")]
+
+
+@pytest.mark.parametrize("trash_only", [True, False])
+def test_copy_warns_if_cleanup_fails_and_keeps_the_lower_copy_known(
+    mock_drive, caplog, trash_only
+):
+    found = {"id": "B", "name": "item", "mimeType": "text/plain"}
+    drive, requests = mock_drive(
+        listing(found),
+        listing(dict(found, id="S", name="source")),
+        listing(found),
+        response(dict(found, id="A")),
+        error_response(403, "insufficientFilePermissions"),
+        response(dict(found, id="A", parents=["RealRoot"])),
+        response({"id": "RealRoot"}),
+    )
+    fs = filesystem(drive, trash_only=trash_only)
+    assert fs.exists("root/item")
+    fs.cp_file("root/source", "root/item")
+
+    (warning,) = [r for r in caplog.records if r.name == "pydrive2.fs.spec"]
+    assert warning.levelno == logging.WARNING
+    assert (
+        "root/item" in warning.message
+        and "replacement ID A" in warning.message
+    )
+    assert "old ID B: HTTP 403 insufficientFilePermissions" in warning.message
+    assert sent(requests[4:]) == [("PATCH" if trash_only else "DELETE", "B")]
+
+    fs.pipe_file("root/item", b"new")
+
+    assert sent(requests[5:]) == [("PATCH", "A"), ("GET", "root")]
+
+
+@pytest.mark.parametrize("trash_only", [True, False])
+def test_move_warns_if_cleanup_fails_and_forgets_the_old_source_path(
+    mock_drive, caplog, trash_only
+):
+    target = {"id": "A", "name": "dest", "mimeType": "text/plain"}
+    source = dict(target, id="S", name="source")
+    drive, requests = mock_drive(
+        listing(target),
+        listing(source),
+        response(dict(source, name="dest")),
+        error_response(403, "insufficientFilePermissions"),
+        response(dict(source, id="N")),
+    )
+    fs = filesystem(drive, trash_only=trash_only)
+    fs.mv("root/source", "root/dest")
+
+    (warning,) = [r for r in caplog.records if r.name == "pydrive2.fs.spec"]
+    assert warning.levelno == logging.WARNING
+    assert (
+        "root/dest" in warning.message
+        and "replacement ID S" in warning.message
+    )
+    assert "old ID A: HTTP 403 insufficientFilePermissions" in warning.message
+    assert sent(requests[2:]) == [
+        ("PATCH", "S"),
+        ("PATCH" if trash_only else "DELETE", "A"),
+    ]
+
+    fs.pipe_file("root/source", b"new")
+
+    # The moved file is no longer known at its old path.
+    assert sent(requests[4:]) == [("POST", "files")]
+
+
+def test_failed_move_raises_before_removing_existing_destination(
+    mock_drive, caplog
+):
+    target = {"id": "A", "name": "dest", "mimeType": "text/plain"}
+    source = dict(target, id="S", name="source")
+    drive, requests = mock_drive(
+        listing(target),
+        listing(source),
+        error_response(403, "insufficientFilePermissions"),
+    )
+    with pytest.raises(ApiRequestError):
+        filesystem(drive).mv("root/source", "root/dest")
+    assert sent(requests[2:]) == [("PATCH", "S")]
+    assert not any(r.name == "pydrive2.fs.spec" for r in caplog.records)
+
+
+@pytest.mark.parametrize("old_survives", [False, True])
+def test_move_warns_once_if_cleanup_retries_run_out(
+    mock_drive, mocker, caplog, old_survives
+):
+    mocker.patch("time.sleep")
+    attempts = []
+
+    def lose_delete_response(request):
+        if request[1] == "DELETE":
+            attempts.append(request)
+            raise TimeoutError("delete timed out")
+
+    target = {"id": "A", "name": "dest", "mimeType": "text/plain"}
+    source = dict(target, id="S", name="source")
+    replacement = dict(source, name="dest", parents=["RealRoot"])
+    remaining = [target, replacement] if old_survives else [replacement]
+    selected = target if old_survives else replacement
+    drive, requests = mock_drive(
+        listing(target),
+        listing(source),
+        response(replacement),
+        listing(*remaining),
+        response(dict(selected, parents=["RealRoot"])),
+        response({"id": "RealRoot"}),
+        on_request=lose_delete_response,
+    )
+    fs = filesystem(drive, trash_only=False)
+    fs.mv("root/source", "root/dest")
+    assert len(attempts) == 4
+    assert [r[1] for r in requests] == ["GET", "GET", "PATCH"]
+    (warning,) = caplog.messages
+    assert "old ID A" in warning and "delete timed out" in warning
+
+    fs.pipe_file("root/dest", b"new")
+    assert sent(requests[3:]) == [
+        ("GET", "files"),
+        ("PATCH", selected["id"]),
+        ("GET", "root"),
+    ]
 
 
 @pytest.mark.parametrize("list_tree", ["ls", "find"])
@@ -3779,7 +4280,7 @@ def test_recursive_transfer_with_repeated_slash_transfers_listed_file_once(
         assert (target / "a.txt").read_bytes() == b"data"
         expected = ["/drive/v3/files/FIRST"]
     else:
-        fs.copy("root//a.txt", "root/", recursive=True)
+        fs.copy("root//a.txt", ["root/b.txt"], recursive=True)
         expected = ["/drive/v3/files/FIRST/copy"]
 
     assert [urlsplit(uri).path for uri, *_ in requests] == expected
@@ -5796,6 +6297,38 @@ def test_transfer_destinations_match_installed_fsspec(
     assert pairs == expected
 
 
+@pytest.mark.parametrize("source_id,expected", [("0", "0"), ("Z", "B")])
+def test_write_after_mv_finds_the_lowest_survivor_when_the_old_target_disappears(
+    mock_drive, source_id, expected, caplog
+):
+    first = {
+        "id": "A",
+        "name": "dest",
+        "mimeType": "text/plain",
+        "parents": ["root"],
+    }
+    second = dict(first, id="B")
+    source = dict(first, id=source_id, name="source")
+    drive, requests = mock_drive(
+        listing(first, second),
+        listing(source),
+        response(dict(source, name="dest")),
+        error_response(404, "notFound"),
+        response(dict(first, id=expected, parents=["RealRoot"])),
+        response({"id": "RealRoot"}),
+    )
+    fs = filesystem(drive)
+    fs.mv("root/source", "root/dest")
+    assert not caplog.records
+    fs.pipe_file("root/dest", b"new")
+    assert sent(requests[2:]) == [
+        ("PATCH", source_id),
+        ("PATCH", "A"),
+        ("PATCH", expected),
+        ("GET", "root"),
+    ]
+
+
 def test_refused_replacement_keeps_the_known_file(mock_drive):
     file = {
         "id": "A",
@@ -5847,6 +6380,59 @@ def test_stale_write_refuses_a_surviving_known_folder(mock_drive):
     with pytest.raises(IsADirectoryError):
         fs.pipe_file("root/a.txt", b"new")
     assert [r[1] for r in requests] == ["GET", "PATCH"]
+
+
+def test_move_into_folder_uses_the_final_filename(mock_drive):
+    dest = folder("dest", "D")
+    source = dict(WRITTEN_FILE, id="source")
+    old = dict(WRITTEN_FILE, id="old", parents=["D"])
+    drive, requests = mock_drive(
+        listing(dest),
+        listing(source),
+        listing(old),
+        response({"parents": ["root"]}),
+        response(source),
+        response({}),
+    )
+    filesystem(drive).mv("root/item", "root/dest")
+    assert "name='item'" in query(requests[2])["q"][0]
+    assert [
+        urlsplit(r[0]).path.rsplit("/", 1)[-1]
+        for r in requests
+        if r[1] == "PATCH"
+    ] == ["source", "old"]
+
+
+def test_move_to_own_folder_skips_update(mock_drive):
+    drive, requests = mock_drive(listing(WRITTEN_FILE))
+    filesystem(drive).mv("root/item", "root")
+    assert [r[1] for r in requests] == ["GET"]
+
+
+def test_move_into_folder_refuses_child_directory(mock_drive):
+    drive, requests = mock_drive(
+        listing(folder("dest", "D")),
+        listing(WRITTEN_FILE),
+        listing(folder("item", "Z")),
+    )
+    with pytest.raises(IsADirectoryError) as exc:
+        filesystem(drive).mv("root/item", "root/dest")
+    assert (exc.value.errno, exc.value.filename) == (
+        errno.EISDIR,
+        "root/dest/item",
+    )
+    assert all(r[1] == "GET" for r in requests)
+
+
+def test_writes_recheck_an_unplaced_parent_only_once(mock_drive):
+    file = dict(WRITTEN_FILE, parents=["Q"])
+    drive, requests = mock_drive(listing(file))
+    fs = filesystem(drive)
+    fs._dirs.known_files.require_lookup(["Q"], "dup/q/item")
+    for _ in range(2):
+        target, _ = fs._write_target(["Q"], ["Q"], "dup/q", "item")
+        assert target == ("A", "text/plain", "Q")
+    assert sent(requests) == [("GET", "files")]
 
 
 @pytest.mark.parametrize("folder_id", ["0", "Z"])
@@ -6045,6 +6631,115 @@ def test_exists_learns_file_beside_a_listed_folder(mock_drive):
     fs.pipe_file("root/dir/item", b"new")
     assert requests[-1][1] == "PATCH"
     assert urlsplit(requests[-1][0]).path.endswith("/files/A")
+
+
+def test_copy_refuses_a_bare_mount_trashed_after_source_lookup(mock_drive):
+    def invalidate_mount(request):
+        if "q" in query(request):
+            fs.invalidate_cache("D")
+
+    drive, requests = mock_drive(
+        response(folder("dir", "D")),
+        listing(NOTE),
+        response(dict(folder("dir", "D"), trashed=True)),
+        on_request=invalidate_mount,
+    )
+    fs = filesystem(drive, "D")
+    with pytest.raises(FileNotFoundError):
+        fs.cp_file("D/note", "D/copy")
+    assert sent(requests) == [("GET", "D"), ("GET", "files"), ("GET", "D")]
+
+
+def test_write_after_upload_overlaps_rename_rechecks_the_lower_id(mock_drive):
+    old = dict(WRITTEN_FILE, id="B", parents=["D"])
+    moved = dict(old, id="A")
+    created = dict(old, id="Z")
+    mover, _ = mock_drive(
+        listing(old),
+        listing(dict(moved, name="source")),
+        response(moved),
+        response({}),
+    )
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        listing(old),
+        error_response(404, "notFound"),
+        response(created),
+        listing(moved, created),
+        response(moved),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/dir/item")
+    threads = drive.auth.thread_local
+    writer_http = threads.http
+
+    def rename_before_update_reply(request):
+        if request[1] == "PATCH" and urlsplit(request[0]).path.endswith(
+            "/files/B"
+        ):
+            threads.http = mover.auth.thread_local.http
+            try:
+                fs.mv("root/dir/source", "root/dir/item")
+            finally:
+                threads.http = writer_http
+
+    writer_http.on_request = rename_before_update_reply
+    fs.pipe_file("root/dir/item", b"first")
+    before = len(requests)
+    fs.pipe_file("root/dir/item", b"second")
+    assert sent(requests[before:]) == [("GET", "files"), ("PATCH", "A")]
+
+
+def test_copy_beside_a_cached_folder_rechecks_the_previous_file(mock_drive):
+    old = dict(WRITTEN_FILE, id="A", parents=["D"])
+    copied = dict(old, id="C")
+    directory = folder("item", "Z")
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        listing(old),
+        listing(directory),
+        listing(dict(old, name="source", id="S")),
+        response(copied),
+        listing(directory, copied),
+        response(copied),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/dir/item")
+    fs.ls("root/dir")
+    fs.cp_file("root/dir/source", "root/dir/item")
+    before = len(requests)
+    fs.pipe_file("root/dir/item", b"update")
+    assert sent(requests[before:]) == [("GET", "files"), ("PATCH", "C")]
+
+
+@pytest.mark.parametrize("read_first", [False, True])
+@pytest.mark.parametrize("old_ids", [(), ("B",), ("B", "C")])
+def test_write_after_rename_with_hidden_parent_rechecks_the_surviving_id(
+    mock_drive,
+    read_first,
+    old_ids,
+):
+    source = dict(WRITTEN_FILE, name="source", id="A")
+    old = [dict(WRITTEN_FILE, id=i, parents=["P"]) for i in old_ids]
+    moved = dict(source, name="item")
+    placed = dict(moved, parents=["Q"])
+    drive, requests = mock_drive(
+        listing(folder("dup", "P"), folder("dup", "Q")),
+        listing(*old),
+        listing(source),
+        response(moved),
+        *([response(dict(old[0], trashed=True))] if old else []),
+        *([listing(moved, *old[1:])] if read_first else []),
+        listing(placed, *old[1:]),
+        response(placed),
+    )
+    fs = filesystem(drive)
+    fs.mv("root/dup/source", "root/dup/item")
+    if read_first:
+        assert fs.exists("root/dup/item")
+    before = len(requests)
+    fs.pipe_file("root/dup/item", b"write")
+    assert sent(requests[before:]) == [("GET", "files"), ("PATCH", "A")]
 
 
 @pytest.mark.parametrize("recursive", [False, True])
