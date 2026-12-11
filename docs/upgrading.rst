@@ -75,6 +75,17 @@ this error if the selected item is such a folder. A finite ``maxdepth`` removes 
 through the limit and returns successfully even if deeper contents keep
 the starting folder in place. See :doc:`fsspec` for an example.
 
+Writing with ``pipe_file()``, ``put_file()`` or ``open(path, "wb")`` to
+the path of a file that the filesystem wrote, copied or found by that path
+now replaces that file's content. It used to add a second file with the
+same name. Other writes still create a file without asking Drive first, so
+call ``fs.exists(path)`` before writing to replace a file that another
+client or an earlier process wrote. Invalidating a file or its parent folder
+forgets that file. Writing to it again can then create a duplicate.
+Writing to the path of a known folder
+raises ``IsADirectoryError``, and to the path of a known Google Docs file
+or shortcut ``PermissionError``. See :ref:`fsspec-writing-files`.
+
 The :doc:`fsspec filesystem <fsspec>` now caches folders returned by
 ``ls()``. For a known named folder, ``exists()``, ``isdir()``, and ``info()``
 can reuse its ID without sending a Drive request.
