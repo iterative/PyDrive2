@@ -337,6 +337,37 @@ renamed or trashed file may already have received the new content when
 Drive reports its updated metadata. Threads that write one path through
 the same filesystem instance take turns. Other instances and other clients do not wait, so two of them can
 still create two files with the same name.</p>
+<p><code class="docutils literal notranslate"><span class="pre">cp_file()</span></code> and <code class="docutils literal notranslate"><span class="pre">mv()</span></code> can replace an existing regular file. The old
+file goes to the trash after the copy or move succeeds. With
+<code class="docutils literal notranslate"><span class="pre">trash_only=False</span></code>, it is permanently deleted. If the selected target
+is a native Google Workspace file (such as a Doc or Sheet) or a Drive
+shortcut, both operations raise <code class="docutils literal notranslate"><span class="pre">PermissionError</span></code> before changing either
+item. This applies in both deletion modes.</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">cp_file()</span></code> replaces a file that the filesystem knows at the path, by
+the same rule as writes, and looks the path up once more before removing
+it. For an unknown path it copies without a destination lookup, which
+can leave two files with the same name. The copy has its own ID, so the
+old file’s sharing and links do not carry over.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">mv()</span></code> looks the path up even if the target is unknown. It
+moves the source first, so a failed move leaves the target as it was. The
+moved file keeps its ID. When moving a file into a folder, the final
+target is the source filename inside that folder. The same replacement
+and protection rules apply there.</p></li>
+</ul>
+<p>If several files share the target path, the replacement rules apply to
+the one that reads return. The others stay. Copying or moving a file onto
+itself changes nothing.</p>
+<p>Concurrent moves, or a move and a copy, to the same filename can leave
+both files at that path. When they overlap on one filesystem instance, it looks up the
+destination before the next write, unless a fresh path lookup has already
+identified the surviving files. The write selects the lowest Drive ID,
+as a read does.</p>
+<p>If Drive completes the copy or move but PyDrive2 cannot confirm removal
+of the old file, the call returns normally. Enable warnings on the <code class="docutils literal notranslate"><span class="pre">pydrive2.fs</span></code>
+logger to see the destination path and both Drive IDs.
+The old file may still share the destination name. Use its ID to check
+or remove it. After a move, the source is already at the destination.</p>
 </section>
 <section id="listings">
 <h2>Listings<a class="headerlink" href="#listings" title="Link to this heading">¶</a></h2>
@@ -609,7 +640,7 @@ about and manipulating files, refer to fsspec docs on
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=2a963b73"></script>
+</div><script src="../_static/documentation_options.js?v=3430e39b"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>

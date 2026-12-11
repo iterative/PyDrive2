@@ -304,7 +304,17 @@ client or an earlier process wrote. Invalidating a file or its parent folder
 forgets that file. Writing to it again can then create a duplicate.
 Writing to the path of a known folder
 raises <code class="docutils literal notranslate"><span class="pre">IsADirectoryError</span></code>, and to the path of a known Google Docs file
-or shortcut <code class="docutils literal notranslate"><span class="pre">PermissionError</span></code>. See <a class="reference internal" href="../fsspec/#fsspec-writing-files"><span class="std std-ref">Writing files</span></a>.</p>
+or shortcut <code class="docutils literal notranslate"><span class="pre">PermissionError</span></code>. <code class="docutils literal notranslate"><span class="pre">cp_file()</span></code> onto a known regular file
+and <code class="docutils literal notranslate"><span class="pre">mv()</span></code> onto an existing regular file now replace it. The old file
+goes to the trash by default. Previously, <code class="docutils literal notranslate"><span class="pre">mv()</span></code> raised
+<code class="docutils literal notranslate"><span class="pre">NotADirectoryError</span></code>. If the selected target is a native Google
+Workspace file or a Drive shortcut, copy and move raise <code class="docutils literal notranslate"><span class="pre">PermissionError</span></code>
+before changing either item, including with <code class="docutils literal notranslate"><span class="pre">trash_only=False</span></code>.
+If the transfer succeeds but removal of the old regular file fails, the
+call returns normally and logs a warning with both Drive IDs.
+Concurrent moves to one filename can leave duplicates. A subsequent
+write through the same filesystem selects the lowest surviving file ID.
+See <a class="reference internal" href="../fsspec/#fsspec-writing-files"><span class="std std-ref">Writing files</span></a>.</p>
 <p>The <a class="reference internal" href="../fsspec/"><span class="doc">fsspec filesystem</span></a> now caches folders returned by
 <code class="docutils literal notranslate"><span class="pre">ls()</span></code>. For a known named folder, <code class="docutils literal notranslate"><span class="pre">exists()</span></code>, <code class="docutils literal notranslate"><span class="pre">isdir()</span></code>, and <code class="docutils literal notranslate"><span class="pre">info()</span></code>
 can reuse its ID without sending a Drive request.
@@ -498,7 +508,7 @@ other fsspec filesystems do. Pass <code class="docutils literal notranslate"><sp
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=2a963b73"></script>
+</div><script src="../_static/documentation_options.js?v=3430e39b"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>
