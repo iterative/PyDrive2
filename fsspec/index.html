@@ -383,6 +383,52 @@ visits every matching folder. If a file and a folder both match the
 starting path, the default <code class="docutils literal notranslate"><span class="pre">withdirs=False</span></code> lists only files inside
 the folder.</p>
 </section>
+<section id="google-files-and-shortcuts">
+<span id="fsspec-google-files"></span><h2>Google files and shortcuts<a class="headerlink" href="#google-files-and-shortcuts" title="Link to this heading">¶</a></h2>
+<p>Docs, Sheets, Slides and Drawings have no stored file on Drive. Reads
+export them the way Drive’s web app and rclone do: Docs as <code class="docutils literal notranslate"><span class="pre">.docx</span></code>,
+Sheets as <code class="docutils literal notranslate"><span class="pre">.xlsx</span></code>, Slides as <code class="docutils literal notranslate"><span class="pre">.pptx</span></code> and Drawings as <code class="docutils literal notranslate"><span class="pre">.svg</span></code>.
+<code class="docutils literal notranslate"><span class="pre">cat_file()</span></code>, <code class="docutils literal notranslate"><span class="pre">open()</span></code> and <code class="docutils literal notranslate"><span class="pre">get()</span></code> all return the exported bytes.
+Drive limits the exported content to 10 MB. If Drive refuses an export
+because it is too large, the requested format is unavailable, or downloading
+that item is restricted, a direct read raises
+<a class="reference internal" href="../pydrive2/#pydrive2.files.FileNotDownloadableError" title="pydrive2.files.FileNotDownloadableError"><code class="xref py py-class docutils literal notranslate"><span class="pre">FileNotDownloadableError</span></code></a>.</p>
+<p>Listings show Drive’s names, so <code class="docutils literal notranslate"><span class="pre">cat_file()</span></code> reads every path that
+<code class="docutils literal notranslate"><span class="pre">ls()</span></code> or <code class="docutils literal notranslate"><span class="pre">find()</span></code> returns. When <code class="docutils literal notranslate"><span class="pre">get()</span></code> names a local file after
+the Drive item, it adds the extension. This also applies when an explicitly
+supplied destination has the same basename as the Drive item. A different
+local basename is used as given.</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">fs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"root/reports"</span><span class="p">,</span> <span class="s2">"local/"</span><span class="p">,</span> <span class="n">recursive</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+<span class="c1"># local/reports/budget.xlsx, local/reports/summary.docx, ...</span>
+
+<span class="n">fs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"root/reports/summary"</span><span class="p">,</span> <span class="s2">"local/notes"</span><span class="p">)</span>  <span class="c1"># writes local/notes</span>
+</pre></div>
+</div>
+<p>A recursive download logs each refused export, finishes copying the other
+files, then raises <code class="docutils literal notranslate"><span class="pre">FileNotDownloadableError</span></code> with the omitted paths and
+Drive’s reasons. A failed export preserves any existing local copy. To keep
+the warnings and return normally when such exports are omitted, use
+<code class="docutils literal notranslate"><span class="pre">fs.get(&quot;root/reports&quot;,</span> <span class="pre">&quot;local/&quot;,</span> <span class="pre">recursive=True,</span> <span class="pre">on_error=&quot;ignore&quot;)</span></code>.
+This applies to files discovered in the folder. Explicitly requested files,
+quota or sign-in failures, and local write errors still raise.</p>
+<p>If two items get the same local name, such as a Doc named <code class="docutils literal notranslate"><span class="pre">summary</span></code> and
+a file named <code class="docutils literal notranslate"><span class="pre">summary.docx</span></code>, <code class="docutils literal notranslate"><span class="pre">get()</span></code> keeps the first and skips the
+other with a warning.</p>
+<p>Forms, Sites, Maps and other Google types have no export. A recursive
+<code class="docutils literal notranslate"><span class="pre">get()</span></code> skips them and logs a warning. Reading one by its path raises
+<a class="reference internal" href="../pydrive2/#pydrive2.files.FileNotDownloadableError" title="pydrive2.files.FileNotDownloadableError"><code class="xref py py-class docutils literal notranslate"><span class="pre">FileNotDownloadableError</span></code></a>.</p>
+<p>A shortcut to a file reads as its target, under the shortcut’s name.
+A recursive <code class="docutils literal notranslate"><span class="pre">get()</span></code> follows a folder shortcut and saves its contents
+under the shortcut’s name. When a real folder and a file or shortcut
+share a Drive name, a recursive download walks the real folder. If both <code class="docutils literal notranslate"><span class="pre">archive/</span></code> and a shortcut to it
+appear in the source, each local directory gets a copy. A shortcut back
+to an ancestor on the current path is skipped with a warning. The same
+depth limit applies across shortcuts. A shortcut to a missing or
+inaccessible target is also skipped when discovered in a folder.
+Reading a folder shortcut as bytes raises <code class="docutils literal notranslate"><span class="pre">FileNotDownloadableError</span></code>.</p>
+<p>To read a Doc in another format, use the core API, for example
+<code class="docutils literal notranslate"><span class="pre">drive.CreateFile({&quot;id&quot;:</span> <span class="pre">doc_id}).GetContentString(mimetype=&quot;text/plain&quot;)</span></code>.</p>
+</section>
 <section id="directory-cache">
 <h2>Directory cache<a class="headerlink" href="#directory-cache" title="Link to this heading">¶</a></h2>
 <p>Named directory lookups reuse cached Drive IDs. Listing a parent refreshes
@@ -417,9 +463,12 @@ file up by its path instead.</p>
 <h2>Trashed items<a class="headerlink" href="#trashed-items" title="Link to this heading">¶</a></h2>
 <p>Drive queries for directory entries exclude trashed items. For a bare file
 ID, <code class="docutils literal notranslate"><span class="pre">exists()</span></code> returns false and <code class="docutils literal notranslate"><span class="pre">info()</span></code> raises <code class="docutils literal notranslate"><span class="pre">FileNotFoundError</span></code>
-when the item is in the trash. Opening or downloading by ID requests the
-content directly. Drive can still serve a trashed file this way if the
-account has access.</p>
+when the item is in the trash. Drive can still serve a trashed file
+opened by ID if the account has access. When the type is unknown,
+<code class="docutils literal notranslate"><span class="pre">open()</span></code> requests the content directly. If Drive returns
+<code class="docutils literal notranslate"><span class="pre">fileNotDownloadable</span></code>, PyDrive2 looks up the type to select the export
+format or follow a file shortcut. Opening a known Doc by ID goes straight
+to its export.</p>
 </section>
 <section id="failed-requests">
 <h2>Failed requests<a class="headerlink" href="#failed-requests" title="Link to this heading">¶</a></h2>
@@ -432,13 +481,13 @@ read raises <code class="docutils literal notranslate"><span class="pre">OSError
 failures after retries are exhausted, including Requests download timeouts.</p>
 <p>Drive sends no version with a download, so a resumed read cannot tell that
 the file was overwritten with one of the same size. As rclone does,
-<code class="docutils literal notranslate"><span class="pre">fs.get_file()</span></code> checks every download instead: it compares the size and
-MD5 of the bytes it wrote with the ones the path lookup returned, without
-another request. If they differ, <code class="docutils literal notranslate"><span class="pre">get_file()</span></code> raises <code class="docutils literal notranslate"><span class="pre">OSError</span></code> with
-<code class="docutils literal notranslate"><span class="pre">errno.EIO</span></code>. It does not download the file again. A Google Workspace file has
-no checksum. For a bare file ID, the metadata lookup checks the type and
-trash status and omits the size and checksum. Neither download is verified. A file read with <code class="docutils literal notranslate"><span class="pre">open()</span></code> is
-not checked either, as in <code class="docutils literal notranslate"><span class="pre">rclone</span> <span class="pre">mount</span></code>.</p>
+<code class="docutils literal notranslate"><span class="pre">fs.get_file()</span></code> compares the size and MD5 of a stored file with the
+values from its listing before publishing the local copy. A recursive
+download uses those same fields from its tree or glob listing. A mismatch
+raises <code class="docutils literal notranslate"><span class="pre">OSError</span></code> with <code class="docutils literal notranslate"><span class="pre">errno.EIO</span></code> and preserves the previous local file.
+Workspace exports, shortcut targets and bare file IDs have no stored-byte
+checksum in the source listing. Files read with <code class="docutils literal notranslate"><span class="pre">open()</span></code> stream directly
+to the caller.</p>
 <p><code class="docutils literal notranslate"><span class="pre">get_file()</span></code> writes to a temporary file on the destination filesystem.
 After the file closes and any available integrity checks pass, it
 atomically replaces the destination name. If the download fails, the old
@@ -663,6 +712,7 @@ about and manipulating files, refer to fsspec docs on
 <li><a class="reference internal" href="#one-root-per-filesystem">One root per filesystem</a></li>
 <li><a class="reference internal" href="#writing-files">Writing files</a></li>
 <li><a class="reference internal" href="#listings">Listings</a></li>
+<li><a class="reference internal" href="#google-files-and-shortcuts">Google files and shortcuts</a></li>
 <li><a class="reference internal" href="#directory-cache">Directory cache</a></li>
 <li><a class="reference internal" href="#trashed-items">Trashed items</a></li>
 <li><a class="reference internal" href="#failed-requests">Failed requests</a></li>
@@ -684,7 +734,7 @@ about and manipulating files, refer to fsspec docs on
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=40cfe090"></script>
+</div><script src="../_static/documentation_options.js?v=7fef9c74"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>

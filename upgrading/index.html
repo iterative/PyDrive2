@@ -341,11 +341,26 @@ intact. See <a class="reference internal" href="../fsspec/"><span class="doc">fs
 <code class="docutils literal notranslate"><span class="pre">FileNotDownloadableError</span></code> for folders, shortcuts and refused Workspace
 exports. Catch this <code class="docutils literal notranslate"><span class="pre">RuntimeError</span></code> subclass explicitly if your code
 previously caught only <code class="docutils literal notranslate"><span class="pre">ApiRequestError</span></code> or <code class="docutils literal notranslate"><span class="pre">OSError</span></code>.</p>
-<p>The same change applies to filesystem reads with <code class="docutils literal notranslate"><span class="pre">open()</span></code>, <code class="docutils literal notranslate"><span class="pre">cat_file()</span></code>,
-<code class="docutils literal notranslate"><span class="pre">cat()</span></code>, <code class="docutils literal notranslate"><span class="pre">get_file()</span></code> and <code class="docutils literal notranslate"><span class="pre">get()</span></code>. Opening a folder for reading, by
+<p>Filesystem reads can raise <code class="docutils literal notranslate"><span class="pre">FileNotDownloadableError</span></code> for unavailable
+shortcut targets, unsupported files and refused exports. Opening a folder for reading, by
 name or by ID, raises <code class="docutils literal notranslate"><span class="pre">IsADirectoryError</span></code>. Downloading a folder with
 <code class="docutils literal notranslate"><span class="pre">get_file()</span></code> still creates the corresponding local directory. To export
 a Google Sheet as CSV, use <code class="docutils literal notranslate"><span class="pre">GoogleDriveFile.GetContentString(mimetype=&quot;text/csv&quot;)</span></code>.</p>
+</section>
+<section id="google-files-in-the-filesystem">
+<h2>Google files in the filesystem<a class="headerlink" href="#google-files-in-the-filesystem" title="Link to this heading">¶</a></h2>
+<p>The <a class="reference internal" href="../fsspec/"><span class="doc">fsspec filesystem</span></a> exports Docs, Sheets, Slides and
+Drawings as <code class="docutils literal notranslate"><span class="pre">.docx</span></code>, <code class="docutils literal notranslate"><span class="pre">.xlsx</span></code>, <code class="docutils literal notranslate"><span class="pre">.pptx</span></code> and <code class="docutils literal notranslate"><span class="pre">.svg</span></code>, as Drive’s web
+app and rclone do. PyDrive2 1.x exported them as plain text, which Drive
+offers only for Docs and Slides. <code class="docutils literal notranslate"><span class="pre">get()</span></code> adds the extension to local
+names that it takes from Drive. A recursive <code class="docutils literal notranslate"><span class="pre">get()</span></code> follows shortcuts
+to files and folders. It skips Forms and shortcuts back to an ancestor
+with a warning. If Drive
+refuses an export, a recursive download copies the remaining files before
+raising. Use <code class="docutils literal notranslate"><span class="pre">on_error=&quot;ignore&quot;</span></code> for a warning-only result for those
+omissions. See <a class="reference internal" href="../fsspec/#fsspec-google-files"><span class="std std-ref">Google files and shortcuts</span></a>.</p>
+<p>To read a Doc’s text through the core API, call
+<code class="docutils literal notranslate"><span class="pre">GetContentString(mimetype=&quot;text/plain&quot;)</span></code> on the file.</p>
 </section>
 <section id="drive-api-fields-and-requests">
 <h2>Drive API fields and requests<a class="headerlink" href="#drive-api-fields-and-requests" title="Link to this heading">¶</a></h2>
@@ -505,6 +520,7 @@ other fsspec filesystems do. Pass <code class="docutils literal notranslate"><sp
 <li><a class="reference internal" href="#credentials">Credentials</a></li>
 <li><a class="reference internal" href="#filesystem-directories">Filesystem directories</a></li>
 <li><a class="reference internal" href="#content-download-errors">Content download errors</a></li>
+<li><a class="reference internal" href="#google-files-in-the-filesystem">Google files in the filesystem</a></li>
 <li><a class="reference internal" href="#drive-api-fields-and-requests">Drive API fields and requests</a></li>
 <li><a class="reference internal" href="#file-objects">File objects</a></li>
 <li><a class="reference internal" href="#removed-names">Removed names</a></li>
@@ -519,7 +535,7 @@ other fsspec filesystems do. Pass <code class="docutils literal notranslate"><sp
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=40cfe090"></script>
+</div><script src="../_static/documentation_options.js?v=7fef9c74"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>

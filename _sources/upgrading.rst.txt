@@ -124,11 +124,28 @@ Content download errors
 exports. Catch this ``RuntimeError`` subclass explicitly if your code
 previously caught only ``ApiRequestError`` or ``OSError``.
 
-The same change applies to filesystem reads with ``open()``, ``cat_file()``,
-``cat()``, ``get_file()`` and ``get()``. Opening a folder for reading, by
+Filesystem reads can raise ``FileNotDownloadableError`` for unavailable
+shortcut targets, unsupported files and refused exports. Opening a folder for reading, by
 name or by ID, raises ``IsADirectoryError``. Downloading a folder with
 ``get_file()`` still creates the corresponding local directory. To export
 a Google Sheet as CSV, use ``GoogleDriveFile.GetContentString(mimetype="text/csv")``.
+
+Google files in the filesystem
+------------------------------
+
+The :doc:`fsspec filesystem <fsspec>` exports Docs, Sheets, Slides and
+Drawings as ``.docx``, ``.xlsx``, ``.pptx`` and ``.svg``, as Drive's web
+app and rclone do. PyDrive2 1.x exported them as plain text, which Drive
+offers only for Docs and Slides. ``get()`` adds the extension to local
+names that it takes from Drive. A recursive ``get()`` follows shortcuts
+to files and folders. It skips Forms and shortcuts back to an ancestor
+with a warning. If Drive
+refuses an export, a recursive download copies the remaining files before
+raising. Use ``on_error="ignore"`` for a warning-only result for those
+omissions. See :ref:`fsspec-google-files`.
+
+To read a Doc's text through the core API, call
+``GetContentString(mimetype="text/plain")`` on the file.
 
 Drive API fields and requests
 -----------------------------
