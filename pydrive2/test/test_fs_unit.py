@@ -2907,10 +2907,11 @@ def sent(requests):
     ]
 
 
+@pytest.mark.parametrize("interrupt", ["invalidate", "ls"])
 @pytest.mark.parametrize("replace_sibling", [False, True])
 @pytest.mark.parametrize("operation", ["cp_file", "mv"])
 def test_write_after_an_overtaken_replacement_lookup_rechecks_a_stale_lower_id(
-    mock_drive, operation, replace_sibling
+    mock_drive, operation, replace_sibling, interrupt
 ):
     old = dict(TEXT_FILE, name="item", id="A", parents=["P"])
     other = dict(old, id="B", parents=["Q"])
@@ -2937,8 +2938,18 @@ def test_write_after_an_overtaken_replacement_lookup_rechecks_a_stale_lower_id(
 
     def invalidate_during_lookup(request):
         if "name='item'" in query(request).get("q", [""])[0]:
-            fs.invalidate_cache("root/unrelated")
-            drive.auth.thread_local.http.on_request = None
+            threads = drive.auth.thread_local
+            original = threads.http
+            original.on_request = None
+            if interrupt == "invalidate":
+                fs.invalidate_cache("root/unrelated")
+            else:
+                reader, _ = mock_drive(listing())
+                threads.http = reader.auth.thread_local.http
+                try:
+                    fs.ls("root/dup")
+                finally:
+                    threads.http = original
 
     drive.auth.thread_local.http.on_request = invalidate_during_lookup
     getattr(fs, operation)("root/dup/source", destination)
@@ -5744,24 +5755,47 @@ def test_write_after_upload_overlaps_rename_rechecks_the_lower_id(mock_drive):
     assert sent(requests[before:]) == [("GET", "files"), ("PATCH", "A")]
 
 
+def test_copy_beside_a_cached_folder_rechecks_the_previous_file(mock_drive):
+    old = dict(WRITTEN_FILE, id="A", parents=["D"])
+    copied = dict(old, id="C")
+    directory = folder("item", "Z")
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        listing(old),
+        listing(directory),
+        listing(dict(old, name="source", id="S")),
+        response(copied),
+        listing(directory, copied),
+        response(copied),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/dir/item")
+    fs.ls("root/dir")
+    fs.cp_file("root/dir/source", "root/dir/item")
+    before = len(requests)
+    fs.pipe_file("root/dir/item", b"update")
+    assert sent(requests[before:]) == [("GET", "files"), ("PATCH", "C")]
+
+
 @pytest.mark.parametrize("read_first", [False, True])
+@pytest.mark.parametrize("old_ids", [(), ("B",), ("B", "C")])
 def test_write_after_rename_with_hidden_parent_rechecks_the_surviving_id(
     mock_drive,
     read_first,
+    old_ids,
 ):
     source = dict(WRITTEN_FILE, name="source", id="A")
-    old = dict(WRITTEN_FILE, id="B", parents=["P"])
-    other = dict(old, id="C")
+    old = [dict(WRITTEN_FILE, id=i, parents=["P"]) for i in old_ids]
     moved = dict(source, name="item")
     placed = dict(moved, parents=["Q"])
     drive, requests = mock_drive(
         listing(folder("dup", "P"), folder("dup", "Q")),
-        listing(old, other),
+        listing(*old),
         listing(source),
         response(moved),
-        response(dict(old, trashed=True)),
-        *([listing(moved, other)] if read_first else []),
-        listing(placed, other),
+        *([response(dict(old[0], trashed=True))] if old else []),
+        *([listing(moved, *old[1:])] if read_first else []),
+        listing(placed, *old[1:]),
         response(placed),
     )
     fs = filesystem(drive)

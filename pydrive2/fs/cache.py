@@ -536,16 +536,16 @@ class KnownFiles:
             )
 
     def add_replacement(
-        self, parent, path, file_id, mime_type, match, observed
+        self, parent, path, file_id, mime_type, parents, observed
     ):
         """Remember a replacement unless an overtaken lookup left a lower ID cached."""
         with self._dirs.lock:
-            if match.searched and observed != self.removal_state:
-                cached = self.get(match.searched, path.rpartition("/")[2])
+            if parents and observed != self.removal_state:
+                cached = self.get(parents, path.rpartition("/")[2])
                 if cached is not None and (
                     cached.needs_lookup or cached.id < file_id
                 ):
-                    self.require_lookup(match.searched, path)
+                    self.require_lookup(parents, path)
                     return
             self.add(parent, path, file_id, mime_type)
 

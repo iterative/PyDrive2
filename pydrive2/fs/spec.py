@@ -972,6 +972,14 @@ class GDriveFileSystem(AbstractFileSystem):
             known_files.found(path, match, resolver.generation, revision)
         return match, resolver.generation
 
+    def _lookup_replacement(self, path):
+        observed = self._dirs.known_files.removal_state
+        match, generation = self._lookup_path(path)
+        # A folder-cache hit or an overtaken listing did not refresh known files.
+        if not match.searched or generation != observed[0]:
+            return match, None
+        return match, observed
+
     def _canonical_id(self, folder_id):
         """Return the ID that Drive reports as the parent for a root alias."""
         if folder_id not in _ROOT_ALIASES:
@@ -1527,7 +1535,7 @@ class GDriveFileSystem(AbstractFileSystem):
             observed = self._dirs.known_files.removal_state
             if self._dirs.known_files.get(parents, name) is not None:
                 # Look again, so only a file still at the path is removed.
-                match, _ = self._lookup_path(base)
+                match, observed = self._lookup_replacement(base)
                 if not match.folders:
                     replaced = min(
                         match.files, key=attrgetter("id"), default=None
@@ -1550,7 +1558,7 @@ class GDriveFileSystem(AbstractFileSystem):
                     base,
                     item["id"],
                     item.get("mimeType"),
-                    match,
+                    parents,
                     observed,
                 )
 
@@ -1627,9 +1635,8 @@ class GDriveFileSystem(AbstractFileSystem):
         )
         if not known_directory:
             with self._moving_to(path2) as move:
-                observed = self._dirs.known_files.removal_state
-                match, _ = (
-                    self._lookup_path(target)
+                match, observed = (
+                    self._lookup_replacement(target)
                     if target
                     else (_PathMatch([]), None)
                 )
@@ -1655,8 +1662,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 return
             target_match = _PathMatch([])
             if file1_id not in match.folders:
-                observed = self._dirs.known_files.removal_state
-                target_match, _ = self._lookup_path(destination)
+                target_match, observed = self._lookup_replacement(destination)
                 if target_match.folders:
                     raise IsADirectoryError(
                         errno.EISDIR, os.strerror(errno.EISDIR), dst_path
@@ -1731,23 +1737,19 @@ class GDriveFileSystem(AbstractFileSystem):
                         ),
                         None,
                     )
-                if move.overlapping or (
-                    parent is None
-                    and self._dirs.known_files.get(match.searched, dst_name)
-                    is not None
-                ):
+                if move.overlapping or parent is None:
                     # Drive may have hidden the physical parent of a same-folder rename.
                     self._dirs.known_files.require_lookup(
                         [parent] if parent is not None else match.searched,
                         destination,
                     )
-                elif parent is not None:
+                else:
                     self._dirs.known_files.add_replacement(
                         parent,
                         destination,
                         file1_id,
                         moved.mime_type,
-                        target_match,
+                        target_match.searched,
                         observed,
                     )
 
