@@ -498,15 +498,19 @@ class DirectoryCache:
 
 
 class _CachedFile(NamedTuple):
-    id: str
+    id: str | None
     mime_type: str | None
     revision: int
 
 
 class KnownFile(NamedTuple):
-    id: str
+    id: str | None
     mime_type: str | None
     parent: str
+
+    @property
+    def needs_lookup(self):
+        return self.id is None
 
 
 class KnownFiles:
@@ -524,12 +528,33 @@ class KnownFiles:
         self._last_removal = 0
         self._files: OrderedDict[tuple[str, str], _CachedFile] = OrderedDict()
 
-    def add(self, parent, path, file_id, mime_type):
-        """Remember a file; it does not displace a lower ID, as reads pick."""
+    def add(self, parent, path, file_id: str, mime_type):
+        """Remember the lowest known file ID for a parent and name."""
         with self._dirs.lock:
             self._add(
                 (parent, path.rpartition("/")[2]), path, file_id, mime_type
             )
+
+    def add_replacement(
+        self, parent, path, file_id, mime_type, parents, observed
+    ):
+        """Remember a replacement unless an overtaken lookup left a lower ID cached."""
+        with self._dirs.lock:
+            if parents and observed != self.removal_state:
+                cached = self.get(parents, path.rpartition("/")[2])
+                if cached is not None and (
+                    cached.needs_lookup or cached.id < file_id
+                ):
+                    self.require_lookup(parents, path)
+                    return
+            self.add(parent, path, file_id, mime_type)
+
+    def require_lookup(self, parents, path):
+        """Check these parents again before writing to this path."""
+        name = path.rpartition("/")[2]
+        with self._dirs.lock:
+            for parent in parents:
+                self._add((parent, name), path, None, None)
 
     def found(self, path, match, generation, revision):
         """Publish a lookup unless a folder change or file removal overtook it."""
@@ -540,16 +565,17 @@ class KnownFiles:
                 or revision < self._last_removal
             ):
                 return
+            if any(item.parent is None for item in match.files):
+                # A placed sibling may have a higher ID than the hidden one.
+                self.require_lookup(match.searched, path)
+                return
             # Keep files learned since this lookup began.
             for parent in match.searched:
                 known = self._files.get((parent, name))
                 if known is not None and known.revision <= revision:
                     self._forget((parent, name))
             for item in match.files:
-                if item.parent is not None:
-                    self._add(
-                        (item.parent, name), path, item.id, item.mime_type
-                    )
+                self._add((item.parent, name), path, item.id, item.mime_type)
 
     def _add(self, key, path, file_id, mime_type):
         parent, name = key
@@ -560,7 +586,11 @@ class KnownFiles:
             self._unplaced[key] = path
         else:
             self._unplaced.pop(key, None)
-        if known is None or file_id < known.id:
+        if (
+            known is None
+            or file_id is None
+            or (known.id is not None and file_id < known.id)
+        ):
             self.revision += 1
             self._files[key] = _CachedFile(file_id, mime_type, self.revision)
         self._files.move_to_end(key)
@@ -607,7 +637,7 @@ class KnownFiles:
             self._forget(key)
 
     def get(self, parents, name):
-        """Return (ID, type, parent) of the lowest known ID, as reads pick."""
+        """Return (ID, type, parent). A missing ID requests a fresh lookup."""
         found: list[KnownFile] = []
         with self._dirs.lock:
             for parent in parents:
@@ -615,22 +645,44 @@ class KnownFiles:
                 if key in self._files:
                     self._files.move_to_end(key)
                     file_id, mime_type, _ = self._files[key]
+                    if file_id is None:
+                        return KnownFile(None, None, parent)
                     found.append(KnownFile(file_id, mime_type, parent))
         return min(found, default=None)
 
-    def discard_item(self, item):
-        self.discard(
+    @property
+    def removal_state(self):
+        """Identify the last invalidation and removal seen by a replacement."""
+        return self._dirs.generation, self._last_removal
+
+    def discard_item(self, item, *, observed=None):
+        return self.discard(
             item.parent,
             item.name,
+            file_id=item.id,
             aliases_of=item.id
             if item.ambiguous or item.parent is None
             else None,
+            observed=observed,
         )
 
-    def discard(self, parent, name, *, aliases_of=None):
-        """Forget the target even when its lookup is still in flight."""
+    def discard(
+        self, parent, name, *, file_id=None, aliases_of=None, observed=None
+    ):
+        """Forget a target and advance a current observation past our own removal."""
         with self._dirs.lock:
-            self._forget((parent, name))
+            current = observed is not None and observed == self.removal_state
+            key = (parent, name)
+            known = self._files.get(key)
+            if (
+                file_id is not None
+                and known is not None
+                and known.id != file_id
+            ):
+                # A later lookup learned a different file or requested a recheck.
+                current = False
+            else:
+                self._forget(key)
             if aliases_of is not None:
                 # An externally renamed file may still be cached under an old name.
                 for key in [
@@ -641,6 +693,7 @@ class KnownFiles:
                     self._forget(key)
             self.revision += 1
             self._last_removal = self.revision
+            return self.removal_state if current else None
 
     def clear(self):
         # DirectoryCache holds the lock and advances its generation.
