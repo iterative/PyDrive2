@@ -371,7 +371,7 @@ or remove it. After a move, the source is already at the destination.</p>
 </section>
 <section id="listings">
 <h2>Listings<a class="headerlink" href="#listings" title="Link to this heading">¶</a></h2>
-<p>The filesystem extra requires fsspec 2024.2.0 or newer. Use
+<p>The filesystem extra requires fsspec 2026.9.0 or newer. Use
 <code class="docutils literal notranslate"><span class="pre">find(path,</span> <span class="pre">detail=True)</span></code> to request metadata. The second positional
 argument specifies traversal depth. Directory names returned by <code class="docutils literal notranslate"><span class="pre">ls()</span></code>
 and <code class="docutils literal notranslate"><span class="pre">info()</span></code> end in a slash. <code class="docutils literal notranslate"><span class="pre">find(withdirs=True)</span></code> returns directory
@@ -400,6 +400,18 @@ named file and cached files below that path. Other known files can still
 be overwritten in one write. <code class="docutils literal notranslate"><span class="pre">invalidate_cache()</span></code> forgets them all.
 Both <code class="docutils literal notranslate"><span class="pre">ls()</span></code> and <code class="docutils literal notranslate"><span class="pre">find()</span></code> build their results in memory, so larger
 listings use more memory during the call.</p>
+<p>A recursive <code class="docutils literal notranslate"><span class="pre">get()</span></code> or <code class="docutils literal notranslate"><span class="pre">copy()</span></code> of one path, or a non-recursive one
+given one glob, downloads or copies each file by the Drive ID its listing
+returned, without looking the file up again. The temporary ID index grows
+with the number of listed paths and folders and is released when the call
+returns. If another client trashes a listed file or puts a new file at its
+path during a download, <code class="docutils literal notranslate"><span class="pre">get()</span></code> still reads the listed file, because
+Drive serves a trashed file by its ID. A listed file deleted for good makes
+<code class="docutils literal notranslate"><span class="pre">get()</span></code> raise <code class="docutils literal notranslate"><span class="pre">FileNotFoundError</span></code>. A recursive <code class="docutils literal notranslate"><span class="pre">copy()</span></code> skips it,
+because fsspec ignores missing files there unless <code class="docutils literal notranslate"><span class="pre">on_error=&quot;raise&quot;</span></code> is
+passed. If the listing cannot place an item, for example one with more than
+one parent folder, which older Drive files can have, the call looks each
+file up by its path instead.</p>
 </section>
 <section id="trashed-items">
 <h2>Trashed items<a class="headerlink" href="#trashed-items" title="Link to this heading">¶</a></h2>
@@ -640,7 +652,7 @@ about and manipulating files, refer to fsspec docs on
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=3430e39b"></script>
+</div><script src="../_static/documentation_options.js?v=c06c9cf0"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>

@@ -239,7 +239,8 @@
           <section id="upgrade-to-pydrive2-2-0">
 <h1>Upgrade to PyDrive2 2.0<a class="headerlink" href="#upgrade-to-pydrive2-2-0" title="Link to this heading">¶</a></h1>
 <p>PyDrive2 2.0 requires Python 3.11 or newer, authenticates with google-auth,
-and uses Google Drive API v3. Drive file and folder IDs remain valid.</p>
+and uses Google Drive API v3. Drive file and folder IDs remain valid.
+The optional filesystem backend requires fsspec 2026.9.0 or newer.</p>
 <p>PyDrive2 no longer installs <code class="docutils literal notranslate"><span class="pre">appdirs</span></code>, <code class="docutils literal notranslate"><span class="pre">funcy</span></code> or <code class="docutils literal notranslate"><span class="pre">tqdm</span></code>. If your
 project imports one of them, add it to your own dependencies.</p>
 <section id="credentials">
@@ -508,7 +509,7 @@ other fsspec filesystems do. Pass <code class="docutils literal notranslate"><sp
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=3430e39b"></script>
+</div><script src="../_static/documentation_options.js?v=c06c9cf0"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>
