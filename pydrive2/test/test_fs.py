@@ -1,10 +1,12 @@
 import errno
+import gzip
 import hashlib
 import json
 import os
 import posixpath
 import secrets
 import time
+import tracemalloc
 import uuid
 from concurrent import futures
 from io import BytesIO, StringIO
@@ -12,7 +14,9 @@ from urllib.parse import parse_qsl, urlsplit
 
 import fsspec
 import pytest
+from google.auth.transport.requests import AuthorizedSession
 from googleapiclient.http import HttpRequest
+from urllib3.exceptions import ProtocolError
 
 from pydrive2.auth import GoogleAuth
 from pydrive2.drive import GoogleDrive
@@ -1714,6 +1718,330 @@ def test_folder_id_root_trashed_by_another_client_is_missing_with_or_without_cac
     assert_missing(new, root)
 
 
+@pytest.fixture
+def downloads(service_auth, monkeypatch):
+    """The range asked for and the bytes received in each download."""
+    http = service_auth.Get_Http_Object()
+    send = http.request
+    seen = []
+
+    def request(uri, method="GET", body=None, headers=None, **kwargs):
+        response, content = send(
+            uri, method, body=body, headers=headers, **kwargs
+        )
+        if 200 <= response.status < 300 and "alt=media" in uri:
+            asked = {k.lower(): v for k, v in (headers or {}).items()}
+            seen.append((asked.get("range"), len(content)))
+        return response, content
+
+    monkeypatch.setattr(http, "request", request)
+    monkeypatch.setattr(service_auth.thread_local, "http", http, raising=False)
+    return seen
+
+
+@pytest.fixture(scope="module")
+def two_mib_file(fs_factory, base_remote_dir):
+    """A file that the read tests share and do not change."""
+    data = os.urandom(2 * 1024 * 1024)
+    path = f"{base_remote_dir}/{uuid.uuid4().hex}.bin"
+    fs_factory()[0].pipe_file(path, data)
+    return path, data
+
+
+def test_head_downloads_only_the_bytes_asked_for(fs, two_mib_file, downloads):
+    path, data = two_mib_file
+    assert fs.head(path, 10) == data[:10]
+    assert downloads == [("bytes=0-9", 10)]
+
+
+def test_tail_downloads_only_the_bytes_asked_for(fs, two_mib_file, downloads):
+    path, data = two_mib_file
+    assert fs.tail(path, 10) == data[-10:]
+    assert downloads == [("bytes=2097142-2097151", 10)]
+
+
+@pytest.mark.parametrize("size", [0, -5])
+def test_tail_of_no_bytes_downloads_nothing(fs, two_mib_file, downloads, size):
+    path, _ = two_mib_file
+    assert fs.tail(path, size) == b""
+    assert downloads == []
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        (5, 15),
+        (-10, -5),
+        (5, -5),
+        (-10, 2 * 1024 * 1024 - 5),
+        (2 * 1024 * 1024 - 3, None),
+        (3 * 1024 * 1024, None),
+    ],
+    ids=[
+        "middle",
+        "from-the-end",
+        "start-to-before-the-end",
+        "end-to-a-position",
+        "to-the-end",
+        "past-the-end",
+    ],
+)
+def test_cat_file_of_a_range_returns_those_bytes(fs, two_mib_file, start, end):
+    path, data = two_mib_file
+    assert fs.cat_file(path, start, end) == data[start:end]
+
+
+def test_head_of_an_empty_file_is_empty(fs, remote_dir):
+    fs.pipe_file(remote_dir + "/empty", b"")
+    assert fs.head(remote_dir + "/empty") == b""
+
+
+def test_cat_file_of_a_range_of_a_compressed_file_returns_uncompressed_bytes(
+    fs, remote_dir
+):
+    path = remote_dir + "/data.gz"
+    fs.pipe_file(path, gzip.compress(b"abcdefghij"))
+    assert fs.cat_file(path, end=5, compression="gzip") == b"abcde"
+
+
+# Drive gives a Google Doc a size that is not the length of its export.
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [(0, 5), (-3, -1), (-3, None), (-3, 10)],
+    ids=["head", "before-the-end", "tail", "end-to-a-position"],
+)
+def test_cat_file_of_a_range_of_a_google_doc_slices_its_export(
+    fs, workspace_files, start, end
+):
+    path = "root/" + workspace_files
+    assert fs.cat_file(path, start, end) == fs.cat_file(path)[start:end]
+
+
+@pytest.mark.parametrize(
+    ("start", "end"), [(0, 5), (-10, -5)], ids=["from-start", "from-end"]
+)
+def test_cat_file_of_a_range_of_a_folder_raises_is_a_directory_error(
+    fs, remote_dir, start, end
+):
+    fs.makedirs(remote_dir + "/dir")
+    with pytest.raises(IsADirectoryError):
+        fs.cat_file(remote_dir + "/dir", start, end)
+
+
+def test_head_of_a_folder_opened_by_its_id_raises_is_a_directory_error(
+    service_auth, fs_factory
+):
+    _, base = fs_factory()
+    with pytest.raises(IsADirectoryError):
+        GDriveFileSystem(base["id"], service_auth).head(base["id"])
+
+
+def test_head_of_a_deleted_file_id_raises_file_not_found_error(
+    service_auth, fs_factory
+):
+    _, base = fs_factory()
+    file = GoogleDrive(service_auth).CreateFile(
+        {"name": uuid.uuid4().hex, "parents": [base["id"]]}
+    )
+    file.SetContentString("data")
+    pydrive_retry(file.Upload)
+    pydrive_retry(file.Delete)
+    with pytest.raises(FileNotFoundError):
+        GDriveFileSystem(file["id"], service_auth).head(file["id"], 1)
+
+
+class CutBody:
+    """A response body whose connection drops after some bytes."""
+
+    def __init__(self, raw, size):
+        self.raw = raw
+        self.left = size
+
+    def stream(self, amt, decode_content=None):
+        while self.left and (data := self.raw.read(min(amt, self.left))):
+            self.left -= len(data)
+            yield data
+        raise ProtocolError("Connection broken: the test cut it")
+
+    def __getattr__(self, name):
+        return getattr(self.raw, name)
+
+
+@pytest.fixture
+def streamed(service_auth, monkeypatch):
+    """Record the ranges of successful streamed Drive responses.
+
+    With cut_after, the first body breaks off after that many bytes, and
+    before_resume runs before the second request is sent.
+    """
+
+    sessions = []
+
+    def install(cut_after=None, before_resume=None):
+        session = AuthorizedSession(service_auth.credentials)
+        sessions.append(session)
+        adapter = session.get_adapter("https://")
+        send = adapter.send
+        ranges = []
+
+        def record(request, **kwargs):
+            nonlocal before_resume
+            media = "alt=media" in request.url
+            if media and len(ranges) == 1 and before_resume is not None:
+                before_resume()
+                before_resume = None
+            response = send(request, **kwargs)
+            if media and 200 <= response.status_code < 300:
+                if cut_after is not None and not ranges:
+                    response.raw = CutBody(response.raw, cut_after)
+                ranges.append(request.headers.get("range"))
+            return response
+
+        monkeypatch.setattr(adapter, "send", record)
+        monkeypatch.setattr(
+            service_auth.thread_local, "session", session, raising=False
+        )
+        return ranges
+
+    yield install
+    for session in sessions:
+        session.close()
+
+
+@pytest.mark.parametrize(
+    "block_size",
+    [None, "default", 512 * 1024],
+    ids=["none", "default", "512KiB"],
+)
+def test_reads_after_open_stream_the_file_in_one_request(
+    fs, two_mib_file, streamed, block_size
+):
+    path, data = two_mib_file
+    ranges = streamed()
+    with fs.open(path, "rb", block_size=block_size) as stream:
+        pieces = iter(lambda: stream.read(100 * 1024), b"")
+        assert b"".join(pieces) == data
+    assert ranges == [None]
+
+
+def test_read_after_a_dropped_connection_resumes_at_the_next_byte(
+    fs, two_mib_file, streamed
+):
+    path, data = two_mib_file
+    ranges = streamed(cut_after=300 * 1024)
+    with fs.open(path, "rb", block_size=256 * 1024) as stream:
+        assert stream.read() == data
+    assert ranges == [None, f"bytes={300 * 1024}-"]
+
+
+def test_get_file_after_a_dropped_connection_resumes_and_matches_the_md5(
+    fs, two_mib_file, streamed, tmp_path
+):
+    path, data = two_mib_file
+    ranges = streamed(cut_after=300 * 1024)
+    fs.get_file(path, tmp_path / "copy", block_size=256 * 1024)
+    assert (tmp_path / "copy").read_bytes() == data
+    assert ranges == [None, f"bytes={300 * 1024}-"]
+
+
+@pytest.mark.parametrize(
+    "new_size", [1024 * 1024, 1024 * 1024 + 1], ids=["same-size", "new-size"]
+)
+def test_get_file_keeps_previous_local_copy_if_drive_changes_during_resume(
+    service_auth, fs_factory, base_remote_dir, streamed, tmp_path, new_size
+):
+    fs, base = fs_factory()
+    file = GoogleDrive(service_auth).CreateFile(
+        {"name": uuid.uuid4().hex, "parents": [base["id"]]}
+    )
+    file.content = BytesIO(os.urandom(1024 * 1024))
+    pydrive_retry(file.Upload)
+
+    def overwrite():
+        file.content = BytesIO(os.urandom(new_size))
+        pydrive_retry(file.Upload)
+
+    ranges = streamed(cut_after=300 * 1024, before_resume=overwrite)
+    target = tmp_path / "copy"
+    target.write_bytes(b"previous local copy")
+    with pytest.raises(OSError, match="changed") as error:
+        fs.get_file(
+            f"{base_remote_dir}/{file['name']}", target, block_size=256 * 1024
+        )
+    assert error.value.errno == errno.EIO
+    assert ranges == [None, f"bytes={300 * 1024}-"]
+    assert target.read_bytes() == b"previous local copy"
+    assert list(tmp_path.iterdir()) == [target]
+
+
+def test_get_file_of_a_google_doc_writes_its_export_unchecked(
+    fs, workspace_files, tmp_path
+):
+    path = "root/" + workspace_files
+    fs.get_file(path, tmp_path / "doc")
+    assert (tmp_path / "doc").read_bytes() == fs.cat_file(path)
+
+
+def traced_peak(call):
+    """The most Python memory, in bytes, that the call held at once."""
+    tracemalloc.start()
+    try:
+        call()
+        return tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+
+def test_get_file_of_2_mib_after_1_byte_holds_under_512_kib_more(
+    fs, two_mib_file, streamed, remote_dir, tmp_path
+):
+    path, data = two_mib_file
+    fs.pipe_file(remote_dir + "/byte", b"x")
+    ranges = streamed()
+    small = traced_peak(
+        lambda: fs.get_file(
+            remote_dir + "/byte", tmp_path / "byte", block_size=64 * 1024
+        )
+    )
+    large = traced_peak(
+        lambda: fs.get_file(path, tmp_path / "copy", block_size=64 * 1024)
+    )
+    assert (tmp_path / "copy").read_bytes() == data
+    assert ranges == [None, None]
+    # The Google client builds about 1 MiB of method docs for any download.
+    assert large - small < 512 * 1024, (small, large)
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "first", "last"),
+    [
+        (0, -10, 0, 2 * 1024 * 1024 - 11),
+        (-10, -5, 2 * 1024 * 1024 - 10, 2 * 1024 * 1024 - 6),
+    ],
+    ids=["start-to-before-the-end", "from-the-end"],
+)
+def test_cat_file_of_a_range_to_before_the_end_downloads_only_its_bytes(
+    fs, two_mib_file, downloads, start, end, first, last
+):
+    path, data = two_mib_file
+    assert fs.cat_file(path, start, end) == data[start:end]
+    assert downloads == [(f"bytes={first}-{last}", last - first + 1)]
+
+
+def test_cat_file_to_before_the_end_after_opening_a_file_id_reads_to_the_end(
+    service_auth, fs_factory, downloads
+):
+    _, base = fs_factory()
+    file = GoogleDrive(service_auth).CreateFile(
+        {"name": uuid.uuid4().hex, "parents": [base["id"]]}
+    )
+    file.SetContentString("0123456789abcdef")
+    pydrive_retry(file.Upload)
+    fs = GDriveFileSystem(file["id"], service_auth)
+    assert fs.cat_file(file["id"], 2, -3) == b"23456789abc"
+    assert downloads == [("bytes=2-", 14)]
+
+
 @pytest.fixture(scope="module")
 def big_listing_id(service_auth):
     """The permanent big-listing folder's ID, once its marker is checked."""
@@ -1871,6 +2199,16 @@ def answered_requests(service_auth, monkeypatch):
 
     monkeypatch.setattr(http, "request", request)
     monkeypatch.setattr(service_auth.thread_local, "http", http, raising=False)
+    session = service_auth._download_session()
+    send_stream = session.send
+
+    def send_download(request, **kwargs):
+        response = send_stream(request, **kwargs)
+        if response.status_code < 400:
+            answered.append((request.method, request.url))
+        return response
+
+    monkeypatch.setattr(session, "send", send_download)
     return answered
 
 

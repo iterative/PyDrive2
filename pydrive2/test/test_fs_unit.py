@@ -1,32 +1,49 @@
 import errno
 import gc
+import hashlib
 import io
+import ipaddress
 import json
 import logging
 import multiprocessing
+import os
 import posixpath
 import re
+import shutil
 import ssl
+import stat
 import sys
 import tempfile
 import time
 import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from http.client import IncompleteRead
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import pairwise
 from pathlib import PurePosixPath
-from threading import Event
+from threading import Event, Thread
 from urllib.parse import urlsplit
 
+import certifi
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 from fsspec.callbacks import Callback
 from fsspec.spec import AbstractFileSystem
+from google.auth.exceptions import RefreshError as GoogleRefreshError
 from google.auth.exceptions import TransportError
 from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials
-from googleapiclient.http import DEFAULT_CHUNK_SIZE
 from httplib2 import Response, ServerNotFoundError
+from requests import get as request_get
+from requests.exceptions import ChunkedEncodingError, ReadTimeout
+from requests.exceptions import ConnectionError as RequestsConnectionError
+from requests.exceptions import SSLError as RequestsSSLError
 
+from pydrive2.auth import GoogleAuth, RefreshError
 from pydrive2.files import (
     SHORTCUT_MIME_TYPE,
     ApiRequestError,
@@ -3647,9 +3664,11 @@ def test_newer_listing_determines_which_id_a_warm_read_uses(
 
         worker, _ = mock_drive(listing(*items), media, on_request=hold_lookup)
         http = worker.auth.thread_local.http
+        session = worker.auth.thread_local.session
 
         def read():
             drive.auth.thread_local.http = http
+            drive.auth.thread_local.session = session
             with fs.open(path, "rb") as stream:
                 return stream.read()
 
@@ -4101,15 +4120,12 @@ def test_info_and_listing_request_only_required_fields(mock_drive):
     ("media", "expected"),
     [
         (
-            [
-                ({"status": "206", "content-range": "bytes 0-1/3"}, b"xy"),
-                ({"status": "206", "content-range": "bytes 2-2/3"}, b"z"),
-            ],
+            [({"status": "200", "content-length": "3"}, b"xyz")],
             [(3, 0), (3, 2), (3, 3)],
         ),
-        ([({"status": "200"}, b"xyz")], [(None, 3)]),
+        ([({"status": "200"}, b"xyz")], [(None, 2), (None, 3)]),
     ],
-    ids=["two-chunks", "unknown-total"],
+    ids=["known-total", "unknown-total"],
 )
 def test_download_progress_uses_media_responses(
     mock_drive, tmp_path, media, expected
@@ -4515,6 +4531,35 @@ def test_recursive_copy_after_a_listed_destination_file_became_a_folder_copies_i
     assert (posts[1][1]["name"], posts[1][1]["parents"]) == ("out", ["new-1"])
 
 
+@pytest.mark.parametrize(
+    "source,recursive", [("root/dir", True), ("root/dir/*.txt", False)]
+)
+def test_listed_download_verifies_the_checksum_before_replacing_a_file(
+    mock_drive,
+    tmp_path,
+    source,
+    recursive,
+):
+    file = dict(
+        TEXT_FILE, size="4", md5Checksum=hashlib.md5(b"good").hexdigest()
+    )
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")), listing(file), DOWNLOAD
+    )
+    out = tmp_path / "out"
+    out.mkdir()
+    # A literal directory copied into an existing directory retains its basename.
+    dest = out / "dir" / "a.txt" if recursive else out / "a.txt"
+    dest.parent.mkdir(exist_ok=True)
+    dest.write_bytes(b"previous")
+    with pytest.raises(OSError, match="corrupted") as caught:
+        filesystem(drive).get(source, str(out), recursive=recursive)
+    assert caught.value.errno == errno.EIO
+    assert dest.read_bytes() == b"previous"
+    assert "md5Checksum" in query(requests[1])["fields"][0]
+    assert urlsplit(requests[-1][0]).path.endswith("/files/A")
+
+
 def test_copy_of_a_glob_to_a_tuple_of_paths_copies_the_match(mock_drive):
     drive, requests = mock_drive(
         listing(folder("source", "S")),
@@ -4529,10 +4574,11 @@ def test_copy_of_a_glob_to_a_tuple_of_paths_copies_the_match(mock_drive):
 
 
 @pytest.mark.parametrize("operation", ["copy", "get"])
-def test_transfer_glob_requests_only_names_and_types(
+def test_transfer_glob_requests_integrity_fields_only_for_downloads(
     mock_drive, tmp_path, operation
 ):
-    file = dict(TEXT_FILE, size="4", md5Checksum="checksum")
+    digest = hashlib.md5(b"data").hexdigest()
+    file = dict(TEXT_FILE, size="4", md5Checksum=digest)
     candidates = listing(dict(file, name="other.csv", id="B"), file)
     drive, requests = mock_drive(
         candidates,
@@ -4550,13 +4596,14 @@ def test_transfer_glob_requests_only_names_and_types(
 
     fields = query(requests[0])["fields"][0]
     assert "mimeType" in fields
-    assert "size" not in fields and "md5Checksum" not in fields
+    assert ("size" in fields) == (operation == "get")
+    assert ("md5Checksum" in fields) == (operation == "get")
     assert fs.glob("root/*.txt", detail=True) == {
         "root/a.txt": {
             "name": "root/a.txt",
             "type": "file",
             "size": 4,
-            "checksum": "checksum",
+            "checksum": digest,
         }
     }
     fields = query(requests[-1])["fields"][0]
@@ -4914,8 +4961,18 @@ def test_concurrent_recursive_gets_keep_separate_listed_ids(
 ):
     first_ready = Event()
     second_listed = Event()
-    file_a = dict(TEXT_FILE, id="FIRST")
-    file_b = dict(TEXT_FILE, id="SECOND")
+    file_a = dict(
+        TEXT_FILE,
+        id="FIRST",
+        size="5",
+        md5Checksum=hashlib.md5(b"first").hexdigest(),
+    )
+    file_b = dict(
+        TEXT_FILE,
+        id="SECOND",
+        size="6",
+        md5Checksum=hashlib.md5(b"second").hexdigest(),
+    )
 
     class BlockingDownload(Callback):
         def __init__(self, signal, wait):
@@ -4935,6 +4992,8 @@ def test_concurrent_recursive_gets_keep_separate_listed_ids(
     second_drive, second_requests = mock_drive(({"status": "200"}, b"second"))
     first_http = first_drive.auth.thread_local.http
     second_http = second_drive.auth.thread_local.http
+    first_session = first_drive.auth.thread_local.session
+    second_session = second_drive.auth.thread_local.session
     drive, _ = mock_drive()
     fs = filesystem(drive)
     lists = iter([[file_a], [file_b]])
@@ -4951,6 +5010,7 @@ def test_concurrent_recursive_gets_keep_separate_listed_ids(
 
     def run_first():
         drive.auth.thread_local.http = first_http
+        drive.auth.thread_local.session = first_session
         fs.get(
             "root/source",
             str(tmp_path / "first"),
@@ -4960,6 +5020,7 @@ def test_concurrent_recursive_gets_keep_separate_listed_ids(
 
     def run_second():
         drive.auth.thread_local.http = second_http
+        drive.auth.thread_local.session = second_session
         assert first_ready.wait(timeout=5)
         fs.get(
             "root/source",
@@ -5170,24 +5231,26 @@ def test_readinto_releases_destination_on_download_error():
         assert str(error.value) == "download failed"
 
 
-def test_open_uses_requested_download_block_size(mock_drive):
+def test_read_after_open_with_a_block_size_returns_one_block_of_one_response(
+    mock_drive,
+):
     drive, requests = mock_drive(
-        ({"status": "206", "content-range": "bytes 0-1/3"}, b"xy"),
-        ({"status": "206", "content-range": "bytes 2-2/3"}, b"z"),
+        ({"status": "200", "content-length": "3"}, b"xyz")
     )
     with filesystem(drive, "FileID").open("FileID", block_size=2) as stream:
-        assert stream.read() == b"xyz"
-    assert [r[3]["range"] for r in requests] == ["bytes=0-1", "bytes=2-3"]
+        assert stream.read(5) == b"xy"
+        assert stream.read() == b"z"
+    assert len(requests) == 1
+    assert "range" not in requests[0][3]
 
 
-@pytest.mark.parametrize("block_size", [None, "default"])
-def test_open_uses_default_download_block_size(mock_drive, block_size):
-    drive, requests = mock_drive(({"status": "200"}, b"data"))
-    fs = filesystem(drive, "FileID")
-    with fs.open("FileID", block_size=block_size) as stream:
-        assert stream.read() == b"data"
-    (request,) = requests
-    assert request[3]["range"] == f"bytes=0-{DEFAULT_CHUNK_SIZE - 1}"
+def test_close_after_a_partial_read_releases_the_response(mock_drive):
+    drive, _ = mock_drive(({"status": "200", "content-length": "3"}, b"xyz"))
+    adapter = drive.auth.thread_local.session.get_adapter("https://")
+    with filesystem(drive, "FileID").open("FileID", block_size=1) as stream:
+        assert stream.read(1) == b"x"
+        assert not adapter.bodies[0].closed
+    assert adapter.bodies[0].closed
 
 
 @pytest.mark.parametrize("mode", ["wb", "wt"])
@@ -5822,6 +5885,12 @@ def test_ls_of_a_missing_path_raises_not_found(mock_drive):
         filesystem(drive).ls("root/missing")
 
 
+def note_of(content):
+    """A listing of the note with the size and MD5 of these bytes."""
+    md5 = hashlib.md5(content).hexdigest()
+    return listing(dict(NOTE, size=str(len(content)), md5Checksum=md5))
+
+
 def fail_requests(numbers, failure):
     attempts = []
 
@@ -5863,10 +5932,198 @@ def test_get_file_repeats_a_read_that_timed_out(
     attempts, on_request = fail_requests(
         {timed_out}, TimeoutError("The read operation timed out")
     )
-    drive, _ = mock_drive(listing(NOTE), DOWNLOAD, on_request=on_request)
+    drive, _ = mock_drive(note_of(b"data"), DOWNLOAD, on_request=on_request)
     filesystem(drive).get_file("root/note", tmp_path / "note")
     assert (tmp_path / "note").read_bytes() == b"data"
     assert len(attempts) == 3
+
+
+CA_BUNDLE_VARIABLES = [
+    "HTTPLIB2_CA_CERTS",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+]
+
+
+@pytest.fixture
+def ca_environment(monkeypatch):
+    for name in CA_BUNDLE_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    return monkeypatch
+
+
+def pydrive2_session(drive):
+    """Answer downloads in the session PyDrive2 builds, not the fixture's."""
+    adapter = drive.auth.thread_local.session.get_adapter("https://")
+    del drive.auth.thread_local.session
+    drive.auth._download_session().mount("https://", adapter)
+    return adapter
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        ["HTTPLIB2_CA_CERTS"],
+        ["REQUESTS_CA_BUNDLE"],
+        ["CURL_CA_BUNDLE"],
+        ["HTTPLIB2_CA_CERTS", "REQUESTS_CA_BUNDLE"],
+        ["REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"],
+    ],
+    ids="+".join,
+)
+def test_get_file_after_setting_ca_bundles_checks_both_libraries_with_the_first(
+    mock_drive, ca_environment, tmp_path, names
+):
+    for name in names:
+        shutil.copyfile(certifi.where(), tmp_path / f"{name}.pem")
+        ca_environment.setenv(name, str(tmp_path / f"{name}.pem"))
+    first = str(tmp_path / f"{names[0]}.pem")
+    drive, _ = mock_drive(note_of(b"data"), DOWNLOAD)
+    adapter = pydrive2_session(drive)
+    filesystem(drive).get_file("root/note", tmp_path / "note")
+    assert drive.auth.Get_Http_Object().http.ca_certs == first
+    assert adapter.verified == [first]
+
+
+def test_get_file_after_setting_a_ca_directory_checks_only_requests_with_it(
+    mock_drive, ca_environment, tmp_path
+):
+    ca_environment.setenv("REQUESTS_CA_BUNDLE", str(tmp_path))
+    drive, _ = mock_drive(note_of(b"data"), DOWNLOAD)
+    adapter = pydrive2_session(drive)
+    filesystem(drive).get_file("root/note", tmp_path / "note")
+    assert drive.auth.Get_Http_Object().http.ca_certs is None
+    assert adapter.verified == [str(tmp_path)]
+
+
+class TokenHandler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers["content-length"]))
+        self.answer(b'{"access_token": "fresh", "expires_in": 3600}')
+
+    def do_GET(self):
+        self.answer(b"data")
+
+    def answer(self, body):
+        self.send_response(200)
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def tls_server(tmp_path):
+    """An HTTPS server on 127.0.0.1 and a PEM file with its certificate."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
+    now = datetime.now(UTC)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=5))
+        .not_valid_after(now + timedelta(hours=1))
+        .add_extension(
+            x509.SubjectAlternativeName(
+                [x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]
+            ),
+            critical=False,
+        )
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), True)
+        .add_extension(
+            x509.SubjectKeyIdentifier.from_public_key(key.public_key()), False
+        )
+        .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_public_key(
+                key.public_key()
+            ),
+            False,
+        )
+        .sign(key, hashes.SHA256())
+    )
+    pem = tmp_path / "server.pem"
+    pem.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+    key_file = tmp_path / "server.key"
+    key_file.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(pem, key_file)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), TokenHandler)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    Thread(target=server.serve_forever, daemon=True).start()
+    yield f"https://127.0.0.1:{server.server_port}", str(pem)
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.mark.parametrize("timeout", [7, None])
+def test_download_session_refresh_uses_http_timeout_and_wraps_errors(
+    mocker, timeout
+):
+    auth = GoogleAuth(settings_file=None, http_timeout=timeout)
+    auth.credentials = Credentials("token")
+    session = auth._download_session()
+
+    def refresh(request, method, url, headers):
+        request(url="https://example.invalid/token", method="POST")
+
+    mocker.patch.object(
+        auth.credentials, "before_request", side_effect=refresh
+    )
+    send = mocker.patch(
+        "requests.Session.request",
+        side_effect=GoogleRefreshError(
+            "raw token response",
+            {"error": "invalid_grant", "access_token": "secret"},
+        ),
+    )
+    with pytest.raises(RefreshError, match="invalid_grant") as caught:
+        session.get("https://example.invalid/file", timeout=timeout)
+    assert "secret" not in str(caught.value)
+    assert send.call_args.kwargs["timeout"] == timeout
+    session.close()
+
+
+def test_download_session_after_setting_a_ca_bundle_keeps_refresh_retries(
+    ca_environment, tmp_path
+):
+    shutil.copyfile(certifi.where(), tmp_path / "bundle.pem")
+    ca_environment.setenv("REQUESTS_CA_BUNDLE", str(tmp_path / "bundle.pem"))
+    auth = GoogleAuth(settings_file=None)
+    auth.credentials = Credentials("token")
+    refresh = auth._download_session()._auth_request.func.session
+    assert refresh.get_adapter("https://").max_retries.total == 3
+
+
+def test_token_refresh_after_setting_both_ca_bundles_checks_with_the_first(
+    ca_environment, tls_server, tmp_path
+):
+    url, pem = tls_server
+    shutil.copyfile(certifi.where(), tmp_path / "other.pem")
+    ca_environment.setenv("HTTPLIB2_CA_CERTS", pem)
+    ca_environment.setenv("REQUESTS_CA_BUNDLE", str(tmp_path / "other.pem"))
+    auth = GoogleAuth(settings_file=None)
+    auth.credentials = Credentials(
+        None,
+        refresh_token="refresh",
+        token_uri=f"{url}/token",
+        client_id="client",
+        client_secret="secret",
+    )
+    session = auth._download_session()
+    assert session.get(f"{url}/file", verify=pem).content == b"data"
+    assert auth.credentials.token == "fresh"
 
 
 def test_info_repeats_a_metadata_read_that_timed_out(mock_drive, mocker):
@@ -5892,57 +6149,233 @@ def test_open_repeats_a_first_read_that_timed_out(mock_drive, mocker):
     assert len(attempts) == 3
 
 
-TWO_CHUNKS = [
-    ({"status": "206", "content-range": "bytes 0-1/3"}, b"xy"),
-    ({"status": "206", "content-range": "bytes 2-2/3"}, b"z"),
-]
+@pytest.mark.parametrize("size", [-1, -5, None])
+def test_head_with_an_unbounded_size_reads_the_whole_file(mock_drive, size):
+    drive, requests = mock_drive(note_of(b"data"), DOWNLOAD)
+    assert filesystem(drive).head("root/note", size) == b"data"
+    assert "range" not in {name.lower() for name in requests[-1][3]}
 
 
-def test_get_file_resumes_at_the_chunk_that_timed_out(
+@pytest.mark.parametrize("size", [0, 2])
+@pytest.mark.parametrize("bare", [False, True])
+def test_ranged_shortcut_is_refused_without_requesting_its_content(
+    mock_drive, size, bare
+):
+    item = dict(NOTE, mimeType=SHORTCUT_MIME_TYPE)
+    drive, requests = mock_drive(response(item) if bare else listing(item))
+    fs = filesystem(drive, item["id"] if bare else "root")
+    path = item["id"] if bare else "root/note"
+    if bare:
+        fs.info(path)
+    with pytest.raises(FileNotDownloadableError, match="shortcuts"):
+        fs.head(path, size)
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize("bare", [False, True])
+def test_ranged_doc_reads_its_export_once(mock_drive, bare):
+    doc = dict(NOTE, mimeType="application/vnd.google-apps.document")
+    drive, requests = mock_drive(
+        response(doc) if bare else listing(doc), DOWNLOAD
+    )
+    fs = filesystem(drive, doc["id"] if bare else "root")
+    path = doc["id"] if bare else "root/note"
+    if bare:
+        fs.info(path)
+    assert fs.head(path, 2) == b"da"
+    assert len(requests) == 2
+    assert urlsplit(requests[-1][0]).path.endswith("/export")
+
+
+@pytest.mark.parametrize("kind", ["document", "shortcut", "binary", "folder"])
+def test_refused_cold_id_range_uses_its_type_before_retrying(mock_drive, kind):
+    mime = (
+        "text/plain"
+        if kind == "binary"
+        else f"application/vnd.google-apps.{kind}"
+    )
+    export = [DOWNLOAD] if kind == "document" else []
+    drive, requests = mock_drive(
+        error_response(403, "fileNotDownloadable"),
+        response({"mimeType": mime}),
+        *export,
+    )
+    fs = filesystem(drive, "I")
+    if kind == "document":
+        assert fs.head("I", 2) == b"da"
+        assert urlsplit(requests[-1][0]).path.endswith("/export")
+    else:
+        error = {
+            "folder": IsADirectoryError,
+            "shortcut": FileNotDownloadableError,
+            "binary": ApiRequestError,
+        }[kind]
+        with pytest.raises(error):
+            fs.head("I", 2)
+    assert len(requests) == 2 + len(export)
+
+
+def test_empty_range_reuses_the_bare_file_type_until_invalidated(mock_drive):
+    drive, requests = mock_drive(
+        response(NOTE), response(dict(NOTE, trashed=True))
+    )
+    fs = filesystem(drive, NOTE["id"])
+    assert fs.head(NOTE["id"], 0) == b""
+    assert fs.tail(NOTE["id"], 0) == b""
+    assert len(requests) == 1
+    assert "md5Checksum" not in query(requests[0])["fields"][0]
+    fs.invalidate_cache()
+    with pytest.raises(FileNotFoundError):
+        fs.head(NOTE["id"], 0)
+    assert len(requests) == 2
+
+
+def test_ranged_binary_refusal_is_preserved(mock_drive):
+    drive, requests = mock_drive(
+        listing(NOTE), error_response(403, "fileNotDownloadable")
+    )
+    with pytest.raises(ApiRequestError) as caught:
+        filesystem(drive).head("root/note", 2)
+    assert caught.value.GetField("reason") == "fileNotDownloadable"
+    assert len(requests) == 2
+
+
+# The answer ends early, as when the connection drops during the body.
+CUT_ANSWER = ({"status": "200", "content-length": "3"}, b"xy")
+REST = ({"status": "206", "content-range": "bytes 2-2/3"}, b"z")
+
+
+def test_get_file_after_a_dropped_connection_resumes_at_the_next_byte(
     mock_drive, mocker, tmp_path
 ):
     mocker.patch("time.sleep")
-    attempts, on_request = fail_requests(
-        {3}, TimeoutError("The read operation timed out")
-    )
-    drive, requests = mock_drive(
-        listing(NOTE), *TWO_CHUNKS, on_request=on_request
-    )
+    drive, requests = mock_drive(note_of(b"xyz"), CUT_ANSWER, REST)
     filesystem(drive).get_file("root/note", tmp_path / "note", block_size=2)
     assert (tmp_path / "note").read_bytes() == b"xyz"
-    assert len(attempts) == 4
-    assert [request[3]["range"] for request in requests[1:]] == [
-        "bytes=0-1",
-        "bytes=2-3",
+    assert [request[3].get("range") for request in requests[1:]] == [
+        None,
+        "bytes=2-",
     ]
 
 
-def test_open_resumes_at_the_chunk_that_timed_out(mock_drive, mocker):
+def test_resume_learns_the_size_of_a_chunked_download(mock_drive, mocker):
     mocker.patch("time.sleep")
-    attempts, on_request = fail_requests(
-        {3}, TimeoutError("The read operation timed out")
+    drive, requests = mock_drive(
+        listing(NOTE), ({"status": "200"}, b"xy"), REST
     )
-    drive, _ = mock_drive(listing(NOTE), *TWO_CHUNKS, on_request=on_request)
+    adapter = drive.auth.thread_local.session.get_adapter("https://")
+    send = adapter.send
+
+    def interrupted(request, **kwargs):
+        answer = send(request, **kwargs)
+        if answer.status_code == 200:
+
+            def pieces(size):
+                yield b"xy"
+                raise ChunkedEncodingError("connection closed")
+
+            answer.iter_content = pieces
+        return answer
+
+    mocker.patch.object(adapter, "send", side_effect=interrupted)
     with filesystem(drive).open("root/note", block_size=2) as stream:
         assert stream.read() == b"xyz"
-    assert len(attempts) == 4
+    assert requests[-1][3]["range"] == "bytes=2-"
+
+
+def test_read_after_a_dropped_connection_resumes_at_the_next_byte(
+    mock_drive, mocker
+):
+    mocker.patch("time.sleep")
+    drive, requests = mock_drive(listing(NOTE), CUT_ANSWER, REST)
+    with filesystem(drive).open("root/note", block_size=2) as stream:
+        assert stream.read() == b"xyz"
+    assert [request[3].get("range") for request in requests[1:]] == [
+        None,
+        "bytes=2-",
+    ]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        ({"status": "200", "content-length": "3"}, b"xyz"),
+        ({"status": "206", "content-range": "bytes 2-3/4"}, b"zw"),
+        error_response(404, "notFound"),
+        error_response(410, "gone"),
+        error_response(416, "rangeNotSatisfiable"),
+    ],
+    ids=["from-the-start", "another-size", "deleted", "gone", "shorter"],
+)
+def test_read_after_a_dropped_connection_raises_if_drive_cannot_resume(
+    mock_drive, mocker, answer
+):
+    mocker.patch("time.sleep")
+    drive, _ = mock_drive(listing(NOTE), CUT_ANSWER, answer)
+    with filesystem(drive).open("root/note", block_size=2) as stream:
+        assert stream.read(2) == b"xy"
+        with pytest.raises(OSError, match="cannot continue this download"):
+            stream.read()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        RequestsConnectionError("Connection aborted."),
+        ChunkedEncodingError("Connection broken: IncompleteRead"),
+        ReadTimeout("Read timed out."),
+    ],
+    ids=lambda failure: type(failure).__name__,
+)
+def test_open_after_a_lost_connection_repeats_the_request(
+    mock_drive, mocker, failure
+):
+    mocker.patch("time.sleep")
+    attempts, on_request = fail_requests({2}, failure)
+    drive, _ = mock_drive(listing(NOTE), DOWNLOAD, on_request=on_request)
+    with filesystem(drive).open("root/note") as stream:
+        assert stream.read() == b"data"
+    assert len(attempts) == 3
+
+
+def test_open_after_a_wrapped_certificate_failure_does_not_repeat_it(
+    mock_drive, mocker, tls_server
+):
+    sleep = mocker.patch("time.sleep")
+    url, _ = tls_server
+    with pytest.raises(RequestsSSLError) as caught:
+        request_get(url, timeout=3)
+    failure = caught.value
+    attempts, on_request = fail_requests({2}, failure)
+    drive, _ = mock_drive(listing(NOTE), on_request=on_request)
+    with pytest.raises(RequestsSSLError):
+        filesystem(drive).open("root/note")
+    assert len(attempts) == 2
+    sleep.assert_not_called()
 
 
 def test_get_file_does_not_download_again_when_the_callback_fails(
     mock_drive, mocker, tmp_path
 ):
     sleep = mocker.patch("time.sleep")
+    dest = tmp_path / "note"
+    dest.write_bytes(b"previous")
 
     def fail(size, value):
-        raise TimeoutError("The progress report timed out")
+        if value:
+            assert dest.read_bytes() == b"previous"
+            raise TimeoutError("The progress report timed out")
 
     drive, requests = mock_drive(listing(NOTE), DOWNLOAD)
     with pytest.raises(TimeoutError, match="progress report"):
         filesystem(drive).get_file(
             "root/note",
-            tmp_path / "note",
+            dest,
             callback=Callback(hooks={"f": fail}),
+            block_size=2,
         )
+    assert dest.read_bytes() == b"previous"
+    assert list(tmp_path.iterdir()) == [dest]
     assert len(requests) == 2
     sleep.assert_not_called()
 
@@ -6226,6 +6659,139 @@ def test_one_request_for_ids_covers_many_new_folders(mock_drive):
     fs.mkdir("root/b")
     fs.mkdir("root/c")
     assert asked.count(True) == 1
+
+
+@pytest.mark.parametrize(
+    "size,checksum",
+    [(4, "wrong"), (5, hashlib.md5(b"data").hexdigest()), (5, None)],
+)
+@pytest.mark.parametrize("existing", [False, True])
+def test_get_file_compares_listed_size_and_checksum_when_available(
+    mock_drive, tmp_path, size, checksum, existing
+):
+    file = dict(NOTE, size=str(size))
+    if checksum is None:
+        file.pop("md5Checksum", None)
+    else:
+        file["md5Checksum"] = checksum
+    drive, _ = mock_drive(listing(file), ({"status": "200"}, b"data"))
+    dest = tmp_path / "note"
+    if existing:
+        dest.write_bytes(b"previous")
+    fs = filesystem(drive)
+    if checksum is None:
+        fs.get_file("root/note", dest)
+        assert dest.read_bytes() == b"data"
+    else:
+        with pytest.raises(OSError) as error:
+            fs.get_file("root/note", dest)
+        assert error.value.errno == errno.EIO
+        if existing:
+            assert dest.read_bytes() == b"previous"
+        assert list(tmp_path.iterdir()) == ([dest] if existing else [])
+
+
+@pytest.mark.parametrize("link", ["symlink", "dangling", "hardlink"])
+def test_get_file_replaces_only_the_named_link(mock_drive, tmp_path, link):
+    dest = tmp_path / "download"
+    other = tmp_path / "other"
+    if link != "dangling":
+        other.write_bytes(b"previous")
+    try:
+        if link == "hardlink":
+            dest.hardlink_to(other)
+        else:
+            dest.symlink_to(other.name)
+    except OSError as error:
+        pytest.skip(f"{link} unavailable: {error}")
+    drive, _ = mock_drive(note_of(b"data"), DOWNLOAD)
+    filesystem(drive).get_file("root/note", dest)
+    assert not dest.is_symlink()
+    assert dest.read_bytes() == b"data"
+    if link == "dangling":
+        assert not other.exists()
+    else:
+        assert other.read_bytes() == b"previous"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+def test_get_file_keeps_existing_permissions_and_uses_creation_defaults(
+    mock_drive, tmp_path
+):
+    control = tmp_path / "control"
+    control.touch()
+    new = tmp_path / "new"
+    existing = tmp_path / "existing"
+    existing.touch()
+    existing.chmod(0o600)
+    drive, _ = mock_drive(
+        note_of(b"data"), DOWNLOAD, note_of(b"data"), DOWNLOAD
+    )
+    fs = filesystem(drive)
+    fs.get_file("root/note", existing)
+    fs.get_file("root/note", new)
+    assert stat.S_IMODE(existing.stat().st_mode) == 0o600
+    assert stat.S_IMODE(new.stat().st_mode) == stat.S_IMODE(
+        control.stat().st_mode
+    )
+
+
+def test_get_file_keeps_old_copy_if_replace_fails(
+    mock_drive, tmp_path, mocker
+):
+    dest = tmp_path / "note"
+    dest.write_bytes(b"previous")
+    drive, _ = mock_drive(note_of(b"data"), DOWNLOAD)
+    mocker.patch(
+        "os.replace", side_effect=PermissionError("destination is busy")
+    )
+    with pytest.raises(PermissionError, match="destination is busy"):
+        filesystem(drive).get_file("root/note", dest)
+    assert dest.read_bytes() == b"previous"
+    assert list(tmp_path.iterdir()) == [dest]
+
+
+def test_failed_download_keeps_another_download_that_finished_first(
+    mock_drive, tmp_path
+):
+    dest = tmp_path / "note"
+    dest.write_bytes(b"previous")
+    outer, _ = mock_drive(note_of(b"wrong checksum"), DOWNLOAD)
+    inner, _ = mock_drive(note_of(b"new"), ({"status": "200"}, b"new"))
+
+    def download_again(size, value):
+        if value:
+            filesystem(inner).get_file("root/note", dest)
+
+    with pytest.raises(OSError) as error:
+        filesystem(outer).get_file(
+            "root/note",
+            dest,
+            callback=Callback(hooks={"again": download_again}),
+        )
+    assert error.value.errno == errno.EIO
+    assert dest.read_bytes() == b"new"
+    assert list(tmp_path.iterdir()) == [dest]
+
+
+@pytest.mark.parametrize("kind", ["directory", "trailing", "empty", ".", ".."])
+def test_invalid_download_destination_requests_no_content(
+    mock_drive, tmp_path, kind
+):
+    drive, requests = mock_drive(listing(NOTE))
+    dest = {
+        "directory": str(tmp_path),
+        "trailing": str(tmp_path / "missing") + os.sep,
+        "empty": "",
+        ".": os.path.join(tmp_path, "missing", "."),
+        "..": os.path.join(tmp_path, "missing", ".."),
+    }[kind]
+    with pytest.raises(
+        FileNotFoundError if kind == "empty" else IsADirectoryError
+    ):
+        filesystem(drive).get_file("root/note", dest)
+    assert len(requests) == 1
+    assert not (tmp_path / "missing").exists()
 
 
 def test_get_glob_honors_subclass_directory_types(mock_drive, tmp_path):
