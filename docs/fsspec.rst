@@ -114,10 +114,44 @@ Drive reports its updated metadata. Threads that write one path through
 the same filesystem instance take turns. Other instances and other clients do not wait, so two of them can
 still create two files with the same name.
 
+``cp_file()`` and ``mv()`` can replace an existing regular file. The old
+file goes to the trash after the copy or move succeeds. With
+``trash_only=False``, it is permanently deleted. If the selected target
+is a native Google Workspace file (such as a Doc or Sheet) or a Drive
+shortcut, both operations raise ``PermissionError`` before changing either
+item. This applies in both deletion modes.
+
+- ``cp_file()`` replaces a file that the filesystem knows at the path, by
+  the same rule as writes, and looks the path up once more before removing
+  it. For an unknown path it copies without a destination lookup, which
+  can leave two files with the same name. The copy has its own ID, so the
+  old file's sharing and links do not carry over.
+- ``mv()`` looks the path up even if the target is unknown. It
+  moves the source first, so a failed move leaves the target as it was. The
+  moved file keeps its ID. When moving a file into a folder, the final
+  target is the source filename inside that folder. The same replacement
+  and protection rules apply there.
+
+If several files share the target path, the replacement rules apply to
+the one that reads return. The others stay. Copying or moving a file onto
+itself changes nothing.
+
+Concurrent moves, or a move and a copy, to the same filename can leave
+both files at that path. When they overlap on one filesystem instance, it looks up the
+destination before the next write, unless a fresh path lookup has already
+identified the surviving files. The write selects the lowest Drive ID,
+as a read does.
+
+If Drive completes the copy or move but PyDrive2 cannot confirm removal
+of the old file, the call returns normally. Enable warnings on the ``pydrive2.fs``
+logger to see the destination path and both Drive IDs.
+The old file may still share the destination name. Use its ID to check
+or remove it. After a move, the source is already at the destination.
+
 Listings
 --------
 
-The filesystem extra requires fsspec 2024.2.0 or newer. Use
+The filesystem extra requires fsspec 2026.9.0 or newer. Use
 ``find(path, detail=True)`` to request metadata. The second positional
 argument specifies traversal depth. Directory names returned by ``ls()``
 and ``info()`` end in a slash. ``find(withdirs=True)`` returns directory
@@ -149,6 +183,19 @@ named file and cached files below that path. Other known files can still
 be overwritten in one write. ``invalidate_cache()`` forgets them all.
 Both ``ls()`` and ``find()`` build their results in memory, so larger
 listings use more memory during the call.
+
+A recursive ``get()`` or ``copy()`` of one path, or a non-recursive one
+given one glob, downloads or copies each file by the Drive ID its listing
+returned, without looking the file up again. The temporary ID index grows
+with the number of listed paths and folders and is released when the call
+returns. If another client trashes a listed file or puts a new file at its
+path during a download, ``get()`` still reads the listed file, because
+Drive serves a trashed file by its ID. A listed file deleted for good makes
+``get()`` raise ``FileNotFoundError``. A recursive ``copy()`` skips it,
+because fsspec ignores missing files there unless ``on_error="raise"`` is
+passed. If the listing cannot place an item, for example one with more than
+one parent folder, which older Drive files can have, the call looks each
+file up by its path instead.
 
 Trashed items
 -------------

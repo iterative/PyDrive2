@@ -3,6 +3,7 @@ Upgrade to PyDrive2 2.0
 
 PyDrive2 2.0 requires Python 3.11 or newer, authenticates with google-auth,
 and uses Google Drive API v3. Drive file and folder IDs remain valid.
+The optional filesystem backend requires fsspec 2026.9.0 or newer.
 
 PyDrive2 no longer installs ``appdirs``, ``funcy`` or ``tqdm``. If your
 project imports one of them, add it to your own dependencies.
@@ -83,7 +84,17 @@ client or an earlier process wrote. Invalidating a file or its parent folder
 forgets that file. Writing to it again can then create a duplicate.
 Writing to the path of a known folder
 raises ``IsADirectoryError``, and to the path of a known Google Docs file
-or shortcut ``PermissionError``. See :ref:`fsspec-writing-files`.
+or shortcut ``PermissionError``. ``cp_file()`` onto a known regular file
+and ``mv()`` onto an existing regular file now replace it. The old file
+goes to the trash by default. Previously, ``mv()`` raised
+``NotADirectoryError``. If the selected target is a native Google
+Workspace file or a Drive shortcut, copy and move raise ``PermissionError``
+before changing either item, including with ``trash_only=False``.
+If the transfer succeeds but removal of the old regular file fails, the
+call returns normally and logs a warning with both Drive IDs.
+Concurrent moves to one filename can leave duplicates. A subsequent
+write through the same filesystem selects the lowest surviving file ID.
+See :ref:`fsspec-writing-files`.
 
 The :doc:`fsspec filesystem <fsspec>` now caches folders returned by
 ``ls()``. For a known named folder, ``exists()``, ``isdir()``, and ``info()``
