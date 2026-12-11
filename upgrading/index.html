@@ -295,6 +295,16 @@ folder shares its name with any other item. Non-recursive removal also raises
 this error if the selected item is such a folder. A finite <code class="docutils literal notranslate"><span class="pre">maxdepth</span></code> removes files and empty folders
 through the limit and returns successfully even if deeper contents keep
 the starting folder in place. See <a class="reference internal" href="../fsspec/"><span class="doc">fsspec filesystem</span></a> for an example.</p>
+<p>Writing with <code class="docutils literal notranslate"><span class="pre">pipe_file()</span></code>, <code class="docutils literal notranslate"><span class="pre">put_file()</span></code> or <code class="docutils literal notranslate"><span class="pre">open(path,</span> <span class="pre">&quot;wb&quot;)</span></code> to
+the path of a file that the filesystem wrote, copied or found by that path
+now replaces that file’s content. It used to add a second file with the
+same name. Other writes still create a file without asking Drive first, so
+call <code class="docutils literal notranslate"><span class="pre">fs.exists(path)</span></code> before writing to replace a file that another
+client or an earlier process wrote. Invalidating a file or its parent folder
+forgets that file. Writing to it again can then create a duplicate.
+Writing to the path of a known folder
+raises <code class="docutils literal notranslate"><span class="pre">IsADirectoryError</span></code>, and to the path of a known Google Docs file
+or shortcut <code class="docutils literal notranslate"><span class="pre">PermissionError</span></code>. See <a class="reference internal" href="../fsspec/#fsspec-writing-files"><span class="std std-ref">Writing files</span></a>.</p>
 <p>The <a class="reference internal" href="../fsspec/"><span class="doc">fsspec filesystem</span></a> now caches folders returned by
 <code class="docutils literal notranslate"><span class="pre">ls()</span></code>. For a known named folder, <code class="docutils literal notranslate"><span class="pre">exists()</span></code>, <code class="docutils literal notranslate"><span class="pre">isdir()</span></code>, and <code class="docutils literal notranslate"><span class="pre">info()</span></code>
 can reuse its ID without sending a Drive request.
@@ -488,7 +498,7 @@ other fsspec filesystems do. Pass <code class="docutils literal notranslate"><sp
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=5ba19ab9"></script>
+</div><script src="../_static/documentation_options.js?v=2a963b73"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>
