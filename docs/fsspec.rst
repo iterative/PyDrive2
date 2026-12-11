@@ -87,9 +87,32 @@ A filesystem instance is scoped to one root. Use URLs under the same folder
 ID or root alias in a single ``fsspec.open_files`` call. Sibling URLs reuse
 the filesystem and its directory ID cache. Reads by file ID skip name
 lookups. Reads are sequential. To create a file, use a folder ID or root
-alias followed by a filename. As with the direct PyDrive2 filesystem,
-a write creates a Drive item even when a sibling has the same name. All
-reads require credentials, including files shared by link.
+alias followed by a filename. All reads require credentials, including
+files shared by link.
+
+.. _fsspec-writing-files:
+
+Writing files
+-------------
+
+A write replaces the content of a file at that path that the filesystem
+knows, and keeps the file, with its ID, type and sharing. The filesystem
+knows the latest 10,000 files it wrote or copied, or found by their path,
+for example with ``exists()``, ``info()`` or a read. Listings do not count.
+Any other write creates a new file without asking Drive first, even if a
+file with that name exists. To replace a file that another client or an
+earlier process wrote, call ``fs.exists(path)`` before writing.
+If the same filesystem removes a file while a lookup is in progress,
+the lookup still returns its answer and skips updating the overwrite cache.
+
+Writing to the path of a known folder raises ``IsADirectoryError``, and to
+the path of a known Google Docs file or shortcut ``PermissionError``. If
+the known file was removed, trashed, moved or renamed, the write checks
+the remaining known targets at the path before creating a file. A moved,
+renamed or trashed file may already have received the new content when
+Drive reports its updated metadata. Threads that write one path through
+the same filesystem instance take turns. Other instances and other clients do not wait, so two of them can
+still create two files with the same name.
 
 Listings
 --------
@@ -118,9 +141,14 @@ The next lookup checks Drive for all folders with that name, including any
 same-name folder that still exists.
 
 For a known named folder, ``info()`` and ``isdir()`` can answer from the
-cached ID without contacting Drive. Only folder IDs are cached between calls. Both ``ls()`` and ``find()``
-build their results in memory, so larger listings use more memory during
-the call.
+cached ID without contacting Drive.
+
+Between calls the filesystem keeps folder IDs and the files that writes
+can replace (see `Writing files`_). ``invalidate_cache(path)`` forgets the
+named file and cached files below that path. Other known files can still
+be overwritten in one write. ``invalidate_cache()`` forgets them all.
+Both ``ls()`` and ``find()`` build their results in memory, so larger
+listings use more memory during the call.
 
 Trashed items
 -------------
