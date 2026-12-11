@@ -32,6 +32,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from fsspec.callbacks import Callback
+from fsspec.implementations.local import make_path_posix
 from fsspec.spec import AbstractFileSystem
 from google.auth.exceptions import RefreshError as GoogleRefreshError
 from google.auth.exceptions import TransportError
@@ -829,7 +830,10 @@ def test_ls_stops_before_the_next_batch_if_a_page_is_incomplete(mock_drive):
         ),
         (
             True,
-            "id,name,parents,mimeType,size,md5Checksum",
+            (
+                "id,name,parents,mimeType,size,md5Checksum,"
+                "shortcutDetails(targetId,targetMimeType)"
+            ),
             [
                 {
                     "name": "root/initial",
@@ -4112,7 +4116,10 @@ def test_info_and_listing_request_only_required_fields(mock_drive):
     }
     (lookup,) = requests
     assert query(lookup)["fields"] == [
-        "nextPageToken,incompleteSearch,files(id,name,parents,mimeType,size,md5Checksum)"
+        (
+            "nextPageToken,incompleteSearch,files(id,name,parents,mimeType,"
+            "size,md5Checksum,shortcutDetails(targetId,targetMimeType))"
+        )
     ]
 
 
@@ -5806,8 +5813,8 @@ NOTE = {
     "name": "note",
     "id": "A",
     "mimeType": "text/plain",
-    "size": "5",
-    "md5Checksum": "checksum",
+    "size": str(len(DOWNLOAD[1])),
+    "md5Checksum": hashlib.md5(DOWNLOAD[1]).hexdigest(),
 }
 
 
@@ -5844,7 +5851,7 @@ def test_ls_of_a_file_returns_the_file_itself(mock_drive):
     assert (entry["name"], entry["type"], entry["size"]) == (
         "root/note",
         "file",
-        5,
+        len(DOWNLOAD[1]),
     )
     assert len(requests) == 2
 
@@ -5920,7 +5927,7 @@ def test_info_repeats_a_request_that_lost_its_connection(
     mocker.patch("time.sleep")
     attempts, on_request = fail_requests({1}, failure)
     drive, _ = mock_drive(listing(NOTE), on_request=on_request)
-    assert filesystem(drive).info("root/note")["size"] == 5
+    assert filesystem(drive).info("root/note")["size"] == len(DOWNLOAD[1])
     assert len(attempts) == 2
 
 
@@ -6158,18 +6165,40 @@ def test_head_with_an_unbounded_size_reads_the_whole_file(mock_drive, size):
 
 @pytest.mark.parametrize("size", [0, 2])
 @pytest.mark.parametrize("bare", [False, True])
-def test_ranged_shortcut_is_refused_without_requesting_its_content(
-    mock_drive, size, bare
-):
-    item = dict(NOTE, mimeType=SHORTCUT_MIME_TYPE)
-    drive, requests = mock_drive(response(item) if bare else listing(item))
+def test_ranged_shortcut_reads_the_target(mock_drive, size, bare):
+    details = {"targetId": "T", "targetMimeType": "text/plain"}
+    item = dict(NOTE, mimeType=SHORTCUT_MIME_TYPE, shortcutDetails=details)
+    replies = [response(item), response(item)] if bare else [listing(item)]
+    drive, requests = mock_drive(
+        *replies, *([({"status": "206"}, b"da")] if size else [])
+    )
     fs = filesystem(drive, item["id"] if bare else "root")
     path = item["id"] if bare else "root/note"
     if bare:
         fs.info(path)
-    with pytest.raises(FileNotDownloadableError, match="shortcuts"):
-        fs.head(path, size)
-    assert len(requests) == 1
+    assert fs.head(path, size) == b"da"[:size]
+    assert len(requests) == len(replies) + bool(size)
+    if size:
+        assert urlsplit(requests[-1][0]).path.endswith("/files/T")
+        assert requests[-1][3]["Range"] == "bytes=0-1"
+
+
+def test_mixed_range_on_a_shortcut_uses_the_target_size(mock_drive):
+    shortcut = dict(
+        NOTE,
+        mimeType=SHORTCUT_MIME_TYPE,
+        shortcutDetails={"targetId": "T", "targetMimeType": "text/plain"},
+    )
+    drive, requests = mock_drive(
+        listing(shortcut),
+        response({"size": "10", "md5Checksum": "digest"}),
+        ({"status": "206"}, b"78"),
+    )
+    assert filesystem(drive).cat_file("root/note", -3, 9) == b"78"
+    assert [urlsplit(r[0]).path for r in requests[1:]] == [
+        "/drive/v3/files/T"
+    ] * 2
+    assert requests[-1][3]["Range"] == "bytes=7-8"
 
 
 @pytest.mark.parametrize("bare", [False, True])
@@ -6185,6 +6214,7 @@ def test_ranged_doc_reads_its_export_once(mock_drive, bare):
     assert fs.head(path, 2) == b"da"
     assert len(requests) == 2
     assert urlsplit(requests[-1][0]).path.endswith("/export")
+    assert query(requests[-1])["mimeType"] == [DOCX]
 
 
 @pytest.mark.parametrize("kind", ["document", "shortcut", "binary", "folder"])
@@ -6195,6 +6225,18 @@ def test_refused_cold_id_range_uses_its_type_before_retrying(mock_drive, kind):
         else f"application/vnd.google-apps.{kind}"
     )
     export = [DOWNLOAD] if kind == "document" else []
+    if kind == "shortcut":
+        export = [
+            response(
+                {
+                    "shortcutDetails": {
+                        "targetId": "T",
+                        "targetMimeType": "text/plain",
+                    }
+                }
+            ),
+            ({"status": "206"}, b"da"),
+        ]
     drive, requests = mock_drive(
         error_response(403, "fileNotDownloadable"),
         response({"mimeType": mime}),
@@ -6204,10 +6246,12 @@ def test_refused_cold_id_range_uses_its_type_before_retrying(mock_drive, kind):
     if kind == "document":
         assert fs.head("I", 2) == b"da"
         assert urlsplit(requests[-1][0]).path.endswith("/export")
+    elif kind == "shortcut":
+        assert fs.head("I", 2) == b"da"
+        assert urlsplit(requests[-1][0]).path.endswith("/files/T")
     else:
         error = {
             "folder": IsADirectoryError,
-            "shortcut": FileNotDownloadableError,
             "binary": ApiRequestError,
         }[kind]
         with pytest.raises(error):
@@ -6661,6 +6705,483 @@ def test_one_request_for_ids_covers_many_new_folders(mock_drive):
     assert asked.count(True) == 1
 
 
+GOOGLE_DOC = {
+    "id": "doc-ID",
+    "name": "doc",
+    "mimeType": "application/vnd.google-apps.document",
+}
+DOCX = (
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+)
+
+
+def folder_link(name, target):
+    return {
+        "id": "shortcut-" + name,
+        "name": name,
+        "mimeType": "application/vnd.google-apps.shortcut",
+        "shortcutDetails": {
+            "targetId": target,
+            "targetMimeType": FOLDER_MIME_TYPE,
+        },
+    }
+
+
+@pytest.mark.parametrize("maxdepth", [1, None])
+def test_recursive_get_from_a_folder_shortcut_uses_its_target_drive(
+    mock_drive, tmp_path, maxdepth
+):
+    replies = [
+        listing(folder_link("portal", "A")),
+        response({"mimeType": FOLDER_MIME_TYPE, "driveId": "other-drive"}),
+        listing(GOOGLE_DOC, folder("sub", "B")),
+    ]
+    if maxdepth is None:
+        replies.append(listing(NOTE))
+    replies.append(({"status": "200"}, b"PK"))
+    if maxdepth is None:
+        replies.append(DOWNLOAD)
+    drive, requests = mock_drive(*replies)
+    out = tmp_path / "out"
+    filesystem(drive).get(
+        "root/portal", str(out) + "/", recursive=True, maxdepth=maxdepth
+    )
+    # fsspec maps a single bounded result straight into the destination.
+    destination = out if maxdepth == 1 else out / "portal"
+    assert (destination / "doc.docx").read_bytes() == b"PK"
+    if maxdepth is None:
+        assert (out / "portal" / "sub" / "note").read_bytes() == DOWNLOAD[1]
+    else:
+        assert not (destination / "sub").exists()
+    child_listings = [q for r in requests if (q := query(r)).get("driveId")]
+    assert len(child_listings) == (2 if maxdepth is None else 1)
+    assert all(q["driveId"] == ["other-drive"] for q in child_listings)
+
+
+@pytest.mark.parametrize("root", ["root", "appDataFolder"])
+def test_recursive_get_cuts_a_shortcut_cycle_at_the_canonical_root(
+    mock_drive, tmp_path, caplog, root
+):
+    portal = folder_link("portal", "A")
+    drive, _ = mock_drive(
+        listing(portal),
+        response({"id": "real-root"}),
+        response({"mimeType": FOLDER_MIME_TYPE}),
+        listing(folder_link("back", "real-root"), NOTE),
+        DOWNLOAD,
+    )
+    out = tmp_path / "out"
+    filesystem(drive, root).get(root, str(out), recursive=True)
+    assert (out / "portal" / "note").read_bytes() == DOWNLOAD[1]
+    assert not (out / "portal" / "back").exists()
+    assert caplog.messages == [
+        f"Skipping {root}/portal/back: folder shortcut points to an ancestor"
+    ]
+
+
+def test_explicit_missing_folder_shortcut_raises(mock_drive, tmp_path):
+    drive, _ = mock_drive(
+        listing(folder_link("portal", "missing")),
+        error_response(404, "notFound"),
+    )
+    with pytest.raises(FileNotDownloadableError, match=r"root/portal.*gone"):
+        filesystem(drive).get("root/portal", str(tmp_path), recursive=True)
+
+
+def test_recursive_get_from_a_bare_folder_shortcut_id(mock_drive, tmp_path):
+    drive, _ = mock_drive(
+        response(folder_link("portal", "A")),
+        response({"mimeType": FOLDER_MIME_TYPE}),
+        listing(NOTE),
+        DOWNLOAD,
+    )
+    out = tmp_path / "out"
+    filesystem(drive, "shortcut-portal").get(
+        "shortcut-portal", str(out), recursive=True
+    )
+    assert (out / "note").read_bytes() == DOWNLOAD[1]
+
+
+def test_recursive_get_can_start_below_a_folder_shortcut(mock_drive, tmp_path):
+    drive, requests = mock_drive(
+        listing(folder_link("portal", "A")),
+        response({"mimeType": FOLDER_MIME_TYPE}),
+        listing(folder("sub", "B")),
+        listing(NOTE),
+        DOWNLOAD,
+    )
+    out = tmp_path / "out"
+    filesystem(drive).get("root/portal/sub", str(out), recursive=True)
+    assert (out / "note").read_bytes() == DOWNLOAD[1]
+    assert "'B' in parents" in query(requests[3])["q"][0]
+
+
+def test_recursive_get_omits_a_missing_folder_shortcut_and_finishes(
+    mock_drive, tmp_path, caplog
+):
+    drive, _ = mock_drive(
+        listing(folder_link("portal", "missing"), NOTE),
+        response({"id": "real-root"}),
+        error_response(404, "notFound"),
+        DOWNLOAD,
+    )
+    out = tmp_path / "out"
+    filesystem(drive).get("root", str(out), recursive=True)
+    assert os.listdir(out) == ["note"]
+    assert any(
+        "Skipping root/portal" in message for message in caplog.messages
+    )
+
+
+@pytest.mark.parametrize(
+    ("local", "expected"),
+    [("/", "doc.docx"), ("/doc", "doc.docx"), ("/notes", "notes")],
+)
+def test_get_after_a_google_doc_writes_docx_under_the_local_name(
+    mock_drive, tmp_path, local, expected
+):
+    drive, requests = mock_drive(
+        listing(GOOGLE_DOC),
+        listing(GOOGLE_DOC),
+        ({"status": "200"}, b"PK"),
+    )
+    filesystem(drive).get("root/doc", f"{tmp_path}{local}")
+    assert os.listdir(tmp_path) == [expected]
+    assert (tmp_path / expected).read_bytes() == b"PK"
+    export = requests[-1]
+    assert urlsplit(export[0]).path.endswith("/files/doc-ID/export")
+    assert query(export)["mimeType"] == [DOCX]
+
+
+def test_get_keeps_an_existing_export_extension(mock_drive, tmp_path):
+    doc = dict(GOOGLE_DOC, name="report.DOCX")
+    drive, _ = mock_drive(listing(doc), ({"status": "200"}, b"PK"))
+    filesystem(drive).get(["root/report.DOCX"], f"{tmp_path}/")
+    assert (tmp_path / "report.DOCX").read_bytes() == b"PK"
+
+
+def test_get_after_a_doc_and_a_file_named_like_its_export_keeps_the_first(
+    mock_drive, tmp_path, caplog
+):
+    stored = {"id": "file-ID", "name": "doc.docx", "mimeType": "text/plain"}
+    drive, requests = mock_drive(
+        listing(GOOGLE_DOC), ({"status": "200"}, b"PK"), listing(stored)
+    )
+    filesystem(drive).get(["root/doc", "root/doc.docx"], f"{tmp_path}/")
+    assert os.listdir(tmp_path) == ["doc.docx"]
+    assert (tmp_path / "doc.docx").read_bytes() == b"PK"
+    assert len(requests) == 3
+    saved = make_path_posix(str(tmp_path / "doc.docx"))
+    assert caplog.messages == [
+        f"Skipping root/doc.docx: another item was saved as {saved}"
+    ]
+
+
+def test_recursive_get_after_a_dangling_shortcut_saves_a_file_of_its_name(
+    mock_drive, tmp_path
+):
+    shortcut = {
+        "id": "link-ID",
+        "name": "doc",
+        "mimeType": "application/vnd.google-apps.shortcut",
+        "shortcutDetails": {
+            "targetId": "gone",
+            "targetMimeType": GOOGLE_DOC["mimeType"],
+        },
+    }
+    stored = {"id": "file-ID", "name": "doc.docx", "mimeType": "text/plain"}
+    drive, _ = mock_drive(
+        listing(shortcut, stored),
+        error_response(404, "notFound"),
+        ({"status": "200"}, b"stored"),
+    )
+    filesystem(drive).get("root", str(tmp_path / "out"), recursive=True)
+    assert os.listdir(tmp_path / "out") == ["doc.docx"]
+    assert (tmp_path / "out" / "doc.docx").read_bytes() == b"stored"
+
+
+def test_open_after_the_root_is_a_google_doc_exports_docx(mock_drive):
+    drive, requests = mock_drive(
+        error_response(403, "fileNotDownloadable"),
+        response({"mimeType": GOOGLE_DOC["mimeType"]}),
+        ({"status": "200"}, b"PK"),
+        ({"status": "200"}, b"PK"),
+    )
+    fs = filesystem(drive, "doc-ID")
+    for _ in range(2):
+        with fs.open("doc-ID") as stream:
+            assert stream.read() == b"PK"
+    media, metadata, first, second = requests
+    assert query(media)["alt"] == ["media"]
+    assert "mimeType" in query(metadata)["fields"][0]
+    for export in (first, second):
+        assert urlsplit(export[0]).path.endswith("/files/doc-ID/export")
+        assert query(export)["mimeType"] == [DOCX]
+
+
+@pytest.mark.parametrize(
+    ("code", "reason"),
+    [(403, "insufficientFilePermissions"), (400, "fileNotDownloadable")],
+)
+def test_open_by_id_propagates_other_media_errors(mock_drive, code, reason):
+    drive, requests = mock_drive(error_response(code, reason))
+    with pytest.raises(ApiRequestError) as exc:
+        filesystem(drive, "FileID").open("FileID")
+    assert exc.value.GetField("reason") == reason
+    (media,) = requests
+    assert query(media)["alt"] == ["media"]
+
+
+def test_open_by_id_preserves_refusal_for_an_uploaded_file(mock_drive):
+    drive, requests = mock_drive(
+        error_response(403, "fileNotDownloadable"),
+        response({"mimeType": "application/pdf"}),
+    )
+    with pytest.raises(ApiRequestError) as exc:
+        filesystem(drive, "FileID").open("FileID")
+    assert exc.value.GetField("reason") == "fileNotDownloadable"
+    assert [query(r)["alt"] for r in requests] == [["media"], ["json"]]
+
+
+def test_open_by_id_does_not_switch_formats_after_returning_bytes(mock_drive):
+    drive, requests = mock_drive(
+        ({"status": "200", "content-length": "4"}, b"ab"),
+        error_response(403, "fileNotDownloadable"),
+    )
+    with filesystem(drive, "FileID").open("FileID", block_size=2) as stream:
+        assert stream.read(2) == b"ab"
+        with pytest.raises(ApiRequestError) as exc:
+            stream.read()
+    assert exc.value.GetField("reason") == "fileNotDownloadable"
+    assert [query(r)["alt"] for r in requests] == [["media"], ["media"]]
+
+
+def test_cat_file_after_the_shortcut_target_is_gone_raises(mock_drive):
+    shortcut = {
+        "id": "link-ID",
+        "name": "link",
+        "mimeType": "application/vnd.google-apps.shortcut",
+        "shortcutDetails": {
+            "targetId": "gone",
+            "targetMimeType": "text/plain",
+        },
+    }
+    drive, _ = mock_drive(listing(shortcut), error_response(404, "notFound"))
+    with pytest.raises(FileNotDownloadableError, match="gone or not shared"):
+        filesystem(drive).cat_file("root/link")
+
+
+def test_get_callback_can_download_an_independent_file(mock_drive, tmp_path):
+    drive, _ = mock_drive(
+        listing(GOOGLE_DOC),
+        ({"status": "200"}, b"nested"),
+        listing(GOOGLE_DOC),
+        ({"status": "200"}, b"outer"),
+    )
+    fs = filesystem(drive)
+
+    class DownloadInCallback(Callback):
+        def branched(self, *args, **kwargs):
+            fs.get_file("root/doc", tmp_path / "doc")
+            return Callback()
+
+    fs.get(
+        ["root/doc"],
+        [str(tmp_path / "outer")],
+        False,
+        DownloadInCallback(),
+        None,
+    )
+    assert (tmp_path / "doc").read_bytes() == b"nested"
+    assert (tmp_path / "outer").read_bytes() == b"outer"
+
+
+@pytest.mark.parametrize("path", ["root/doc", "root//doc", "gdrive:///doc"])
+def test_recursive_get_raises_for_an_explicit_form(mock_drive, tmp_path, path):
+    form = dict(GOOGLE_DOC, mimeType="application/vnd.google-apps.form")
+    drive, _ = mock_drive(listing(form))
+    with pytest.raises(FileNotDownloadableError):
+        filesystem(drive).get(
+            iter([path]), [str(tmp_path / "doc")], recursive=True
+        )
+
+
+@pytest.mark.parametrize(
+    "link", [os.link, os.symlink], ids=["hardlink", "symlink"]
+)
+def test_exports_replace_distinct_link_names(mock_drive, tmp_path, link):
+    first, second = (tmp_path / n for n in ("first", "second"))
+    first.write_bytes(b"old")
+    try:
+        link(first, second)
+    except OSError as error:
+        pytest.skip(f"links unavailable: {error}")
+    drive, _ = mock_drive(
+        listing(GOOGLE_DOC),
+        ({"status": "200"}, b"first"),
+        listing(GOOGLE_DOC),
+        ({"status": "200"}, b"second"),
+    )
+    filesystem(drive).get(["root/doc", "root/doc"], [str(first), str(second)])
+    assert first.read_bytes() == b"first"
+    assert second.read_bytes() == b"second"
+    assert not second.is_symlink()
+
+
+@pytest.mark.parametrize("ignore", [False, True])
+def test_recursive_get_finishes_after_refused_exports(
+    mock_drive, tmp_path, caplog, ignore
+):
+    large = dict(GOOGLE_DOC, name="large")
+    locked = dict(GOOGLE_DOC, name="locked", id="locked-id")
+    drive, _ = mock_drive(
+        listing(large, locked, NOTE),
+        CUT_ANSWER,
+        error_response(403, "exportSizeLimitExceeded"),
+        error_response(403, "cannotDownloadFile"),
+        DOWNLOAD,
+    )
+    fs = filesystem(drive)
+    out = str(tmp_path / "out")
+    if ignore:
+        fs.get("root", out, recursive=True, on_error="ignore")
+    else:
+        with pytest.raises(FileNotDownloadableError) as exc:
+            fs.get("root", out, recursive=True)
+        assert re.search(
+            r"root/large.*exportSizeLimitExceeded", str(exc.value)
+        )
+        assert re.search(r"root/locked.*cannotDownloadFile", str(exc.value))
+    assert os.listdir(out) == ["note"]
+    assert (tmp_path / "out" / "note").read_bytes() == DOWNLOAD[1]
+    assert any(
+        "root/large" in msg and "exportSizeLimitExceeded" in msg
+        for msg in caplog.messages
+    )
+    assert any(
+        "root/locked" in msg and "cannotDownloadFile" in msg
+        for msg in caplog.messages
+    )
+
+
+def test_failed_export_preserves_existing_local_file(mock_drive, tmp_path):
+    drive, _ = mock_drive(
+        listing(GOOGLE_DOC),
+        CUT_ANSWER,
+        error_response(403, "cannotExportFile"),
+    )
+    old = tmp_path / "doc.docx"
+    old.write_bytes(b"previous export")
+    with pytest.raises(
+        FileNotDownloadableError, match=r"root/doc.*cannotExportFile"
+    ) as exc:
+        filesystem(drive).get(
+            ["root/doc"], [str(old)], recursive=True, on_error="ignore"
+        )
+    assert isinstance(exc.value.__cause__, ApiRequestError)
+    assert old.read_bytes() == b"previous export"
+    assert os.listdir(tmp_path) == ["doc.docx"]
+
+
+@pytest.mark.parametrize(
+    "reason",
+    ["conversionUnsupported", "exportFormatNotFound", "fileNotExportable"],
+)
+def test_read_translates_refused_exports_after_open(mock_drive, reason):
+    drive, _ = mock_drive(
+        listing(GOOGLE_DOC), CUT_ANSWER, error_response(400, reason)
+    )
+    with filesystem(drive).open("root/doc", block_size=2) as stream:
+        assert stream.read(2) == b"xy"
+        with pytest.raises(FileNotDownloadableError, match=reason) as exc:
+            stream.read()
+    assert isinstance(exc.value.__cause__, ApiRequestError)
+
+
+@pytest.mark.parametrize(
+    "reason, attempts",
+    [("insufficientPermissions", 1), ("rateLimitExceeded", 16)],
+)
+def test_recursive_ignore_propagates_other_drive_errors(
+    mock_drive, mocker, tmp_path, reason, attempts
+):
+    mocker.patch("time.sleep")
+    drive, _ = mock_drive(
+        listing(GOOGLE_DOC),
+        *[error_response(403, reason)] * attempts,
+    )
+    with pytest.raises(ApiRequestError) as exc:
+        filesystem(drive).get(
+            "root", str(tmp_path / "out"), recursive=True, on_error="ignore"
+        )
+    assert exc.value.GetField("reason") == reason
+
+
+def test_get_rejects_unknown_error_policy_before_download(
+    mock_drive, tmp_path
+):
+    drive, requests = mock_drive()
+    with pytest.raises(ValueError, match="on_error"):
+        filesystem(drive).get(
+            "root", str(tmp_path), recursive=True, on_error="typo"
+        )
+    assert not requests
+
+
+def test_recursive_ignore_still_raises_for_a_refused_binary_download(
+    mock_drive, tmp_path
+):
+    drive, _ = mock_drive(
+        listing(NOTE), error_response(403, "cannotDownloadFile")
+    )
+    with pytest.raises(ApiRequestError) as exc:
+        filesystem(drive).get(
+            "root", str(tmp_path / "out"), recursive=True, on_error="ignore"
+        )
+    assert exc.value.GetField("reason") == "cannotDownloadFile"
+
+
+def test_recursive_get_below_shortcut_reads_both_same_name_folders(
+    mock_drive, tmp_path
+):
+    shadow = dict(NOTE, id="0", name="sub")
+    drive, _ = mock_drive(
+        listing(folder_link("portal", "A")),
+        response({"mimeType": FOLDER_MIME_TYPE}),
+        listing(shadow, folder("sub", "B"), folder("sub", "C")),
+        listing(
+            dict(NOTE, id="c", name="right", parents=["C"]),
+            dict(NOTE, id="b", name="left", parents=["B"]),
+        ),
+        DOWNLOAD,
+        DOWNLOAD,
+    )
+    out = tmp_path / "out"
+    filesystem(drive).get("root/portal/sub", str(out), recursive=True)
+    assert {p.name: p.read_bytes() for p in out.iterdir()} == {
+        "left": DOWNLOAD[1],
+        "right": DOWNLOAD[1],
+    }
+
+
+def test_binary_download_replaces_a_distinct_destination_symlink(
+    mock_drive, tmp_path
+):
+    first, alias = tmp_path / "first", tmp_path / "alias"
+    try:
+        alias.symlink_to(first)
+    except OSError as error:
+        pytest.skip(f"symlinks unavailable: {error}")
+    drive, requests = mock_drive(
+        listing(NOTE), DOWNLOAD, note_of(b"new"), ({"status": "200"}, b"new")
+    )
+    filesystem(drive).get(["root/note", "root/note"], [str(first), str(alias)])
+    assert first.read_bytes() == DOWNLOAD[1]
+    assert not alias.is_symlink()
+    assert alias.read_bytes() == b"new"
+    assert len(requests) == 4
+
+
 @pytest.mark.parametrize(
     "size,checksum",
     [(4, "wrong"), (5, hashlib.md5(b"data").hexdigest()), (5, None)],
@@ -7094,7 +7615,6 @@ def test_cold_bare_folder_read_checks_the_root(mock_drive, trashed, mount):
     root = dict(folder("folder", "D"), trashed=trashed)
     replies = (
         error_response(403, "fileNotDownloadable"),
-        error_response(403, "fileNotExportable"),
         response(root),
     )
     drive, requests = mock_drive(*replies, *replies)
@@ -7119,11 +7639,10 @@ def test_cold_metadata_failure_uses_one_retry_budget(
     mocker.patch("time.sleep")
     attempts = 4 if timeout else 16
     requests, on_request = fail_requests(
-        range(3, 3 + attempts) if timeout else (), TimeoutError("timeout")
+        range(2, 2 + attempts) if timeout else (), TimeoutError("timeout")
     )
     drive, _ = mock_drive(
         error_response(403, "fileNotDownloadable"),
-        error_response(403, "fileNotExportable"),
         *[error_response(503, "backendError")] * attempts,
         on_request=on_request,
     )
@@ -7132,17 +7651,18 @@ def test_cold_metadata_failure_uses_one_retry_budget(
     if not timeout:
         assert caught.value.GetField("reason") == "backendError"
         assert caught.value.__cause__.resp.status == 503
-    assert len(requests) == 2 + attempts
-    assert all("mimeType" in query(req)["fields"][0] for req in requests[2:])
+    assert len(requests) == 1 + attempts
+    assert all("mimeType" in query(req)["fields"][0] for req in requests[1:])
 
 
 @pytest.mark.parametrize("kind", ["shortcut", "spreadsheet"])
 def test_bare_workspace_refusals_reuse_root_type(mock_drive, tmp_path, kind):
     meta = response({"mimeType": f"application/vnd.google-apps.{kind}"})
     refusal = error_response(403, "fileNotExportable")
-    export = [refusal] if kind == "spreadsheet" else []
+    # Sheets are exported. A broken shortcut needs its target metadata.
+    follow = refusal if kind == "spreadsheet" else response({})
     drive, requests = mock_drive(
-        error_response(403, "fileNotDownloadable"), refusal, meta, *export
+        error_response(403, "fileNotDownloadable"), meta, follow, follow
     )
     fs = filesystem(drive, "I")
     with pytest.raises(FileNotDownloadableError):
@@ -7150,11 +7670,11 @@ def test_bare_workspace_refusals_reuse_root_type(mock_drive, tmp_path, kind):
     assert len(requests) == 3
     with pytest.raises(FileNotDownloadableError):
         fs.cat_file("I")
-    assert len(requests) == 3 + len(export)
-    drive, requests = mock_drive(meta, *export)
+    assert len(requests) == 4
+    drive, requests = mock_drive(meta, follow)
     with pytest.raises(FileNotDownloadableError):
         filesystem(drive, "I").get_file("I", tmp_path / "new" / "file")
-    assert len(requests) == 1 + len(export)
+    assert len(requests) == 2
     assert not (tmp_path / "new").exists()
 
 
@@ -7180,6 +7700,191 @@ def test_du_of_a_bare_file_or_missing_path(
     result = filesystem(drive, root).du(path, total=total)
     assert result == (sum(expected.values()) if total else expected)
     assert len(requests) == 1
+
+
+def test_recursive_get_keeps_all_real_folders_beside_a_folder_shortcut(
+    mock_drive, tmp_path
+):
+    link = dict(folder_link("dup", "missing"), id="0")
+    drive, _ = mock_drive(
+        listing(folder_link("portal", "A")),
+        response({"mimeType": FOLDER_MIME_TYPE}),
+        listing(folder("dup", "B"), folder("dup", "C"), link),
+        listing(
+            dict(NOTE, name="left", parents=["B"]),
+            dict(NOTE, id="R", name="right", parents=["C"]),
+        ),
+        DOWNLOAD,
+        DOWNLOAD,
+    )
+    out = tmp_path / "out"
+    filesystem(drive).get("root/portal", str(out), recursive=True)
+    assert {p.name for p in (out / "dup").iterdir()} == {"left", "right"}
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_recursive_get_keeps_an_empty_real_folder_beside_a_lower_id_shortcut(
+    mock_drive, tmp_path, caplog, explicit
+):
+    siblings = listing(
+        folder("dup", "B"), dict(folder_link("dup", "missing"), id="0")
+    )
+    drive, requests = mock_drive(siblings, listing())
+    out = tmp_path / "out"
+    filesystem(drive).get(
+        "root/dup" if explicit else "root", str(out), recursive=True
+    )
+    assert (out if explicit else out / "dup").is_dir()
+    assert "Skipping" not in caplog.text
+    assert len(requests) == 2
+
+
+def test_bounded_get_filters_a_real_folder_with_a_lower_id_shortcut(
+    mock_drive, tmp_path
+):
+    siblings = listing(
+        folder("dup", "B"), dict(folder_link("dup", "missing"), id="0"), NOTE
+    )
+    drive, _ = mock_drive(siblings, DOWNLOAD)
+    out = tmp_path / "out"
+    filesystem(drive).get("root", str(out) + "/", recursive=True, maxdepth=1)
+    assert (out / "note").read_bytes() == DOWNLOAD[1]
+    assert not (out / "dup").exists()
+
+
+@pytest.mark.parametrize(
+    "source,warm", [("root/dup", False), ("root/dup", True), ("root", False)]
+)
+def test_recursive_get_traverses_a_real_folder_beside_a_lower_id_file(
+    mock_drive, tmp_path, source, warm
+):
+    siblings = listing(dict(NOTE, name="dup", id="0"), folder("dup", "B"))
+    drive, requests = mock_drive(siblings, listing(NOTE), DOWNLOAD)
+    fs = filesystem(drive)
+    if warm:
+        fs.ls("root")
+    out = tmp_path / "out"
+    fs.get(source, str(out), recursive=True)
+    dest = out / "dup" if source == "root" else out
+    assert (dest / "note").read_bytes() == DOWNLOAD[1]
+    assert urlsplit(requests[-1][0]).path.endswith("/files/" + NOTE["id"])
+
+
+def test_directory_glob_includes_empty_real_folder_beside_shortcut(
+    mock_drive, tmp_path
+):
+    siblings = listing(
+        folder("dup", "B"), dict(folder_link("dup", "missing"), id="0")
+    )
+    drive, _ = mock_drive(siblings, listing(), listing())
+    out = tmp_path / "out"
+    filesystem(drive).get("root/dup/**/", str(out), recursive=True)
+    assert out.is_dir()
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_folder_shortcut_only_takes_precedence_before_the_last_segment(
+    mock_drive, tmp_path, nested
+):
+    file = dict(NOTE, name="item", id="0")
+    shortcut = dict(folder_link("item", "B"), id="1")
+    drive, requests = mock_drive(
+        listing(folder_link("portal", "A")),
+        response({"mimeType": FOLDER_MIME_TYPE}),
+        listing(file, shortcut),
+        *(
+            [response({"mimeType": FOLDER_MIME_TYPE}), listing(NOTE)]
+            if nested
+            else []
+        ),
+        DOWNLOAD,
+    )
+    path = "root/portal/item" + ("/note" if nested else "")
+    out = tmp_path / "out"
+    filesystem(drive).get(path, str(out), recursive=True)
+    assert out.read_bytes() == DOWNLOAD[1]
+    assert urlsplit(requests[-1][0]).path.endswith(
+        "/files/" + (NOTE["id"] if nested else "0")
+    )
+
+
+@pytest.mark.parametrize("descendant_first", [False, True])
+def test_recursive_get_selects_each_explicit_shortcut_path_independently(
+    mock_drive,
+    tmp_path,
+    descendant_first,
+):
+    siblings = listing(
+        dict(NOTE, name="portal", id="0"),
+        dict(folder_link("portal", "A"), id="1"),
+    )
+    through_shortcut = [
+        siblings,
+        response({"mimeType": FOLDER_MIME_TYPE}),
+        listing(NOTE),
+    ]
+    prefix, nested = "root/portal", "root/portal/note"
+    if descendant_first:
+        sources = [nested, prefix]
+        lookups = [*through_shortcut, siblings]
+    else:
+        sources = [prefix, nested]
+        lookups = [siblings, *through_shortcut]
+    drive, requests = mock_drive(*lookups, siblings, DOWNLOAD, DOWNLOAD)
+    filesystem(drive).get(sources, str(tmp_path), recursive=True)
+    assert (tmp_path / "portal").read_bytes() == DOWNLOAD[1]
+    assert (tmp_path / "note").read_bytes() == DOWNLOAD[1]
+    assert [
+        urlsplit(r[0]).path.rsplit("/", 1)[-1]
+        for r in requests
+        if query(r).get("alt") == ["media"]
+    ] == ["0", NOTE["id"]]
+
+
+def test_missing_intermediate_shortcut_keeps_the_explicit_file(
+    mock_drive, tmp_path, caplog
+):
+    siblings = listing(
+        dict(NOTE, name="portal", id="0"),
+        dict(folder_link("portal", "gone"), id="1"),
+    )
+    drive, requests = mock_drive(
+        siblings,
+        siblings,
+        error_response(404, "notFound"),
+        siblings,
+        siblings,
+        DOWNLOAD,
+    )
+    filesystem(drive).get(
+        ["root/portal", "root/portal/note"], str(tmp_path), recursive=True
+    )
+    assert (tmp_path / "portal").read_bytes() == DOWNLOAD[1]
+    assert not (tmp_path / "note").exists()
+    assert "Skipping root/portal" in caplog.text
+    assert urlsplit(requests[-1][0]).path.endswith("/files/0")
+
+
+def test_recursive_pathlike_source_keeps_its_local_filename(
+    mock_drive, tmp_path
+):
+    drive, _ = mock_drive(listing(NOTE), DOWNLOAD)
+    out = tmp_path / "out"
+    filesystem(drive).get(PurePosixPath("root/note"), str(out), recursive=True)
+    assert (out / "note").read_bytes() == DOWNLOAD[1]
+
+
+@pytest.mark.parametrize("name", ["", "directory", "new/", "new/.", "new/.."])
+def test_invalid_export_destination_does_not_request_content(
+    mock_drive, tmp_path, name
+):
+    (tmp_path / "directory").mkdir()
+    out = str(tmp_path) + os.sep + name if name else ""
+    drive, requests = mock_drive(listing(GOOGLE_DOC))
+    with pytest.raises(IsADirectoryError if name else FileNotFoundError):
+        filesystem(drive).get_file("root/doc", out)
+    assert len(requests) == 1
+    assert not (tmp_path / "new").exists()
 
 
 def test_exists_learns_file_beside_a_listed_folder(mock_drive):

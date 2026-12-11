@@ -11,9 +11,38 @@ from pydrive2.drive import GoogleDrive
 from pydrive2.files import ApiRequestError
 from pydrive2.test.http_mock import error_response, query, response
 from pydrive2.test.test_util import (
+    delete_run_folder,
     new_app_data_test_name,
     remove_old_app_data_items,
 )
+
+
+@pytest.mark.parametrize(
+    "failure,reply",
+    [
+        (BrokenPipeError, response({})),
+        (ConnectionAbortedError, error_response(404, "notFound")),
+    ],
+)
+def test_run_folder_cleanup_reconnects_after_a_lost_delete(
+    mock_drive, mocker, failure, reply
+):
+    attempts = []
+
+    def disconnect(request):
+        attempts.append(request)
+        raise failure()
+
+    drive, _ = mock_drive(on_request=disconnect)
+    fresh, retried = mock_drive(reply)
+    transport = fresh.auth.thread_local.http
+    close = mocker.patch.object(transport, "close", create=True)
+    mocker.patch.object(drive.auth, "Get_Http_Object", return_value=transport)
+    delete_run_folder(drive.CreateFile({"id": "session-id"}))
+    assert [(r[1], urlsplit(r[0]).path) for r in [*attempts, *retried]] == [
+        ("DELETE", "/drive/v3/files/session-id")
+    ] * 2
+    close.assert_called_once_with()
 
 
 def test_app_data_cleanup_only_deletes_old_marked_root_items(

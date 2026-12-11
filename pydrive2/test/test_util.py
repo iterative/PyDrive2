@@ -3,6 +3,7 @@ import posixpath
 import random
 import re
 import time
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from itertools import chain
 from pathlib import Path
@@ -112,8 +113,17 @@ def pydrive_list_item(drive, query, max_results=1000):
 
 
 def delete_run_folder(folder):
+    def delete():
+        try:
+            folder.Delete()
+        except (ConnectionError, TimeoutError):
+            # The session's connection may have been idle throughout the tests.
+            # Repeating a delete by ID is safe even if Drive received the first one.
+            with closing(folder.auth.Get_Http_Object()) as http:
+                folder.Delete(param={"http": http})
+
     try:
-        pydrive_retry(folder.Delete)
+        pydrive_retry(delete)
     except ApiRequestError as error:
         if error.error["code"] != 404:
             raise

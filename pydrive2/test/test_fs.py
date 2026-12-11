@@ -11,6 +11,7 @@ import uuid
 from concurrent import futures
 from io import BytesIO, StringIO
 from urllib.parse import parse_qsl, urlsplit
+from zipfile import ZipFile
 
 import fsspec
 import pytest
@@ -1026,20 +1027,21 @@ def workspace_files(new_file, run_folder):
     return f"{run_folder['name']}/{name}"
 
 
-def test_cat_file_of_a_google_doc_returns_its_text(fs, workspace_files):
-    assert fs.cat_file(f"root/{workspace_files}").endswith(b"text")
-
-
 @pytest.mark.parametrize(
-    ("suffix", "message"),
-    [("-link", "shortcuts"), ("-sheet", "text/csv")],
-    ids=["shortcut", "sheet"],
+    ("suffix", "member"),
+    [
+        ("", "word/document.xml"),
+        ("-link", "word/document.xml"),
+        ("-sheet", "xl/workbook.xml"),
+    ],
+    ids=["doc", "shortcut", "sheet"],
 )
-def test_cat_file_of_a_shortcut_or_a_sheet_raises_file_not_downloadable(
-    fs, workspace_files, suffix, message
+def test_named_workspace_read_returns_the_office_format(
+    fs, workspace_files, suffix, member
 ):
-    with pytest.raises(FileNotDownloadableError, match=message):
-        fs.cat_file(f"root/{workspace_files}{suffix}")
+    data = fs.cat_file(f"root/{workspace_files}{suffix}")
+    with ZipFile(BytesIO(data)) as archive:
+        assert member in archive.namelist()
 
 
 def test_cat_file_of_a_cold_folder_id_raises_is_a_directory(
@@ -1719,6 +1721,97 @@ def test_folder_id_root_trashed_by_another_client_is_missing_with_or_without_cac
 
 
 @pytest.fixture
+def google_files(fs, remote_dir, remote_dir_id):
+    """A folder of Google files, a plain file and shortcuts."""
+    fs.pipe_file(remote_dir + "/data.txt", b"data")
+
+    def create(name, kind, **metadata):
+        item = fs.client.CreateFile(
+            {
+                "name": name,
+                "mimeType": f"application/vnd.google-apps.{kind}",
+                "parents": [remote_dir_id],
+                **metadata,
+            }
+        )
+        pydrive_retry(item.Upload)
+        return item
+
+    document = create("doc", "document")
+    create("sheet", "spreadsheet")
+    create("slides", "presentation")
+    create("drawing", "drawing")
+    create("form", "form")
+    create(
+        "doc-link", "shortcut", shortcutDetails={"targetId": document["id"]}
+    )
+    # The shortcut points at the folder it is in.
+    create(
+        "folder-link", "shortcut", shortcutDetails={"targetId": remote_dir_id}
+    )
+    return remote_dir
+
+
+def test_recursive_get_after_google_files_writes_office_files_and_skips_the_rest(
+    fs, tmp_path, google_files, caplog
+):
+    archive = f"{google_files}/archive"
+    fs.makedirs(archive)
+    fs.pipe_file(f"{archive}/note.txt", b"archive")
+    alias = fs.client.CreateFile(
+        {
+            "name": "old-reports",
+            "parents": [fs._get_item_id(google_files)],
+            "mimeType": "application/vnd.google-apps.shortcut",
+            "shortcutDetails": {"targetId": fs._get_item_id(archive)},
+        }
+    )
+    pydrive_retry(alias.Upload)
+    target = tmp_path / "target"
+    fs.get(google_files, str(target), recursive=True)
+    office = ["doc-link.docx", "doc.docx", "sheet.xlsx", "slides.pptx"]
+    assert sorted(os.listdir(target)) == sorted(
+        [*office, "data.txt", "drawing.svg", "archive", "old-reports"]
+    )
+    for directory in ("archive", "old-reports"):
+        assert (target / directory / "note.txt").read_bytes() == b"archive"
+    assert {name: (target / name).read_bytes()[:2] for name in office} == (
+        dict.fromkeys(office, b"PK")
+    )
+    assert b"<svg" in (target / "drawing.svg").read_bytes()
+    assert (target / "data.txt").read_bytes() == b"data"
+    skipped = [m for m in caplog.messages if m.startswith("Skipping ")]
+    assert (
+        f"Skipping {google_files}/folder-link: folder shortcut points to an ancestor"
+        in skipped
+    )
+    assert sorted(m.split(":")[0] for m in skipped) == [
+        f"Skipping {google_files}/folder-link",
+        f"Skipping {google_files}/form",
+    ]
+
+
+def test_google_doc_opens_as_docx_by_path_and_by_id(
+    fs, workspace_files, service_auth
+):
+    path = f"root/{workspace_files}"
+    assert fs.cat_file(path)[:2] == b"PK"
+    for name in (path, path + "-link"):
+        item_id = fs._get_item_id(name)
+        mounted = GDriveFileSystem(item_id, service_auth)
+        with mounted.open(item_id) as stream:
+            assert stream.read(2) == b"PK"
+
+
+@pytest.mark.parametrize("name", ["form", "folder-link"])
+def test_cat_file_after_an_item_with_no_download_raises(
+    fs, google_files, name
+):
+    with pytest.raises(FileNotDownloadableError):
+        fs.cat_file(f"{google_files}/{name}")
+
+
+@pytest.fixture
 def downloads(service_auth, monkeypatch):
     """The range asked for and the bytes received in each download."""
     http = service_auth.Get_Http_Object()
@@ -1979,7 +2072,8 @@ def test_get_file_of_a_google_doc_writes_its_export_unchecked(
 ):
     path = "root/" + workspace_files
     fs.get_file(path, tmp_path / "doc")
-    assert (tmp_path / "doc").read_bytes() == fs.cat_file(path)
+    with ZipFile(tmp_path / "doc") as document:
+        assert b">text<" in document.read("word/document.xml")
 
 
 def traced_peak(call):

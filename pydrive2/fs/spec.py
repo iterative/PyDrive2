@@ -14,9 +14,9 @@ import tempfile
 import threading
 import time
 from collections import deque
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import wraps
 from glob import has_magic
 from http.client import HTTPException, IncompleteRead
@@ -48,13 +48,12 @@ from pydrive2.auth import (
 )
 from pydrive2.drive import GoogleDrive
 from pydrive2.files import (
+    _EXPORT_FORMAT_REFUSALS,
     FOLDER_MIME_TYPE,
     SHORTCUT_MIME_TYPE,
-    WORKSPACE_EXPORT_TYPES,
     ApiRequestError,
     FileNotDownloadableError,
     _FileMetadataPages,
-    _is_binary_mime_type,
 )
 from pydrive2.fs.cache import DirectoryCache, KnownFile
 from pydrive2.fs.utils import IterStream
@@ -63,8 +62,10 @@ from pydrive2.settings import InvalidConfigError
 logger = logging.getLogger(__name__)
 
 _INFO_FIELDS = "mimeType,size,md5Checksum"
+_SHORTCUT_FIELDS = "shortcutDetails(targetId,targetMimeType)"
 _LIST_FIELDS = (
-    f"nextPageToken,incompleteSearch,files(id,name,parents,{_INFO_FIELDS})"
+    "nextPageToken,incompleteSearch,"
+    f"files(id,name,parents,{_INFO_FIELDS},{_SHORTCUT_FIELDS})"
 )
 # Folders, Google Docs, Sheets and the like, and shortcuts.
 _WORKSPACE_TYPE_PREFIX = "application/vnd.google-apps."
@@ -94,6 +95,32 @@ _LIST_ALL_SCOPES = {
     for suffix in ("", ".readonly", ".metadata", ".metadata.readonly")
 }
 _APP_DATA_SCOPES = {_DRIVE_SCOPE + ".appdata", _DRIVE_SCOPE + ".appfolder"}
+_EXPORT_REFUSALS = _EXPORT_FORMAT_REFUSALS | {
+    "cannotDownloadFile",
+    "exportSizeLimitExceeded",
+}
+# rclone's default --drive-export-formats: the extension and export type.
+_EXPORT_FORMATS = {
+    "application/vnd.google-apps.document": (
+        ".docx",
+        (
+            "application/vnd.openxmlformats-officedocument"
+            ".wordprocessingml.document"
+        ),
+    ),
+    "application/vnd.google-apps.spreadsheet": (
+        ".xlsx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ),
+    "application/vnd.google-apps.presentation": (
+        ".pptx",
+        (
+            "application/vnd.openxmlformats-officedocument"
+            ".presentationml.presentation"
+        ),
+    ),
+    "application/vnd.google-apps.drawing": (".svg", "image/svg+xml"),
+}
 
 COMMON_SETTINGS = {
     "get_refresh_token": True,
@@ -113,10 +140,13 @@ class _ListedChild:
     ambiguous: bool
     size: int | None
     checksum: str | None
+    target_id: str | None = None
+    target_mime_type: str | None = None
 
     @classmethod
     def from_drive(cls, parent, item):
         size = item.get("size")
+        target = item.get("shortcutDetails") or {}
         return cls(
             id=item["id"],
             parent=parent,
@@ -126,6 +156,8 @@ class _ListedChild:
             ambiguous=len(item.get("parents", ())) > 1,
             size=int(size) if size is not None else None,
             checksum=item.get("md5Checksum"),
+            target_id=target.get("targetId"),
+            target_mime_type=target.get("targetMimeType"),
         )
 
     @property
@@ -138,6 +170,364 @@ class _ListedChild:
         if self.is_folder:
             return _directory_entry(name)
         return _regular_file_entry(name, self.size, self.checksum)
+
+    @property
+    def folder_target(self):
+        if (
+            self.mime_type == SHORTCUT_MIME_TYPE
+            and self.target_mime_type == FOLDER_MIME_TYPE
+        ):
+            return self.target_id
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class _Download:
+    """What a read of a path downloads, and how Drive exports it."""
+
+    path: str
+    item_id: str
+    export_type: str | None = None
+    extension: str = ""
+    shortcut: bool = False
+    size: int | None = None
+    checksum: str | None = None
+
+
+@dataclass(slots=True)
+class _LinkedDirectory:
+    fs: "GDriveFileSystem"
+    id: str
+    ancestors: frozenset[str]
+    # Physical parent edges are shared by all directories in this subtree.
+    parents: dict[str, str | None] = field(default_factory=dict)
+
+
+@dataclass(slots=True, repr=False)
+class _GetCall:
+    """One get() call, which names local files after remote ones."""
+
+    recursive: bool
+    explicit_sources: set[str]
+    refused_exports: list[str] | None
+    written: set[str] = field(default_factory=set)
+    file_ids: set[tuple[int, int]] = field(default_factory=set)
+    # Aliases belong to this download. Never publish them in the directory
+    # cache used to resolve uploads, moves and deletes.
+    linked_dirs: dict[str, dict[str, _LinkedDirectory]] = field(
+        default_factory=dict
+    )
+    linked_files: dict[str, _ListedChild] = field(default_factory=dict)
+    targets: dict[str, "GDriveFileSystem | None"] = field(default_factory=dict)
+    real_dirs: set[str] = field(default_factory=set)
+
+    def _folder_target(self, fs, path, target, ancestors, *, explicit):
+        if target in ancestors:
+            logger.warning(
+                "Skipping %s: folder shortcut points to an ancestor", path
+            )
+            return None
+        if target not in self.targets:
+            target_fs = GDriveFileSystem(
+                target, google_auth=fs.client.auth, skip_instance_cache=True
+            )
+            try:
+                metadata = target_fs._get_root_metadata()
+            except FileNotFoundError:
+                metadata = {}
+            self.targets[target] = (
+                target_fs
+                if metadata.get("mimeType") == FOLDER_MIME_TYPE
+                else None
+            )
+        mount = self.targets[target]
+        if mount is None:
+            message = (
+                f"{path} is a shortcut to a folder that is gone "
+                "or not shared with this account"
+            )
+            if explicit:
+                raise FileNotDownloadableError(message)
+            logger.warning("Skipping %s: %s", path, message)
+            return None
+        return _LinkedDirectory(mount, target, ancestors)
+
+    def link_folder(self, fs, path, target, ancestors):
+        branch = self._folder_target(
+            fs, path, target, ancestors, explicit=path in self.explicit_sources
+        )
+        if branch is not None:
+            self.linked_dirs.setdefault(path, {})[branch.id] = branch
+        return branch
+
+    def resolve_link_child(self, fs, root, base, last, match):
+        """Resolve a source such as root/link/subdir without caching alias paths."""
+        link = min(
+            (item for item in match.files if item.folder_target),
+            key=attrgetter("id"),
+            default=None,
+        )
+        if link is None:
+            return _PathMatch([])
+        path = posixpath.join(root, last)
+        first = self._folder_target(
+            fs, path, link.folder_target, frozenset(), explicit=False
+        )
+        if first is None:
+            return _PathMatch([])
+        # A prefix may select a regular file when requested as a separate source.
+        branches = {first.id: first}
+        destination = posixpath.join(root, base)
+        for name in base[len(last) + 1 :].split("/"):
+            children: list[tuple[_ListedChild, _LinkedDirectory]] = []
+            for branch in branches.values():
+                mount = branch.fs
+                with mount._dirs.listing(
+                    mount._dirs.generation, [branch.id], name=name
+                ) as listing:
+                    children.extend(
+                        (item, branch)
+                        for item in mount._list_children(listing)
+                    )
+            path = posixpath.join(path, name)
+            branches = {}
+            for item, branch in children:
+                if item.is_folder:
+                    ancestors = self.ancestors(
+                        branch.fs, branch.id, branch.parents, branch.ancestors
+                    )
+                    branches[item.id] = _LinkedDirectory(
+                        branch.fs, item.id, ancestors
+                    )
+            if branches:
+                continue
+            if path != destination:
+                # Only folder shortcuts can supply the next path segment.
+                children = [row for row in children if row[0].folder_target]
+            if not children:
+                return _PathMatch([])
+            item, branch = min(children, key=lambda row: row[0].id)
+            if item.folder_target:
+                ancestors = self.ancestors(
+                    branch.fs, branch.id, branch.parents, branch.ancestors
+                )
+                target = self._folder_target(
+                    branch.fs,
+                    path,
+                    item.folder_target,
+                    ancestors,
+                    explicit=path == destination
+                    and path in self.explicit_sources,
+                )
+                if target is None:
+                    return _PathMatch([])
+                branches[target.id] = target
+            else:
+                self.linked_files[path] = item
+                return _PathMatch([], [item])
+        self.linked_dirs.setdefault(destination, {}).update(branches)
+        return _PathMatch(list(branches))
+
+    def ancestors(self, fs, parent, parents, inherited):
+        ids = set(inherited)
+        while parent is not None and parent not in ids:
+            ids.add(parent)
+            if parent in _ROOT_ALIASES:
+                ids.add(fs._canonical_id(parent))
+            parent = parents.get(parent)
+        return frozenset(ids)
+
+    def _select_children(self, parent, siblings):
+        real_folders = {item.name for item in siblings if item.is_folder}
+        shadowed = {
+            item.name
+            for item in siblings
+            if not item.is_folder and item.name in real_folders
+        }
+        self.real_dirs.update(
+            posixpath.join(parent, name) for name in shadowed
+        )
+        names = {
+            item.name for item in siblings if item.folder_target
+        } - real_folders
+        if not names and not shadowed:
+            return siblings
+        preferred = _preferred_ids(
+            (item for item in siblings if item.name in names), True
+        )
+        return [
+            item
+            for item in siblings
+            if (item.is_folder or item.name not in shadowed)
+            and item.id == preferred.get(item.name, item.id)
+        ]
+
+    def _follow_shortcut(
+        self, mount, path, item, parents, inherited, prefix, limit, pending
+    ):
+        chain = self.ancestors(mount, item.parent, parents, inherited)
+        branch = self.link_folder(mount, path, item.folder_target, chain)
+        if branch is None:
+            return None
+        remaining = (
+            None
+            if limit is None
+            else limit - (path.count("/") - prefix.count("/"))
+        )
+        if remaining is None or remaining > 0:
+            pending.append(
+                (
+                    branch.fs,
+                    path,
+                    [branch.id],
+                    branch.fs._dirs.generation,
+                    remaining,
+                    chain,
+                )
+            )
+        return replace(item, mime_type=FOLDER_MIME_TYPE)
+
+    def walk(self, fs, start, ids, generation, maxdepth, fields):
+        pending = [(fs, start, ids, generation, maxdepth, frozenset[str]())]
+        if start in self.linked_dirs:
+            grouped: dict[
+                tuple[GDriveFileSystem, frozenset[str]], list[str]
+            ] = {}
+            for branch in self.linked_dirs[start].values():
+                chain = self.ancestors(
+                    branch.fs,
+                    branch.parents.get(branch.id),
+                    branch.parents,
+                    branch.ancestors,
+                )
+                grouped.setdefault((branch.fs, chain), []).append(branch.id)
+            pending = [
+                (mount, start, ids, mount._dirs.generation, maxdepth, chain)
+                for (mount, chain), ids in grouped.items()
+            ]
+        while pending:
+            mount, prefix, ids, generation, limit, inherited = pending.pop()
+            parents: dict[str, str | None] = {}
+            linked = prefix in self.linked_dirs
+            for parent, children, complete in mount._walk_folders(
+                prefix,
+                ids,
+                generation,
+                limit,
+                fields,
+                download_ancestors=inherited,
+            ):
+                parents.update(
+                    (item.id, item.parent)
+                    for item in children
+                    if item.is_folder
+                )
+                children = self._select_children(parent, children)
+                if not linked and not any(
+                    item.folder_target for item in children
+                ):
+                    yield parent, children, complete
+                    continue
+                rows = []
+                for item in children:
+                    if not linked and not item.folder_target:
+                        rows.append(item)
+                        continue
+                    if (
+                        item.name in ("", ".", "..")
+                        or os.path.basename(item.name) != item.name
+                    ):
+                        raise ValueError(
+                            f"Cannot represent Drive name {item.name!r} under {parent}"
+                        )
+                    path = posixpath.join(parent, item.name)
+                    if item.is_folder:
+                        self.linked_dirs.setdefault(path, {})[item.id] = (
+                            _LinkedDirectory(
+                                mount, item.id, inherited, parents
+                            )
+                        )
+                    elif item.folder_target:
+                        item = self._follow_shortcut(
+                            mount,
+                            path,
+                            item,
+                            parents,
+                            inherited,
+                            prefix,
+                            limit,
+                            pending,
+                        )
+                        if item is None:
+                            continue
+                    else:
+                        previous = self.linked_files.get(path)
+                        if previous is None or item.id < previous.id:
+                            self.linked_files[path] = item
+                    rows.append(item)
+                yield parent, rows, complete
+
+
+class _RecursiveDownload(AbstractFileSystem):
+    """Give fsspec's get() this transfer's view of folder shortcuts."""
+
+    cachable = False
+
+    def __init__(self, fs, call):
+        super().__init__()
+        self.fs = fs
+        self.call = call
+
+    def expand_path(self, path, recursive=False, maxdepth=None, **kwargs):
+        return self.fs.expand_path(path, recursive, maxdepth, **kwargs)
+
+    def isdir(self, path):
+        path = self.fs._canonical_path(path)
+        if path in self.call.real_dirs or path in self.call.linked_dirs:
+            return True
+        if path in self.call.linked_files:
+            return False
+        return self.fs.isdir(path)
+
+    def get_file(self, rpath, lpath, **kwargs):
+        return self.fs.get_file(rpath, lpath, **kwargs)
+
+
+class _SkippedDownload(Exception):
+    """Unwind an incomplete local download after logging its omission."""
+
+
+def _download_of(
+    path,
+    item_id,
+    mime_type,
+    target_id=None,
+    target_type=None,
+    *,
+    size=None,
+    checksum=None,
+):
+    shortcut = mime_type == SHORTCUT_MIME_TYPE
+    if shortcut:
+        if not target_id:
+            raise FileNotDownloadableError(f"{path} has no shortcut target ID")
+        if target_type == FOLDER_MIME_TYPE:
+            raise FileNotDownloadableError(f"{path} is a shortcut to a folder")
+        item_id, mime_type = target_id, target_type
+    if mime_type in _EXPORT_FORMATS:
+        extension, export_type = _EXPORT_FORMATS[mime_type]
+        return _Download(path, item_id, export_type, extension, shortcut)
+    if mime_type and mime_type.startswith(_WORKSPACE_TYPE_PREFIX):
+        raise FileNotDownloadableError(
+            f"Drive has no download for {path} ({mime_type})"
+        )
+    return _Download(
+        path,
+        item_id,
+        shortcut=shortcut,
+        size=None if shortcut else size,
+        checksum=None if shortcut else checksum,
+    )
 
 
 @dataclass
@@ -849,6 +1239,11 @@ class GDriveFileSystem(AbstractFileSystem):
             )
         return root, base
 
+    def _canonical_path(self, path):
+        return posixpath.join(
+            *self._split_mounted_path(os.fspath(path))
+        ).rstrip("/")
+
     def _split_file_path(self, path):
         root, base = self._split_mounted_path(path)
         if not base:
@@ -912,6 +1307,7 @@ class GDriveFileSystem(AbstractFileSystem):
         path=None,
         *,
         fresh=False,
+        allow_trashed=False,
         fields="driveId,mimeType,trashed",
         missing_error=FileNotFoundError,
     ):
@@ -949,7 +1345,9 @@ class GDriveFileSystem(AbstractFileSystem):
                             "mimeType": item.get("mimeType"),
                         }
             # A trashed folder still lists its children for a while.
-            if item.get("trashed"):
+            if item.get("trashed") and (
+                not allow_trashed or item.get("mimeType") == FOLDER_MIME_TYPE
+            ):
                 raise FileNotFoundError(
                     errno.ENOENT, os.strerror(errno.ENOENT), path or self.root
                 )
@@ -1135,13 +1533,11 @@ class GDriveFileSystem(AbstractFileSystem):
         match, _ = self._lookup_path(base)
         return _select_item_id(path, match.ids)
 
-    def _lookup_item(self, path, *, lazy_root=False):
-        item_id, mime_type, _ = self._lookup_listed_item(
-            path, lazy_root=lazy_root
-        )
+    def _lookup_item(self, path):
+        item_id, mime_type, _ = self._lookup_listed_item(path)
         return item_id, mime_type
 
-    def _lookup_listed_item(self, path, *, lazy_root=False):
+    def _lookup_listed_item(self, path):
         """Return the selected ID, MIME type and available listing metadata."""
         root, base = self._split_mounted_path(path)
         hint = _TRANSFER_ITEM.get()
@@ -1153,11 +1549,7 @@ class GDriveFileSystem(AbstractFileSystem):
         if not base:
             if root in _ROOT_ALIASES:
                 return root, FOLDER_MIME_TYPE, None
-            metadata = (
-                self._root_metadata
-                if lazy_root
-                else self._get_root_metadata(path)
-            )
+            metadata = self._get_root_metadata(path)
             return root, metadata.get("mimeType"), None
         match, _ = self._lookup_path(base)
         item_id = _select_item_id(path, match.ids)
@@ -1165,6 +1557,95 @@ class GDriveFileSystem(AbstractFileSystem):
             return item_id, FOLDER_MIME_TYPE, None
         item = next(item for item in match.files if item.id == item_id)
         return item_id, item.mime_type, item
+
+    def _readable(
+        self, path, *, allow_trashed=False, listed=None, need_size=False
+    ):
+        """Resolve the Drive item and the representation used by local reads."""
+        _, base = self._split_mounted_path(path)
+        if listed is not None or base or self.root in _ROOT_ALIASES:
+            if listed is None:
+                _, mime_type, listed = self._lookup_listed_item(path)
+                if mime_type == FOLDER_MIME_TYPE:
+                    raise IsADirectoryError(
+                        errno.EISDIR, os.strerror(errno.EISDIR), path
+                    )
+            return _download_of(
+                path,
+                listed.id,
+                listed.mime_type,
+                listed.target_id,
+                listed.target_mime_type,
+                size=listed.size,
+                checksum=listed.checksum,
+            )
+        # A filesystem opened at a file ID knows its type from the root.
+        metadata = (
+            self._get_root_metadata(
+                path,
+                allow_trashed=allow_trashed,
+                fresh=True,
+                fields=f"driveId,trashed,{_INFO_FIELDS}",
+            )
+            if need_size
+            else self._get_root_metadata(path, allow_trashed=allow_trashed)
+        )
+        mime_type = metadata.get("mimeType")
+        if mime_type == FOLDER_MIME_TYPE:
+            raise IsADirectoryError(
+                errno.EISDIR, os.strerror(errno.EISDIR), path
+            )
+        if mime_type != SHORTCUT_MIME_TYPE:
+            return _download_of(
+                path,
+                self.root,
+                mime_type,
+                size=metadata.get("size") if need_size else None,
+                checksum=metadata.get("md5Checksum") if need_size else None,
+            )
+        # Only a shortcut opened by its own ID needs a request for its target.
+        root = self.client.CreateFile({"id": self.root})
+        _gdrive_retry_repeatable(root.FetchMetadata)(fields=_SHORTCUT_FIELDS)
+        target = root.get("shortcutDetails", {})
+        return _download_of(
+            path,
+            self.root,
+            mime_type,
+            target.get("targetId"),
+            target.get("targetMimeType"),
+        )
+
+    @contextmanager
+    def _download_errors(self, download, discovered):
+        try:
+            yield
+        except ApiRequestError as exc:
+            reason = exc.GetField("reason")
+            if download.shortcut and _is_not_found(exc):
+                message = (
+                    f"{download.path} is a shortcut to a file that is gone "
+                    "or not shared with this account"
+                )
+            elif (
+                download.export_type
+                and exc.error.get("code") in (400, 403)
+                and reason in _EXPORT_REFUSALS
+            ):
+                message = (
+                    f"Drive cannot export {download.path} as "
+                    f"{download.extension} ({reason})"
+                )
+                if (
+                    discovered is not None
+                    and discovered.refused_exports is not None
+                ):
+                    discovered.refused_exports.append(message)
+            else:
+                raise
+            if discovered is None:
+                raise FileNotDownloadableError(message) from exc
+            logger.warning("Skipping %s: %s", download.path, message)
+            raise _SkippedDownload from exc
 
     def _forget_new_ids(self):
         self._new_ids: dict[str, deque[str]] = {
@@ -1389,7 +1870,16 @@ class GDriveFileSystem(AbstractFileSystem):
                     listing.files.add((parent, names[file_path]))
         return entries
 
-    def _walk_folders(self, start, start_ids, generation, maxdepth, fields):
+    def _walk_folders(
+        self,
+        start,
+        start_ids,
+        generation,
+        maxdepth,
+        fields,
+        *,
+        download_ancestors=(),
+    ):
         frontier = dict.fromkeys(start_ids, start)
         to_list = self._dirs.warm_parents(frontier, maxdepth, generation)
         depth = 0
@@ -1415,6 +1905,18 @@ class GDriveFileSystem(AbstractFileSystem):
                     by_path[parent_path].extend(children.pop(parent))
                 else:
                     by_path[parent_path] = children.pop(parent)
+            if download_ancestors:
+                for parent_path, siblings in by_path.items():
+                    visible = []
+                    for item in siblings:
+                        if item.is_folder and item.id in download_ancestors:
+                            logger.warning(
+                                "Skipping %s: folder is already an ancestor",
+                                posixpath.join(parent_path, item.name),
+                            )
+                        else:
+                            visible.append(item)
+                    by_path[parent_path] = visible
             if depth == maxdepth:
                 for parent_path, siblings in by_path.items():
                     yield parent_path, siblings, complete
@@ -1463,6 +1965,7 @@ class GDriveFileSystem(AbstractFileSystem):
             withdirs,
             detail,
             glob_types_only=kwargs.get("_glob_types_only", False),
+            call=kwargs.get("_get_call"),
         )
 
     def _find(
@@ -1473,6 +1976,7 @@ class GDriveFileSystem(AbstractFileSystem):
         detail,
         *,
         directory_suffix="",
+        call=None,
         glob_types_only=False,
     ):
         # PyDrive2 1.x took detail as the second argument, and True is 1.
@@ -1488,35 +1992,82 @@ class GDriveFileSystem(AbstractFileSystem):
         listed = (
             active[1] if active is not None and active[0] is self else None
         )
-        resolver = self._resolver()
-        try:
-            match = resolver.resolve(
-                base,
-                folders_only=not ((withdirs and detail) or directory_suffix),
-            )
-        except FileNotFoundError:
-            # The root is in the trash, so nothing under it exists.
-            return {} if detail else []
         start = posixpath.join(root, base).rstrip("/")
+        if call is not None and not call.recursive:
+            call = None
+        if call and start in call.linked_dirs:
+            match = _PathMatch(list(call.linked_dirs[start]))
+            generation = None
+        elif call and start in call.linked_files:
+            item = call.linked_files[start]
+            return {start: item.entry(start)} if detail else [start]
+        else:
+            resolver = self._resolver()
+            try:
+                last, match = resolver._walk(
+                    base,
+                    folders_only=not (
+                        (withdirs and detail) or directory_suffix
+                    ),
+                )
+                if last != base:
+                    match = (
+                        call.resolve_link_child(self, root, base, last, match)
+                        if call
+                        else _PathMatch([])
+                    )
+            except FileNotFoundError:
+                return {} if detail else []
+            generation = resolver.generation
         check_empty_root = False
-        if not base and root not in _ROOT_ALIASES:
+        if (
+            not base
+            and root not in _ROOT_ALIASES
+            and not (call and start in call.linked_dirs)
+        ):
             if self._root_metadata.get("mimeType") == FOLDER_MIME_TYPE:
                 check_empty_root = withdirs
             else:
                 try:
-                    entry = self.info(start)
+                    if call:
+                        metadata = self._get_root_metadata(
+                            start,
+                            fresh=True,
+                            fields=f"driveId,trashed,{_INFO_FIELDS},{_SHORTCUT_FIELDS}",
+                        )
+                        entry = _file_entry(start, metadata)
+                    else:
+                        entry = self.info(start)
                 except FileNotFoundError:
                     return {} if detail else []
                 if entry["type"] == "file":
-                    return {start: entry} if detail else [start]
+                    if (
+                        not call
+                        or metadata.get("mimeType") != SHORTCUT_MIME_TYPE
+                    ):
+                        return {start: entry} if detail else [start]
+                    item = _ListedChild.from_drive(
+                        None, dict(metadata, id=root, name=root)
+                    )
+                    match = _PathMatch([], [item])
         file = min(match.files, key=lambda item: item.id, default=None)
         if not match.folders:
-            if file is not None:
+            if file is None:
+                return {} if detail else []
+            if call and file.folder_target:
+                if not call.link_folder(
+                    self, start, file.folder_target, frozenset()
+                ):
+                    return {} if detail else []
+                match.folders = [file.folder_target]
+                file = None
+            else:
                 if listed is not None:
                     listed.record(start, file)
                 return {start: file.entry(start)} if detail else [start]
-            return {} if detail else []
 
+        if call:
+            call.real_dirs.add(start)
         # Only fsspec consumes this mapping. It sorts the paths itself.
         glob_types: dict[str, dict] | None = (
             {} if detail and glob_types_only else None
@@ -1528,7 +2079,8 @@ class GDriveFileSystem(AbstractFileSystem):
             name = start + directory_suffix
             entry = _directory_entry(name) if detail else name
             if (
-                not directory_suffix
+                not call
+                and not directory_suffix
                 and detail
                 and file is not None
                 and file.id < min(match.folders)
@@ -1542,17 +2094,19 @@ class GDriveFileSystem(AbstractFileSystem):
             contents.append(file.entry(start))
         fields = (
             _LIST_FIELDS
-            if (detail and glob_types is None)
+            if call
+            or (detail and glob_types is None)
             or (listed is not None and listed.download)
             else _NAME_FIELDS
         )
-        for parent, children, complete in self._walk_folders(
-            start,
-            match.folders,
-            resolver.generation,
-            maxdepth,
-            fields,
-        ):
+        walk = (
+            call.walk(self, start, match.folders, generation, maxdepth, fields)
+            if call
+            else self._walk_folders(
+                start, match.folders, generation, maxdepth, fields
+            )
+        )
+        for parent, children, complete in walk:
             if listed is not None and not complete:
                 # The cache distrusts this listing, so lookups decide.
                 listed.invalidate()
@@ -1628,6 +2182,13 @@ class GDriveFileSystem(AbstractFileSystem):
 
             def isdir(path):
                 known = listed.lookup(path) if use_listed else None
+                call = kwargs.get("_get_call")
+                if (
+                    call
+                    and use_listed
+                    and (path in call.real_dirs or path in call.linked_dirs)
+                ):
+                    return True
                 return self.isdir(path) if known is None else known.is_folder
 
             paths = [p for p in paths if not trailing_sep(p) and not isdir(p)]
@@ -1662,25 +2223,32 @@ class GDriveFileSystem(AbstractFileSystem):
         finally:
             _TRANSFER_ITEM.reset(token)
 
-    def get(
+    def _get_with_call(
         self,
         rpath,
         lpath,
-        recursive=False,
-        callback=DEFAULT_CALLBACK,
-        maxdepth=None,
+        recursive,
+        callback,
+        maxdepth,
+        call,
         **kwargs,
     ):
         plan = self._plan_transfer(
-            rpath, recursive, maxdepth, download=True, **kwargs
+            rpath, recursive, maxdepth, download=True, _get_call=call, **kwargs
         )
         if plan is None:
-            return super().get(
+            fallback = (
+                _RecursiveDownload(self, call).get
+                if recursive
+                else super().get
+            )
+            return fallback(
                 rpath,
                 lpath,
                 recursive=recursive,
                 callback=callback,
                 maxdepth=maxdepth,
+                _get_call=call,
                 **kwargs,
             )
         rpaths, listed = plan
@@ -1700,9 +2268,14 @@ class GDriveFileSystem(AbstractFileSystem):
         for dst, src in callback.wrap(zip(lpaths, rpaths)):
             with (
                 callback.branched(src, dst) as child,
-                self._using_listed_item(src, listed.lookup(src)),
+                self._using_listed_item(
+                    src,
+                    None if src in call.linked_files else listed.lookup(src),
+                ),
             ):
-                self.get_file(src, dst, callback=child, **kwargs)
+                self.get_file(
+                    src, dst, callback=child, _get_call=call, **kwargs
+                )
 
         return None
 
@@ -2140,37 +2713,132 @@ class GDriveFileSystem(AbstractFileSystem):
                         observed,
                     )
 
+    def get(
+        self,
+        rpath,
+        lpath,
+        recursive=False,
+        callback=DEFAULT_CALLBACK,
+        maxdepth=None,
+        *,
+        on_error="raise",
+        **kwargs,
+    ):
+        """Copy files to local paths, exporting Google files as rclone does.
+
+        Google Docs, Sheets, Slides and Drawings are saved as .docx, .xlsx,
+        .pptx and .svg files. When the local name comes from the remote
+        name, it gets that extension. A recursive copy follows shortcuts
+        to files and folders and skips shortcuts back to an ancestor.
+        Google Forms are skipped with a warning. When two items get the same local
+        name, the first one is kept and the other is skipped with a warning.
+        Refused exports found during recursion are reported together after
+        the copy. Set on_error="ignore" to log and skip those exports.
+        """
+        if on_error not in ("raise", "ignore"):
+            raise ValueError("on_error must be 'raise' or 'ignore'")
+        if isinstance(rpath, (str, os.PathLike)):
+            sources = [rpath]
+        else:
+            rpath = list(rpath)
+            sources = rpath
+        call = _GetCall(
+            recursive,
+            {self._canonical_path(p) for p in sources} if recursive else set(),
+            [] if on_error == "raise" else None,
+        )
+        self._get_with_call(
+            rpath,
+            lpath,
+            recursive,
+            callback,
+            maxdepth,
+            call,
+            **kwargs,
+        )
+        if call.refused_exports:
+            raise FileNotDownloadableError("\n".join(call.refused_exports))
+
     def get_file(self, rpath, lpath, callback=None, block_size=None, **kwargs):
-        with _translate_not_found(rpath):
-            item_id, mime_type, listed = self._lookup_listed_item(rpath)
-            if mime_type == FOLDER_MIME_TYPE:
+        call = kwargs.get("_get_call")
+        with _translate_not_found(rpath), suppress(_SkippedDownload):
+            self._get_readable_file(
+                rpath, os.fspath(lpath), callback, block_size, call
+            )
+
+    def _get_readable_file(self, rpath, lpath, callback, block_size, call):
+        if call:
+            rpath = self._canonical_path(rpath)
+        discovered = (
+            call
+            if call and call.recursive and rpath not in call.explicit_sources
+            else None
+        )
+        try:
+            if call and (rpath in call.real_dirs or rpath in call.linked_dirs):
                 os.makedirs(lpath, exist_ok=True)
                 return
-            # Workspace files and files opened by ID come without a checksum.
-            checked = listed is not None and listed.checksum is not None
-            destination = _download_path(lpath)
-            with (
-                closing(
-                    self._open_stream(item_id, mime_type, block_size)
-                ) as stream,
-                _local_download(destination) as staged,
+            item = call.linked_files.get(rpath) if call else None
+            download = self._readable(rpath, listed=item)
+        except FileNotDownloadableError as exc:
+            if discovered is None:
+                raise
+            logger.warning("Skipping %s: %s", rpath, exc)
+            return
+        except IsADirectoryError:
+            os.makedirs(lpath, exist_ok=True)
+            return
+        if call is not None:
+            remote_name = posixpath.basename(rpath.rstrip("/"))
+            if os.path.basename(
+                lpath
+            ) == remote_name and not remote_name.casefold().endswith(
+                download.extension
             ):
-                written, digest = self._write_download(
-                    stream, staged, callback, checked
+                lpath += download.extension
+            # A Doc named "a" and a file named "a.docx" share a local name.
+            local_key = os.path.normcase(os.path.abspath(lpath))
+            # The volume may ignore case even when normcase preserves it.
+            collision = local_key in call.written
+            if not collision and call.file_ids:
+                with suppress(FileNotFoundError):
+                    existing = os.lstat(lpath)
+                    collision = (
+                        existing.st_dev,
+                        existing.st_ino,
+                    ) in call.file_ids
+            if collision:
+                logger.warning(
+                    "Skipping %s: another item was saved as %s", rpath, lpath
                 )
-                # As rclone does, compare the size and MD5 with the listing.
-                if checked and (written, digest) != (
-                    listed.size,
-                    listed.checksum,
-                ):
-                    raise OSError(
-                        errno.EIO,
-                        "The file changed or was corrupted during the "
-                        f"download: Drive listed {listed.size} bytes with "
-                        f"MD5 {listed.checksum}, and {written} bytes with "
-                        f"MD5 {digest} arrived",
-                        rpath,
-                    )
+                return
+        destination = _download_path(lpath)
+        checked = download.checksum is not None
+        with (
+            self._download_errors(download, discovered),
+            closing(self._download_stream(download, block_size)) as stream,
+            _local_download(destination) as staged,
+        ):
+            written, digest = self._write_download(
+                stream, staged, callback, checked
+            )
+            if checked and (written, digest) != (
+                download.size,
+                download.checksum,
+            ):
+                raise OSError(
+                    errno.EIO,
+                    "The file changed or was corrupted during the "
+                    f"download: Drive listed {download.size} bytes with "
+                    f"MD5 {download.checksum}, and {written} bytes with "
+                    f"MD5 {digest} arrived",
+                    rpath,
+                )
+        if call is not None:
+            call.written.add(local_key)
+            saved = os.lstat(lpath)
+            if saved.st_ino:
+                call.file_ids.add((saved.st_dev, saved.st_ino))
 
     @staticmethod
     def _write_download(stream, lpath, callback, hash_content):
@@ -2190,6 +2858,31 @@ class GDriveFileSystem(AbstractFileSystem):
                     callback.absolute_update(stream.progress)
         return stream.progress, md5.hexdigest() if md5 is not None else None
 
+    def _download_stream(self, download, block_size):
+        item = self.client.CreateFile({"id": download.item_id})
+        chunksize = (
+            block_size
+            if block_size not in (None, "default") and block_size > 0
+            else self.blocksize
+        )
+        return _gdrive_retry_repeatable(item._GetContentStream)(
+            chunksize,
+            acknowledge_abuse=self._acknowledge_abuse,
+            export_type=download.export_type,
+        )
+
+    def _open_reader(self, download, block_size):
+        with self._download_errors(download, None):
+            stream = self._download_stream(download, block_size)
+
+        read_chunk = _gdrive_retry_repeatable(stream.read)
+
+        def read():
+            with self._download_errors(download, None):
+                return read_chunk()
+
+        return IterStream(iter(read, None), on_close=stream.close)
+
     def _open(self, path, mode, block_size=None, **kwargs):
         if mode not in {"rb", "wb"}:
             raise ValueError(
@@ -2199,45 +2892,26 @@ class GDriveFileSystem(AbstractFileSystem):
             self._split_file_path(path)
             return GDriveBufferedWriter(self, path)
         with _translate_not_found(path):
-            # A bare file ID can be downloaded without a metadata request.
-            item_id, mime_type = self._lookup_item(path, lazy_root=True)
-            if mime_type == FOLDER_MIME_TYPE:
-                raise IsADirectoryError(
-                    errno.EISDIR, os.strerror(errno.EISDIR), path
-                )
-            return self._open_reader(item_id, mime_type, block_size)
-
-    def _open_reader(self, item_id, mime_type, block_size):
-        stream = self._open_stream(item_id, mime_type, block_size)
-        return IterStream(
-            iter(_gdrive_retry_repeatable(stream.read), None),
-            on_close=stream.close,
-        )
-
-    def _readable_root_type(self):
-        try:
-            mime_type = self._get_root_metadata().get("mimeType")
-        except Exception as exc:
-            # The metadata lookup already exhausted its own retries.
-            raise _NotRetried from exc
-        if mime_type == FOLDER_MIME_TYPE:
-            raise IsADirectoryError(
-                errno.EISDIR, os.strerror(errno.EISDIR), self.root
-            )
-        return mime_type
-
-    def _open_stream(self, item_id, mime_type, block_size):
-        item = self.client.CreateFile({"id": item_id, "mimeType": mime_type})
-        options = {"chunksize": self.blocksize}
-        if block_size not in (None, "default") and block_size > 0:
-            options["chunksize"] = block_size
-        # Classify a refused bare ID once, including the root's trash status.
-        if item_id == self.root and not mime_type:
-            options["get_source_type"] = self._readable_root_type
-        with _unwrap_not_retried():
-            return _gdrive_retry_repeatable(item._GetContentStream)(
-                acknowledge_abuse=self._acknowledge_abuse, **options
-            )
+            # Drive serves a trashed file by its ID, so a read by ID does too.
+            root, base = self._split_mounted_path(path)
+            if (
+                base
+                or root in _ROOT_ALIASES
+                or self._root_metadata.get("mimeType")
+            ):
+                download = self._readable(path, allow_trashed=True)
+            else:
+                # An uploaded file needs only the media request. A refused
+                # first chunk lets us look up the export or shortcut target.
+                try:
+                    return self._open_reader(_Download(path, root), block_size)
+                except ApiRequestError as exc:
+                    if not exc._is_media_refusal():
+                        raise
+                    download = self._readable(path, allow_trashed=True)
+                    if not download.export_type and not download.shortcut:
+                        raise
+            return self._open_reader(download, block_size)
 
     def du(self, path, total=True, maxdepth=None, withdirs=False, **kwargs):
         """Bytes used below a path, from one listing of the tree.
@@ -2268,79 +2942,61 @@ class GDriveFileSystem(AbstractFileSystem):
         )
         need_size = first < 0 and last is not None and last >= 0
         with _translate_not_found(path):
-            item_id, mime_type, size = self._file_for_range(
-                path, need_type=empty, need_size=need_size
+            root, base = self._split_mounted_path(path)
+            cold_id = (
+                not base
+                and root not in _ROOT_ALIASES
+                and not self._root_metadata.get("mimeType")
             )
-            self._check_range_type(path, mime_type)
+            try_media_first = cold_id and not empty and not need_size
+            download = (
+                _Download(path, root)
+                if try_media_first
+                else self._readable(path, need_size=need_size)
+            )
             if empty:
                 return b""
+            size = _content_size(download.size, download.checksum)
+            if need_size and download.shortcut and not download.export_type:
+                target = self.client.CreateFile({"id": download.item_id})
+                with self._download_errors(download, None):
+                    _gdrive_retry_repeatable(target.FetchMetadata)(
+                        fields="size,md5Checksum"
+                    )
+                size = _content_size(
+                    target.get("size"), target.get("md5Checksum")
+                )
             if size is not None:
                 first, last, _ = slice(first, last).indices(size)
                 if last <= first:
                     return b""
-            if mime_type not in WORKSPACE_EXPORT_TYPES and not (
-                need_size and size is None
-            ):
-                file = self.client.CreateFile({"id": item_id})
+
+            def read_range(target):
+                file = self.client.CreateFile({"id": target.item_id})
                 cut = last if last is not None and last < 0 else None
-                try:
+                with self._download_errors(target, None):
                     data = _gdrive_retry_repeatable(file._GetContentRange)(
                         first,
                         None if last is None or cut else last - 1,
                         acknowledge_abuse=self._acknowledge_abuse,
                     )
+                return data[:cut]
+
+            if not download.export_type and not (need_size and size is None):
+                try:
+                    return read_range(download)
                 except ApiRequestError as error:
-                    if (
-                        error.error.get("code") != 403
-                        or error.GetField("reason") != "fileNotDownloadable"
-                        or _is_binary_mime_type(mime_type)
-                    ):
+                    if not try_media_first or not error._is_media_refusal():
                         raise
-                    if not mime_type and item_id == self.root:
-                        mime_type = self._get_root_metadata(path).get(
-                            "mimeType"
-                        )
-                        self._check_range_type(path, mime_type)
-                        if _is_binary_mime_type(mime_type):
-                            raise
-                else:
-                    return data[:cut]
-            # An export has no stored byte range. Slice its content by the
-            # ID we resolved, even if the Drive name changes in the meantime.
+                    download = self._readable(path)
+                    if download.shortcut and not download.export_type:
+                        return read_range(download)
+                    if not download.export_type:
+                        raise
             with self._open_reader(
-                item_id, mime_type, kwargs.get("block_size")
+                download, kwargs.get("block_size")
             ) as reader:
                 return reader.read()[start:end]
-
-    def _file_for_range(self, path, *, need_type, need_size):
-        item_id, mime_type, item = self._lookup_listed_item(
-            path, lazy_root=not need_type
-        )
-        if item is not None:
-            return item_id, mime_type, _content_size(item.size, item.checksum)
-        if need_size and (not mime_type or _is_binary_mime_type(mime_type)):
-            metadata = self._get_root_metadata(
-                path, fresh=True, fields=f"driveId,trashed,{_INFO_FIELDS}"
-            )
-            return (
-                item_id,
-                metadata.get("mimeType"),
-                _content_size(
-                    metadata.get("size"), metadata.get("md5Checksum")
-                ),
-            )
-        return item_id, mime_type, None
-
-    @staticmethod
-    def _check_range_type(path, mime_type):
-        if mime_type == FOLDER_MIME_TYPE:
-            raise IsADirectoryError(
-                errno.EISDIR, os.strerror(errno.EISDIR), path
-            )
-        if mime_type == SHORTCUT_MIME_TYPE:
-            raise FileNotDownloadableError(
-                "Folders and shortcuts have no content"
-            )
 
     def head(self, path, size=1024):
         if size is None or size < 0:

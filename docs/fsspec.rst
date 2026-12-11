@@ -163,6 +163,62 @@ visits every matching folder. If a file and a folder both match the
 starting path, the default ``withdirs=False`` lists only files inside
 the folder.
 
+.. _fsspec-google-files:
+
+Google files and shortcuts
+--------------------------
+
+Docs, Sheets, Slides and Drawings have no stored file on Drive. Reads
+export them the way Drive's web app and rclone do: Docs as ``.docx``,
+Sheets as ``.xlsx``, Slides as ``.pptx`` and Drawings as ``.svg``.
+``cat_file()``, ``open()`` and ``get()`` all return the exported bytes.
+Drive limits the exported content to 10 MB. If Drive refuses an export
+because it is too large, the requested format is unavailable, or downloading
+that item is restricted, a direct read raises
+:class:`~pydrive2.files.FileNotDownloadableError`.
+
+Listings show Drive's names, so ``cat_file()`` reads every path that
+``ls()`` or ``find()`` returns. When ``get()`` names a local file after
+the Drive item, it adds the extension. This also applies when an explicitly
+supplied destination has the same basename as the Drive item. A different
+local basename is used as given.
+
+.. code-block:: python
+
+    fs.get("root/reports", "local/", recursive=True)
+    # local/reports/budget.xlsx, local/reports/summary.docx, ...
+
+    fs.get("root/reports/summary", "local/notes")  # writes local/notes
+
+A recursive download logs each refused export, finishes copying the other
+files, then raises ``FileNotDownloadableError`` with the omitted paths and
+Drive's reasons. A failed export preserves any existing local copy. To keep
+the warnings and return normally when such exports are omitted, use
+``fs.get("root/reports", "local/", recursive=True, on_error="ignore")``.
+This applies to files discovered in the folder. Explicitly requested files,
+quota or sign-in failures, and local write errors still raise.
+
+If two items get the same local name, such as a Doc named ``summary`` and
+a file named ``summary.docx``, ``get()`` keeps the first and skips the
+other with a warning.
+
+Forms, Sites, Maps and other Google types have no export. A recursive
+``get()`` skips them and logs a warning. Reading one by its path raises
+:class:`~pydrive2.files.FileNotDownloadableError`.
+
+A shortcut to a file reads as its target, under the shortcut's name.
+A recursive ``get()`` follows a folder shortcut and saves its contents
+under the shortcut's name. When a real folder and a file or shortcut
+share a Drive name, a recursive download walks the real folder. If both ``archive/`` and a shortcut to it
+appear in the source, each local directory gets a copy. A shortcut back
+to an ancestor on the current path is skipped with a warning. The same
+depth limit applies across shortcuts. A shortcut to a missing or
+inaccessible target is also skipped when discovered in a folder.
+Reading a folder shortcut as bytes raises ``FileNotDownloadableError``.
+
+To read a Doc in another format, use the core API, for example
+``drive.CreateFile({"id": doc_id}).GetContentString(mimetype="text/plain")``.
+
 Directory cache
 ---------------
 
@@ -202,9 +258,12 @@ Trashed items
 
 Drive queries for directory entries exclude trashed items. For a bare file
 ID, ``exists()`` returns false and ``info()`` raises ``FileNotFoundError``
-when the item is in the trash. Opening or downloading by ID requests the
-content directly. Drive can still serve a trashed file this way if the
-account has access.
+when the item is in the trash. Drive can still serve a trashed file
+opened by ID if the account has access. When the type is unknown,
+``open()`` requests the content directly. If Drive returns
+``fileNotDownloadable``, PyDrive2 looks up the type to select the export
+format or follow a file shortcut. Opening a known Doc by ID goes straight
+to its export.
 
 Failed requests
 ---------------
@@ -219,13 +278,13 @@ failures after retries are exhausted, including Requests download timeouts.
 
 Drive sends no version with a download, so a resumed read cannot tell that
 the file was overwritten with one of the same size. As rclone does,
-``fs.get_file()`` checks every download instead: it compares the size and
-MD5 of the bytes it wrote with the ones the path lookup returned, without
-another request. If they differ, ``get_file()`` raises ``OSError`` with
-``errno.EIO``. It does not download the file again. A Google Workspace file has
-no checksum. For a bare file ID, the metadata lookup checks the type and
-trash status and omits the size and checksum. Neither download is verified. A file read with ``open()`` is
-not checked either, as in ``rclone mount``.
+``fs.get_file()`` compares the size and MD5 of a stored file with the
+values from its listing before publishing the local copy. A recursive
+download uses those same fields from its tree or glob listing. A mismatch
+raises ``OSError`` with ``errno.EIO`` and preserves the previous local file.
+Workspace exports, shortcut targets and bare file IDs have no stored-byte
+checksum in the source listing. Files read with ``open()`` stream directly
+to the caller.
 
 ``get_file()`` writes to a temporary file on the destination filesystem.
 After the file closes and any available integrity checks pass, it

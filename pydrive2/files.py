@@ -36,11 +36,11 @@ DEFAULT_FILE_FIELDS = (
 
 # File-level refusals keep Drive's message. Format refusals name the requested type.
 _EXPORT_FILE_REFUSALS = {"cannotExportFile", "fileNotExportable"}
-_EXPORT_REFUSALS = _EXPORT_FILE_REFUSALS | {
-    "badRequest",
+_EXPORT_FORMAT_REFUSALS = _EXPORT_FILE_REFUSALS | {
     "conversionUnsupported",
     "exportFormatNotFound",
 }
+_EXPORT_REFUSALS = _EXPORT_FORMAT_REFUSALS | {"badRequest"}
 _NO_CONTENT_TYPES = frozenset({FOLDER_MIME_TYPE, SHORTCUT_MIME_TYPE})
 
 WORKSPACE_EXPORT_TYPES = frozenset(
@@ -202,6 +202,12 @@ class ApiRequestError(IOError):
         """Returns the `field` from the first error"""
         details = self.error.get("errors") or [{}]
         return details[0].get(field, "")
+
+    def _is_media_refusal(self):
+        return (
+            self.error.get("code") == 403
+            and self.GetField("reason") == "fileNotDownloadable"
+        )
 
 
 def _is_binary_mime_type(mime_type):
@@ -718,7 +724,6 @@ class GoogleDriveFile(ApiResource):
         mimetype=None,
         acknowledge_abuse=False,
         *,
-        get_source_type=None,
         remove_bom=False,
         **reader_options,
     ):
@@ -730,36 +735,6 @@ class GoogleDriveFile(ApiResource):
                 **reader_options,
             )
 
-        return self._OpenMedia(
-            open_stream, mimetype, acknowledge_abuse, get_source_type
-        )
-
-    @LoadAuth
-    def _GetContentStream(
-        self, chunksize, acknowledge_abuse=False, *, get_source_type=None
-    ):
-        """Stream the content, or a text export of a Workspace file.
-
-        Unlike GetContentIOBuffer, which sends a request per chunk, one
-        response carries the whole content and each read returns a piece.
-        """
-
-        def open_stream(request, content_type):
-            return _MediaStream(
-                self.auth._download_session(),
-                self._AddResourceKeyHeaders(request),
-                chunksize,
-                self.auth.http_timeout,
-            )
-
-        return self._OpenMedia(
-            open_stream, None, acknowledge_abuse, get_source_type
-        )
-
-    def _OpenMedia(
-        self, open_stream, mimetype, acknowledge_abuse, get_source_type
-    ):
-        """Open the content, or an export if Drive cannot download it."""
         file_id = self._FileId()
         files = self.auth.service.files()
         source_type = self._SourceMimeType()
@@ -794,7 +769,7 @@ class GoogleDriveFile(ApiResource):
             if reason not in _EXPORT_REFUSALS:
                 raise
             if not source_type:
-                source_type = (get_source_type or self._FetchMimeType)()
+                source_type = self._FetchMimeType()
             if not source_type:
                 raise
             if source_type in _NO_CONTENT_TYPES:
@@ -816,6 +791,29 @@ class GoogleDriveFile(ApiResource):
                     ' For Sheets, use GetContentString(mimetype="text/csv").'
                 )
             raise FileNotDownloadableError(f"{message} {error}") from error
+
+    @LoadAuth
+    def _GetContentStream(
+        self, chunksize, acknowledge_abuse=False, *, export_type=None
+    ):
+        """Stream a media download or the selected Workspace export."""
+        files = self.auth.service.files()
+        if export_type is None:
+            request = files.get_media(
+                fileId=self._FileId(),
+                acknowledgeAbuse=acknowledge_abuse,
+                supportsAllDrives=True,
+            )
+        else:
+            request = files.export_media(
+                fileId=self._FileId(), mimeType=export_type
+            )
+        return _MediaStream(
+            self.auth._download_session(),
+            self._AddResourceKeyHeaders(request),
+            chunksize,
+            self.auth.http_timeout,
+        )
 
     def _FetchMimeType(self):
         # A partial FetchMetadata() would disable lazy loading of other fields.
