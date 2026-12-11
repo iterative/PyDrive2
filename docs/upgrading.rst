@@ -84,7 +84,17 @@ client or an earlier process wrote. Invalidating a file or its parent folder
 forgets that file. Writing to it again can then create a duplicate.
 Writing to the path of a known folder
 raises ``IsADirectoryError``, and to the path of a known Google Docs file
-or shortcut ``PermissionError``. See :ref:`fsspec-writing-files`.
+or shortcut ``PermissionError``. ``cp_file()`` onto a known regular file
+and ``mv()`` onto an existing regular file now replace it. The old file
+goes to the trash by default. Previously, ``mv()`` raised
+``NotADirectoryError``. If the selected target is a native Google
+Workspace file or a Drive shortcut, copy and move raise ``PermissionError``
+before changing either item, including with ``trash_only=False``.
+If the transfer succeeds but removal of the old regular file fails, the
+call returns normally and logs a warning with both Drive IDs.
+Concurrent moves to one filename can leave duplicates. A subsequent
+write through the same filesystem selects the lowest surviving file ID.
+See :ref:`fsspec-writing-files`.
 
 The :doc:`fsspec filesystem <fsspec>` now caches folders returned by
 ``ls()``. For a known named folder, ``exists()``, ``isdir()``, and ``info()``
@@ -94,7 +104,17 @@ call ``fs.invalidate_cache("root/data")`` before checking the old path.
 
 Filesystem listings and path lookups read Drive metadata pages directly.
 If your application intercepts requests through ``GoogleDrive.ListFile()``,
-use the HTTP transport to observe those filesystem requests.
+observe metadata requests on the httplib2 transport. Filesystem downloads from
+``open()`` and ``get_file()`` use a per-thread requests session.
+Requests is now a direct dependency and supplies the download proxy settings.
+``REQUESTS_CA_BUNDLE`` and ``CURL_CA_BUNDLE`` can select a CA file for both
+transports. A bundle directory applies only to requests. See :doc:`oauth`
+for precedence. A changed or corrupted download can raise ``OSError`` with
+``errno.EIO``. Filesystem downloads now replace the local destination only
+after a successful transfer and any available integrity checks. A failed
+overwrite keeps the previous copy. A successful overwrite replaces a
+destination symlink itself and leaves other hard links to the old file
+intact. See :doc:`fsspec` for permission handling.
 
 Content download errors
 -----------------------

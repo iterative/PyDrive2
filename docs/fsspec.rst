@@ -114,6 +114,40 @@ Drive reports its updated metadata. Threads that write one path through
 the same filesystem instance take turns. Other instances and other clients do not wait, so two of them can
 still create two files with the same name.
 
+``cp_file()`` and ``mv()`` can replace an existing regular file. The old
+file goes to the trash after the copy or move succeeds. With
+``trash_only=False``, it is permanently deleted. If the selected target
+is a native Google Workspace file (such as a Doc or Sheet) or a Drive
+shortcut, both operations raise ``PermissionError`` before changing either
+item. This applies in both deletion modes.
+
+- ``cp_file()`` replaces a file that the filesystem knows at the path, by
+  the same rule as writes, and looks the path up once more before removing
+  it. For an unknown path it copies without a destination lookup, which
+  can leave two files with the same name. The copy has its own ID, so the
+  old file's sharing and links do not carry over.
+- ``mv()`` looks the path up even if the target is unknown. It
+  moves the source first, so a failed move leaves the target as it was. The
+  moved file keeps its ID. When moving a file into a folder, the final
+  target is the source filename inside that folder. The same replacement
+  and protection rules apply there.
+
+If several files share the target path, the replacement rules apply to
+the one that reads return. The others stay. Copying or moving a file onto
+itself changes nothing.
+
+Concurrent moves, or a move and a copy, to the same filename can leave
+both files at that path. When they overlap on one filesystem instance, it looks up the
+destination before the next write, unless a fresh path lookup has already
+identified the surviving files. The write selects the lowest Drive ID,
+as a read does.
+
+If Drive completes the copy or move but PyDrive2 cannot confirm removal
+of the old file, the call returns normally. Enable warnings on the ``pydrive2.fs``
+logger to see the destination path and both Drive IDs.
+The old file may still share the destination name. Use its ID to check
+or remove it. After a move, the source is already at the destination.
+
 Listings
 --------
 
@@ -206,6 +240,19 @@ be overwritten in one write. ``invalidate_cache()`` forgets them all.
 Both ``ls()`` and ``find()`` build their results in memory, so larger
 listings use more memory during the call.
 
+A recursive ``get()`` or ``copy()`` of one path, or a non-recursive one
+given one glob, downloads or copies each file by the Drive ID its listing
+returned, without looking the file up again. The temporary ID index grows
+with the number of listed paths and folders and is released when the call
+returns. If another client trashes a listed file or puts a new file at its
+path during a download, ``get()`` still reads the listed file, because
+Drive serves a trashed file by its ID. A listed file deleted for good makes
+``get()`` raise ``FileNotFoundError``. A recursive ``copy()`` skips it,
+because fsspec ignores missing files there unless ``on_error="raise"`` is
+passed. If the listing cannot place an item, for example one with more than
+one parent folder, which older Drive files can have, the call looks each
+file up by its path instead.
+
 Trashed items
 -------------
 
@@ -224,7 +271,32 @@ Failed requests
 The filesystem repeats a request that Drive answers with a server error or
 a rate limit. Every request is also repeated, up to three times, after a
 timeout or a lost connection. A download, or a read from a file opened with
-``open()``, resumes at the chunk that failed.
+``open()``, resumes at the first byte it has not returned yet. If the file
+now has another size, or Drive starts a Google Workspace export over, the
+read raises ``OSError`` with ``errno.EIO``. Catch ``OSError`` for transport
+failures after retries are exhausted, including Requests download timeouts.
+
+Drive sends no version with a download, so a resumed read cannot tell that
+the file was overwritten with one of the same size. As rclone does,
+``fs.get_file()`` compares the size and MD5 of a stored file with the
+values from its listing before publishing the local copy. A recursive
+download uses those same fields from its tree or glob listing. A mismatch
+raises ``OSError`` with ``errno.EIO`` and preserves the previous local file.
+Workspace exports, shortcut targets and bare file IDs have no stored-byte
+checksum in the source listing. Files read with ``open()`` stream directly
+to the caller.
+
+``get_file()`` writes to a temporary file on the destination filesystem.
+After the file closes and any available integrity checks pass, it
+atomically replaces the destination name. If the download fails, the old
+copy stays in place. A first download that fails leaves the name unused.
+During an overwrite, the old and new copies both need disk space.
+
+An existing regular file keeps its POSIX read, write, and execute bits.
+A new file uses the directory's usual file creation permissions. If the
+destination is a symlink, the downloaded file replaces the link and its
+target stays untouched. Other hard links keep the previous contents.
+Directories and special files cannot be replaced by a downloaded file.
 
 Drive can return HTTP 409 with reason ``conflict`` when a file is
 permanently deleted just after a write. The filesystem retries the delete
@@ -371,9 +443,19 @@ repeated lookups. After an external move or deletion, use
 When listing a single Drive folder, ``ls()`` returns entries in page order.
 A file renamed during pagination can appear under both names.
 
-For sequential reads, pass a positive ``block_size`` to ``fs.open()`` to set
-the Drive download request size in bytes. A writer buffers data locally,
-using a temporary file for larger uploads. Calling ``flush()`` flushes the
+A file opened for reading, and ``fs.get_file()``, download the whole file
+with one request, as rclone does, and take ``fs.blocksize`` bytes (4 MiB
+by default) from the connection at a time. Pass a positive ``block_size``
+to ``fs.open()`` or ``fs.get_file()`` to take another number of bytes at a
+time. A download holds about two blocks in memory, whatever the size of
+the file. Closing a file before its end closes the connection.
+``fs.head()``, ``fs.tail()`` and ``fs.cat_file(path, start, end)``
+download only the bytes they return, with three exceptions. On a
+filesystem opened at a file ID, a negative ``end`` downloads from
+``start`` to the end of the file. A read with ``compression`` downloads
+blocks from the beginning of the file. Drive exports a Google Workspace
+file whole. A writer buffers data locally, using a
+temporary file for larger uploads. Calling ``flush()`` flushes the
 local buffer. Closing the writer uploads the file to Drive and reports any
 upload error.
 
