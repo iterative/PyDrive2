@@ -85,7 +85,6 @@ _LIST_ALL_SCOPES = {
     for suffix in ("", ".readonly", ".metadata", ".metadata.readonly")
 }
 _APP_DATA_SCOPES = {_DRIVE_SCOPE + ".appdata", _DRIVE_SCOPE + ".appfolder"}
-_GOOGLE_MIME_PREFIX = "application/vnd.google-apps."
 _EXPORT_REFUSALS = _EXPORT_FORMAT_REFUSALS | {
     "cannotDownloadFile",
     "exportSizeLimitExceeded",
@@ -497,7 +496,7 @@ def _download_of(path, item_id, mime_type, target_id=None, target_type=None):
     if mime_type in _EXPORT_FORMATS:
         extension, export_type = _EXPORT_FORMATS[mime_type]
         return _Download(path, item_id, export_type, extension, shortcut)
-    if mime_type and mime_type.startswith(_GOOGLE_MIME_PREFIX):
+    if mime_type and mime_type.startswith(_WORKSPACE_TYPE_PREFIX):
         raise FileNotDownloadableError(
             f"Drive has no download for {path} ({mime_type})"
         )
