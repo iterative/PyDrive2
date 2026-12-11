@@ -151,7 +151,7 @@ or remove it. After a move, the source is already at the destination.
 Listings
 --------
 
-The filesystem extra requires fsspec 2024.2.0 or newer. Use
+The filesystem extra requires fsspec 2026.9.0 or newer. Use
 ``find(path, detail=True)`` to request metadata. The second positional
 argument specifies traversal depth. Directory names returned by ``ls()``
 and ``info()`` end in a slash. ``find(withdirs=True)`` returns directory
@@ -183,6 +183,19 @@ named file and cached files below that path. Other known files can still
 be overwritten in one write. ``invalidate_cache()`` forgets them all.
 Both ``ls()`` and ``find()`` build their results in memory, so larger
 listings use more memory during the call.
+
+A recursive ``get()`` or ``copy()`` of one path, or a non-recursive one
+given one glob, downloads or copies each file by the Drive ID its listing
+returned, without looking the file up again. The temporary ID index grows
+with the number of listed paths and folders and is released when the call
+returns. If another client trashes a listed file or puts a new file at its
+path during a download, ``get()`` still reads the listed file, because
+Drive serves a trashed file by its ID. A listed file deleted for good makes
+``get()`` raise ``FileNotFoundError``. A recursive ``copy()`` skips it,
+because fsspec ignores missing files there unless ``on_error="raise"`` is
+passed. If the listing cannot place an item, for example one with more than
+one parent folder, which older Drive files can have, the call looks each
+file up by its path instead.
 
 Trashed items
 -------------
