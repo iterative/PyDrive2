@@ -1319,7 +1319,9 @@ class GDriveFileSystem(AbstractFileSystem):
         cached = self._root_metadata
         if cached and not fresh:
             return cached
-        with self._root_lock:
+        # Only serialize cold cache fills; explicit refreshes run concurrently
+        # and commit under self._dirs.lock.
+        with nullcontext() if fresh else self._root_lock:
             cached = self._root_metadata
             if cached and not fresh:
                 return cached
@@ -1339,11 +1341,13 @@ class GDriveFileSystem(AbstractFileSystem):
                     if item.get("trashed"):
                         self.invalidate_cache(self.root)
                     else:
-                        self._root_metadata = {
+                        updated = {
                             "spaces": item.get("spaces", ()),
                             "driveId": item.get("driveId"),
                             "mimeType": item.get("mimeType"),
                         }
+                        if updated != cached:
+                            self._root_metadata = updated
             # A trashed folder still lists its children for a while.
             if item.get("trashed") and (
                 not allow_trashed or item.get("mimeType") == FOLDER_MIME_TYPE
@@ -1735,7 +1739,7 @@ class GDriveFileSystem(AbstractFileSystem):
         root, base = self._split_mounted_path(path)
         cached = base and self._dirs.has_directory(base, self.base)
         if not cached and root not in _ROOT_ALIASES:
-            metadata = self._get_root_metadata(root, fresh=True)
+            metadata = self._get_root_metadata(root, fresh=not bool(base))
             if metadata.get("mimeType") != FOLDER_MIME_TYPE:
                 if base:
                     raise NotADirectoryError(
