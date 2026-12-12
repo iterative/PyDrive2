@@ -1945,6 +1945,12 @@ class GDriveFileSystem(AbstractFileSystem):
         ) is getattr(GDriveFileSystem, name)
 
     def glob(self, path, maxdepth=None, **kwargs):
+        raw = os.fspath(path)
+        trailing = "/" if trailing_sep(raw) else ""
+        path = (
+            posixpath.join(*self._split_mounted_path(raw)).rstrip("/")
+            + trailing
+        )
         active = _TRANSFER_LISTING.get()
         if (
             active is not None
