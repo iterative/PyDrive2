@@ -204,6 +204,9 @@ def test_refresh_only_credentials_round_trip(tmp_path, token_endpoint):
     other.LoadCredentialsFile(path)
     other.LocalWebserverAuth()
     assert other.credentials.valid
+    assert other.service is not None
+    assert isinstance(other.http, AuthorizedHttp)
+    assert other.http.credentials is other.credentials
     assert json.loads(path.read_text())["token"] == "fresh"
     assert len(token_endpoint) == 1
 
@@ -429,6 +432,9 @@ def test_concurrent_login_refreshes_and_saves_once(mocker, token_endpoint):
 
     assert len(token_endpoint) == 1
     assert json.loads(saved["user"])["token"] == "fresh"
+    assert auth.service is not None
+    assert isinstance(auth.http, AuthorizedHttp)
+    assert auth.http.credentials is auth.credentials
 
 
 @pytest.mark.parametrize("local_server", [False, True])
@@ -1572,6 +1578,9 @@ def test_noninteractive_refresh_handler(monkeypatch):
     auth.LocalWebserverAuth()
     assert auth.credentials.token == "brokered"
     assert auth.credentials.valid
+    assert auth.service is not None
+    assert isinstance(auth.http, AuthorizedHttp)
+    assert auth.http.credentials is auth.credentials
 
 
 def test_fsspec_upgrade_uses_new_cache(tmp_path, mocker):
@@ -2001,3 +2010,79 @@ def test_authenticate_prints_nothing(mocker, capsys):
     auth.Authenticate("code")
     assert auth.credentials.token == "token"
     assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("method", ["LocalWebserverAuth", "CommandLineAuth"])
+def test_login_authorizes_cached_valid_credentials(method, tmp_path):
+    path = tmp_path / "user.json"
+    setup = GoogleAuth(settings_file=None)
+    setup.credentials = Credentials(
+        "cached-token", expiry=datetime(2099, 1, 1)
+    )
+    setup.SaveCredentialsFile(path)
+
+    auth = GoogleAuth(
+        settings={
+            "client_config_backend": "file",
+            "save_credentials": True,
+            "save_credentials_backend": "file",
+            "save_credentials_file": str(path),
+        }
+    )
+    assert auth.service is None
+
+    getattr(auth, method)()
+
+    assert auth.credentials.valid
+    assert auth.credentials.token == "cached-token"
+    assert auth.service is not None
+    assert isinstance(auth.http, AuthorizedHttp)
+    assert auth.http.credentials is auth.credentials
+
+    # Calling again while already authorized preserves the existing service.
+    first_service = auth.service
+    getattr(auth, method)()
+    assert auth.service is first_service
+
+
+@pytest.mark.parametrize("method", ["LocalWebserverAuth", "CommandLineAuth"])
+@pytest.mark.parametrize("mode", ["refresh_token", "refresh_handler"])
+def test_login_authorizes_refreshed_credentials(
+    method, mode, tmp_path, token_endpoint
+):
+    if mode == "refresh_token":
+        path = tmp_path / "user.json"
+        setup = GoogleAuth(settings_file=None)
+        setup.credentials = Credentials(
+            None,
+            refresh_token="refresh",
+            client_id="id",
+            client_secret="secret",
+            token_uri=TOKEN_URI,
+        )
+        setup.SaveCredentialsFile(path)
+        auth = GoogleAuth(settings_file=None)
+        auth.LoadCredentialsFile(path)
+    else:
+        auth = GoogleAuth(settings_file=None)
+        auth.credentials = Credentials(
+            None,
+            refresh_handler=lambda request, scopes=None: (
+                "brokered",
+                datetime(2099, 1, 1),
+            ),
+        )
+    assert auth.service is None
+
+    getattr(auth, method)()
+
+    assert auth.credentials.valid
+    assert auth.service is not None
+    assert isinstance(auth.http, AuthorizedHttp)
+    assert auth.http.credentials is auth.credentials
+    if mode == "refresh_token":
+        assert len(token_endpoint) == 1
+        assert auth.credentials.token == "fresh"
+        assert json.loads(path.read_text())["token"] == "fresh"
+    else:
+        assert auth.credentials.token == "brokered"
