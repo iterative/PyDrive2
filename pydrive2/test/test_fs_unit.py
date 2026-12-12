@@ -6130,7 +6130,7 @@ def test_refused_cold_id_range_uses_its_type_before_retrying(mock_drive, kind):
 
 def test_empty_range_reuses_the_bare_file_type_until_invalidated(mock_drive):
     drive, requests = mock_drive(
-        response(NOTE), response(dict(NOTE, trashed=True))
+        response(NOTE), error_response(404, "notFound")
     )
     fs = filesystem(drive, NOTE["id"])
     assert fs.head(NOTE["id"], 0) == b""
@@ -6141,6 +6141,122 @@ def test_empty_range_reuses_the_bare_file_type_until_invalidated(mock_drive):
     with pytest.raises(FileNotFoundError):
         fs.head(NOTE["id"], 0)
     assert len(requests) == 2
+
+
+def test_trashed_bare_binary_id_reads_consistently(mock_drive):
+    trashed = dict(NOTE, trashed=True)
+    drive, requests = mock_drive(
+        DOWNLOAD,
+        DOWNLOAD,
+        ({"status": "206"}, b"da"),
+        response(trashed),
+        response(trashed),
+        response(trashed),
+        response(trashed),
+        ({"status": "206"}, b"at"),
+    )
+    fs = filesystem(drive, NOTE["id"])
+    with fs.open(NOTE["id"], "rb") as stream:
+        assert stream.read() == b"data"
+    assert fs.cat_file(NOTE["id"]) == b"data"
+    assert fs.head(NOTE["id"], 2) == b"da"
+    assert fs.head(NOTE["id"], 0) == b""
+    assert fs.tail(NOTE["id"], 0) == b""
+    assert fs.cat_file(NOTE["id"], 0, 0) == b""
+    assert fs.cat_file(NOTE["id"], -3, 3) == b"at"
+    assert requests[-1][3]["Range"] == "bytes=1-2"
+
+
+@pytest.mark.parametrize("kind", ["document", "shortcut"])
+def test_trashed_bare_doc_and_shortcut_id_reads_consistently(mock_drive, kind):
+    if kind == "document":
+        item = {
+            "id": "I",
+            "name": "doc",
+            "mimeType": "application/vnd.google-apps.document",
+            "trashed": True,
+        }
+        resolve = [response(item)]
+        full = [*resolve, DOWNLOAD]
+        ranged = [*resolve, DOWNLOAD]
+        mixed = [*resolve, DOWNLOAD]
+    else:
+        item = {
+            "id": "I",
+            "name": "link",
+            "mimeType": SHORTCUT_MIME_TYPE,
+            "trashed": True,
+        }
+        details = response(
+            {
+                "shortcutDetails": {
+                    "targetId": "T",
+                    "targetMimeType": "text/plain",
+                }
+            }
+        )
+        resolve = [response(item), details]
+        full = [*resolve, DOWNLOAD]
+        ranged = [*resolve, ({"status": "206"}, b"da")]
+        mixed = [
+            *resolve,
+            response({"size": "4", "md5Checksum": NOTE["md5Checksum"]}),
+            ({"status": "206"}, b"at"),
+        ]
+
+    refused = error_response(403, "fileNotDownloadable")
+    drive, _ = mock_drive(
+        refused,
+        *full,
+        refused,
+        *full,
+        refused,
+        *ranged,
+        refused,
+        *ranged,
+        *resolve,
+        *mixed,
+    )
+    fs = filesystem(drive, "I")
+    with fs.open("I", "rb") as stream:
+        assert stream.read() == b"data"
+    assert fs.cat_file("I") == b"data"
+    assert fs.head("I", 2) == b"da"
+    assert fs.cat_file("I", 0, 2) == b"da"
+    assert fs.head("I", 0) == b""
+    assert fs.cat_file("I", -3, 3) == b"at"
+
+
+def test_trashed_bare_folder_id_still_raises_file_not_found(mock_drive):
+    trashed_folder = response(dict(folder("dir", "D"), trashed=True))
+    refused = error_response(403, "fileNotDownloadable")
+    drive, _ = mock_drive(
+        refused,
+        trashed_folder,
+        refused,
+        trashed_folder,
+        refused,
+        trashed_folder,
+        refused,
+        trashed_folder,
+        trashed_folder,
+        trashed_folder,
+        trashed_folder,
+        trashed_folder,
+    )
+    fs = filesystem(drive, "D")
+    for call in (
+        lambda: fs.open("D", "rb"),
+        lambda: fs.cat_file("D"),
+        lambda: fs.head("D", 2),
+        lambda: fs.cat_file("D", 0, 2),
+        lambda: fs.head("D", 0),
+        lambda: fs.tail("D", 0),
+        lambda: fs.cat_file("D", 0, 0),
+        lambda: fs.cat_file("D", -3, 2),
+    ):
+        with pytest.raises(FileNotFoundError):
+            call()
 
 
 def test_ranged_binary_refusal_is_preserved(mock_drive):
