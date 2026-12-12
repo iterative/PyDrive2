@@ -7866,3 +7866,340 @@ def test_rm_refreshes_a_glob_expanded_mount_before_deleting_children(
     with pytest.raises(FileNotFoundError):
         fs.rm("D/**", recursive=recursive, maxdepth=1 if recursive else None)
     assert all(method == "GET" for _, method, *_ in requests)
+
+
+@pytest.mark.parametrize("acknowledge_abuse", [False, True])
+@pytest.mark.parametrize("operation", ["open", "get_file", "cat_file_range"])
+def test_filesystem_reads_pass_acknowledge_abuse(
+    mock_drive, tmp_path, acknowledge_abuse, operation
+):
+    body = (
+        ({"status": "206"}, b"at")
+        if operation == "cat_file_range"
+        else DOWNLOAD
+    )
+    drive, requests = mock_drive(listing(NOTE), body)
+    fs = filesystem(drive, acknowledge_abuse=acknowledge_abuse)
+    if operation == "open":
+        with fs.open("root/note", "rb") as stream:
+            assert stream.read() == DOWNLOAD[1]
+    elif operation == "get_file":
+        dest = tmp_path / "note"
+        fs.get_file("root/note", dest)
+        assert dest.read_bytes() == DOWNLOAD[1]
+    else:
+        assert fs.cat_file("root/note", start=1, end=3) == b"at"
+        assert requests[-1][3]["Range"] == "bytes=1-2"
+    assert query(requests[-1])["acknowledgeAbuse"] == [
+        "true" if acknowledge_abuse else "false"
+    ]
+
+
+def test_mkdir_recovers_metadata_after_409_file_id_in_use(mock_drive, mocker):
+    mocker.patch("time.sleep")
+    post_ids = []
+
+    def fail_first_create(request):
+        if request[1] == "POST":
+            post_ids.append(json.loads(request[2])["id"])
+            if len(post_ids) == 1:
+                raise TimeoutError("response lost after create")
+
+    created = {"id": "new-1", "name": "dir", "mimeType": FOLDER_MIME_TYPE}
+    drive, requests = mock_drive(
+        listing(),
+        error_response(409, "fileIdInUse"),
+        response(created),
+        on_request=fail_first_create,
+    )
+    fs = filesystem(drive)
+    fs.mkdir("root/dir")
+    assert post_ids == ["new-1", "new-1"]
+    assert urlsplit(requests[-1][0]).path == "/drive/v3/files/new-1"
+    before = len(requests)
+    assert fs.exists("root/dir")
+    assert len(requests) == before
+
+
+def test_pipe_file_recovers_metadata_after_409_file_id_in_use(
+    mock_drive, mocker
+):
+    mocker.patch("time.sleep")
+    recovered = {
+        "id": "new-1",
+        "name": "item",
+        "mimeType": "text/plain",
+        "parents": ["canonical-root"],
+    }
+    drive, requests = mock_drive(
+        error_response(409, "fileIdInUse"),
+        response(recovered),
+        response(recovered),
+    )
+    fs = filesystem(drive)
+    fs.pipe_file("root/item", b"first")
+    assert [r[1] for r in requests] == ["POST", "GET"]
+    assert urlsplit(requests[1][0]).path == "/drive/v3/files/new-1"
+
+    before = len(requests)
+    fs.pipe_file("root/item", b"second")
+    (update,) = requests[before:]
+    assert update[1] == "PATCH"
+    assert urlsplit(update[0]).path == "/upload/drive/v3/files/new-1"
+
+
+def test_cp_file_recovers_metadata_after_409_file_id_in_use(
+    mock_drive, mocker
+):
+    mocker.patch("time.sleep")
+    drive, requests = mock_drive(
+        listing(NOTE),
+        error_response(409, "fileIdInUse"),
+        response({"id": "new-1", "name": "copy", "mimeType": "text/plain"}),
+    )
+    filesystem(drive).cp_file("root/note", "root/copy")
+    assert [r[1] for r in requests] == ["GET", "POST", "GET"]
+    assert json.loads(requests[1][2])["id"] == "new-1"
+    assert urlsplit(requests[2][0]).path == "/drive/v3/files/new-1"
+
+
+def test_create_does_not_recover_other_409_errors(mock_drive, mocker):
+    mocker.patch("time.sleep")
+    drive, requests = mock_drive(listing(), error_response(409, "conflict"))
+    with pytest.raises(ApiRequestError) as caught:
+        filesystem(drive).mkdir("root/dir")
+    assert caught.value.GetField("reason") == "conflict"
+    assert [r[1] for r in requests] == ["GET", "POST"]
+
+
+def test_create_falls_back_from_file_id_to_shortcut_id_on_file_id_not_usable(
+    mock_drive,
+):
+    id_types = []
+
+    def record(request):
+        if urlsplit(request[0]).path.endswith("/generateIds"):
+            id_types.append(query(request)["type"][0])
+
+    drive, requests = mock_drive(
+        listing(NOTE),
+        error_response(400, "fileIdNotUsable"),
+        response({"id": "new-shortcut-1", "mimeType": SHORTCUT_MIME_TYPE}),
+        on_request=record,
+    )
+    filesystem(drive).cp_file("root/note", "root/copy")
+    assert id_types == ["files", "shortcuts"]
+    copies = [json.loads(r[2]) for r in requests[1:]]
+    assert copies == [
+        {"id": "new-1", "name": "copy", "parents": ["root"]},
+        {"id": "new-shortcut-1", "name": "copy", "parents": ["root"]},
+    ]
+
+
+def test_create_falls_back_to_server_id_when_shortcut_id_also_not_usable(
+    mock_drive,
+):
+    id_types = []
+
+    def record(request):
+        if urlsplit(request[0]).path.endswith("/generateIds"):
+            id_types.append(query(request)["type"][0])
+
+    drive, requests = mock_drive(
+        listing(NOTE),
+        error_response(400, "fileIdNotUsable"),
+        error_response(400, "fileIdNotUsable"),
+        response({"id": "server-id", "mimeType": SHORTCUT_MIME_TYPE}),
+        on_request=record,
+    )
+    filesystem(drive).cp_file("root/note", "root/copy")
+    assert id_types == ["files", "shortcuts"]
+    copies = [json.loads(r[2]) for r in requests[1:]]
+    assert copies == [
+        {"id": "new-1", "name": "copy", "parents": ["root"]},
+        {"id": "new-shortcut-1", "name": "copy", "parents": ["root"]},
+        {"name": "copy", "parents": ["root"]},
+    ]
+
+
+def test_create_shortcut_fallback_propagates_other_errors(mock_drive):
+    drive, requests = mock_drive(
+        listing(NOTE),
+        error_response(400, "fileIdNotUsable"),
+        error_response(403, "forbidden"),
+    )
+    with pytest.raises(ApiRequestError) as caught:
+        filesystem(drive).cp_file("root/note", "root/copy")
+    assert caught.value.GetField("reason") == "forbidden"
+    copies = [json.loads(r[2]) for r in requests[1:]]
+    assert copies == [
+        {"id": "new-1", "name": "copy", "parents": ["root"]},
+        {"id": "new-shortcut-1", "name": "copy", "parents": ["root"]},
+    ]
+
+
+@pytest.mark.parametrize("mount", ["appDataFolder", "AppSubID"])
+def test_app_data_folder_generate_ids_and_pipe_file(mock_drive, mount):
+    generated = []
+
+    def record(request):
+        if urlsplit(request[0]).path.endswith("/generateIds"):
+            generated.append(query(request))
+
+    parent_id = "canonical-app-data" if mount == "appDataFolder" else mount
+    uploaded = {
+        "id": "new-1",
+        "name": "state.json",
+        "mimeType": "application/json",
+        "parents": [parent_id],
+    }
+    root_meta = (
+        [response({"mimeType": FOLDER_MIME_TYPE, "spaces": ["appDataFolder"]})]
+        if mount != "appDataFolder"
+        else []
+    )
+    drive, requests = mock_drive(
+        *root_meta,
+        response(uploaded),
+        response(uploaded),
+        on_request=record,
+    )
+    fs = filesystem(drive, mount)
+    fs.pipe_file(f"{mount}/state.json", b'{"v": 1}')
+    fs.pipe_file(f"{mount}/state.json", b'{"v": 2}')
+
+    assert len(generated) == 1
+    assert generated[0]["space"] == ["appDataFolder"]
+    assert generated[0]["type"] == ["files"]
+
+    create, update = requests[-2:]
+    assert create[1] == "POST"
+    assert f'"parents": ["{mount}"]'.encode() in create[2]
+    assert b'"id": "new-1"' in create[2]
+    assert update[1] == "PATCH"
+    assert urlsplit(update[0]).path == "/upload/drive/v3/files/new-1"
+
+
+@pytest.mark.parametrize("mount", ["appDataFolder", "AppSubID"])
+def test_app_data_folder_ls_and_cp_file(mock_drive, mount):
+    generated = []
+
+    def record(request):
+        if urlsplit(request[0]).path.endswith("/generateIds"):
+            generated.append(query(request))
+
+    source = {
+        "id": "S1",
+        "name": "src.txt",
+        "mimeType": "text/plain",
+        "parents": [mount],
+        "size": "4",
+    }
+    root_meta = (
+        [response({"mimeType": FOLDER_MIME_TYPE, "spaces": ["appDataFolder"]})]
+        if mount != "appDataFolder"
+        else []
+    )
+    drive, requests = mock_drive(
+        *root_meta,
+        listing(source),
+        listing(source),
+        response({"id": "new-1", "mimeType": "text/plain"}),
+        on_request=record,
+    )
+    fs = filesystem(drive, mount)
+    assert fs.ls(mount) == [f"{mount}/src.txt"]
+    fs.cp_file(f"{mount}/src.txt", f"{mount}/dst.txt")
+
+    listings = [
+        query(r)
+        for r in requests
+        if r[1] == "GET" and urlsplit(r[0]).path.endswith("/files")
+    ]
+    assert len(listings) == 2
+    for params in listings:
+        assert params["spaces"] == ["appDataFolder"]
+        assert params["corpora"] == ["user"]
+        assert "driveId" not in params
+    assert generated[0]["space"] == ["appDataFolder"]
+    assert json.loads(requests[-1][2]) == {
+        "id": "new-1",
+        "name": "dst.txt",
+        "parents": [mount],
+    }
+
+
+@pytest.mark.parametrize("mount", ["appDataFolder", "AppSubID"])
+def test_app_data_folder_mv_and_rm_file(mock_drive, mount):
+    old = {
+        "id": "F1",
+        "name": "old.txt",
+        "mimeType": "text/plain",
+        "parents": [mount],
+    }
+    renamed = dict(old, name="new.txt")
+    empty = dict(folder("empty", "E1"), parents=[mount])
+    root_meta = (
+        [response({"mimeType": FOLDER_MIME_TYPE, "spaces": ["appDataFolder"]})]
+        if mount != "appDataFolder"
+        else []
+    )
+    creds = Credentials(
+        "test-token",
+        granted_scopes=["https://www.googleapis.com/auth/drive.appdata"],
+    )
+    drive, requests = mock_drive(
+        *root_meta,
+        listing(),
+        listing(old),
+        response(renamed),
+        listing(renamed),
+        response({"trashed": True}),
+        listing(empty),
+        listing(),
+        response({"trashed": True}),
+        credentials=creds,
+    )
+    fs = filesystem(drive, mount)
+    fs.mv(f"{mount}/old.txt", f"{mount}/new.txt")
+    fs.rm_file(f"{mount}/new.txt")
+    fs.rm_file(f"{mount}/empty")
+
+    listings = [
+        query(r)
+        for r in requests
+        if r[1] == "GET" and urlsplit(r[0]).path.endswith("/files")
+    ]
+    assert len(listings) == 5
+    for params in listings:
+        assert params["spaces"] == ["appDataFolder"]
+        assert params["corpora"] == ["user"]
+        assert "driveId" not in params
+
+    patches = [
+        (urlsplit(r[0]).path, json.loads(r[2]))
+        for r in requests
+        if r[1] == "PATCH"
+    ]
+    assert patches == [
+        ("/drive/v3/files/F1", {"name": "new.txt"}),
+        ("/drive/v3/files/F1", {"trashed": True}),
+        ("/drive/v3/files/E1", {"trashed": True}),
+    ]
+
+
+@pytest.mark.parametrize("mount", ["appDataFolder", "AppSubID"])
+def test_app_data_folder_rm_empty_folder_requires_appdata_scope(
+    mock_drive, mount
+):
+    empty = dict(folder("empty", "E1"), parents=[mount])
+    root_meta = (
+        [response({"mimeType": FOLDER_MIME_TYPE, "spaces": ["appDataFolder"]})]
+        if mount != "appDataFolder"
+        else []
+    )
+    drive, requests = mock_drive(*root_meta, listing(empty), listing())
+    fs = filesystem(drive, mount)
+    with pytest.raises(PermissionError, match="OAuth scopes"):
+        fs.rm_file(f"{mount}/empty")
+    assert all(r[1] == "GET" for r in requests)

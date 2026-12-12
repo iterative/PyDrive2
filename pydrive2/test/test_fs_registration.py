@@ -241,3 +241,60 @@ def test_filesystem_login_failure_can_be_caught_as_an_auth_error(tmp_path):
             client_json_file_path=str(tmp_path / "missing.json"),
         )
     assert isinstance(error.value, GDriveAuthError)
+
+
+def test_fs_import_without_fsspec_gives_install_instructions():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys\n"
+                "class BlockFsspec:\n"
+                "    def find_spec(self, fullname, path, target=None):\n"
+                "        if fullname == 'fsspec':\n"
+                "            raise ModuleNotFoundError(\n"
+                "                \"No module named 'fsspec'\", name='fsspec'\n"
+                "            )\n"
+                "        return None\n"
+                "sys.meta_path.insert(0, BlockFsspec())\n"
+                "try:\n"
+                "    import pydrive2.fs\n"
+                "except ImportError as exc:\n"
+                "    assert type(exc) is ImportError\n"
+                "    assert \"pip install 'PyDrive2[fsspec]'\" in str(exc)\n"
+                "    assert isinstance(exc.__cause__, ModuleNotFoundError)\n"
+                "    assert exc.__cause__.name == 'fsspec'\n"
+                "else:\n"
+                "    raise AssertionError('Expected ImportError')\n"
+            ),
+        ],
+        check=True,
+    )
+
+
+def test_fs_import_reraises_unrelated_missing_module():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys\n"
+                "class BlockRequests:\n"
+                "    def find_spec(self, fullname, path, target=None):\n"
+                "        if fullname == 'requests':\n"
+                "            raise ModuleNotFoundError(\n"
+                "                \"No module named 'requests'\", name='requests'\n"
+                "            )\n"
+                "        return None\n"
+                "sys.meta_path.insert(0, BlockRequests())\n"
+                "try:\n"
+                "    import pydrive2.fs\n"
+                "except ModuleNotFoundError as exc:\n"
+                "    assert exc.name == 'requests'\n"
+                "else:\n"
+                "    raise AssertionError('Expected ModuleNotFoundError')\n"
+            ),
+        ],
+        check=True,
+    )

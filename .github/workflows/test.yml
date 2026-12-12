@@ -39,6 +39,25 @@ jobs:
       with:
         python-version: ${{ matrix.pyv }}
 
+    - name: Check core-only install without [fsspec]
+      if: matrix.os == 'ubuntu-latest' && matrix.pyv == '3.11'
+      run: |
+        python -m venv "$RUNNER_TEMP/core-only"
+        py="$RUNNER_TEMP/core-only/bin/python"
+        "$py" -m pip install .
+        "$py" -I - <<'PY'
+        from pydrive2.auth import GoogleAuth
+        from pydrive2.drive import GoogleDrive
+        from pydrive2.files import GoogleDriveFile
+
+        try:
+            import pydrive2.fs  # noqa: F401
+        except ImportError as exc:
+            assert "PyDrive2[fsspec]" in str(exc)
+        else:
+            raise AssertionError("Expected ImportError without [fsspec]")
+        PY
+
     - name: Check gdrive registration from the base wheel
       if: matrix.os == 'ubuntu-latest' && matrix.pyv == '3.11'
       run: |
