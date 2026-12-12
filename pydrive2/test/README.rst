@@ -102,9 +102,11 @@ Manual OAuth tests
 
 Tests marked ``manual`` require interaction. For local browser sign-in, use
 a desktop OAuth client. Place its downloaded configuration in
-``pydrive2/test/client_secrets.json`` locally and configure the corresponding
-test settings under ``pydrive2/test/settings/local/`` when using inline client
-settings. Run the desired test by node ID, for example:
+``pydrive2/test/client_secrets.json`` locally (gitignored) and override
+inline client settings templates such as ``test_oauth_test_02.yaml`` under
+``pydrive2/test/settings/local/`` (also gitignored). For
+``test_fs.py::test_fs_oauth``, set ``GDRIVE_TEST_CLIENT_ID`` and
+``GDRIVE_TEST_CLIENT_SECRET``. Run the desired test by node ID, for example:
 
 .. code-block:: sh
 
@@ -115,5 +117,4 @@ It expires the saved access token, reloads the login with browser sign-in
 disabled and reads the Drive account resource. It verifies that the refreshed
 login was saved, then removes its temporary credential directory.
 
-Keep local credentials and changes to the example client configuration out
-of commits.
+Keep local credentials and client secrets out of commits.

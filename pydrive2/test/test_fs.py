@@ -84,8 +84,8 @@ def fs(fs_factory):
 def test_fs_oauth():
     GDriveFileSystem(
         "root",
-        client_id="47794215776-cd9ssb6a4vv5otkq6n0iadpgc4efgjb1.apps.googleusercontent.com",
-        client_secret="i2gerGA7uBjZbR08HqSOSt9Z",
+        client_id=os.environ["GDRIVE_TEST_CLIENT_ID"],
+        client_secret=os.environ["GDRIVE_TEST_CLIENT_SECRET"],
     )
 
 
