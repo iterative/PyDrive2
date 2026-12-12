@@ -1,25 +1,10 @@
-"""Test ApiAttr functions."""
-
-import pytest
-
-from pydrive2.test.test_util import pydrive_retry
-
-pytestmark = pytest.mark.drive
+from pydrive2.files import GoogleDriveFile
 
 
-@pytest.fixture
-def file1(new_file):
-    file = new_file()
-    pydrive_retry(file.Upload)
-    return file
-
-
-def test_UpdateMetadataNotInfinitelyNesting(file1):
-    # Verify 'metadata' field present.
-    assert file1.metadata is not None
-    pydrive_retry(file1.UpdateMetadata)
-
-    # Verify 'metadata' field still present.
-    assert file1.metadata is not None
-    # Ensure no 'metadata' field in 'metadata' (i.e. nested).
-    assert "metadata" not in file1.metadata
+def test_updating_metadata_does_not_nest_previous_metadata():
+    file = GoogleDriveFile(
+        metadata={"id": "file", "name": "old"}, uploaded=True
+    )
+    file["name"] = "new"
+    file.UpdateMetadata()
+    assert file.metadata == {"id": "file", "name": "new"}

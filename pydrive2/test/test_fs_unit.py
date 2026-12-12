@@ -136,54 +136,6 @@ def test_find_empty_named_mount_uses_its_listing_type(mock_drive, withdirs):
     )
 
 
-def test_find_trashed_root_id_skips_listing(mock_drive):
-    drive, requests = mock_drive(
-        response({"mimeType": FOLDER_MIME_TYPE, "trashed": True})
-    )
-    fs = filesystem(drive, "FolderID")
-    assert fs.find("FolderID", withdirs=True, detail=True) == {}
-    (stat,) = requests
-    assert "trashed" in query(stat)["fields"][0].split(",")
-
-
-@pytest.mark.parametrize(
-    "operation",
-    [
-        lambda fs: fs.info("FolderID/a.txt"),
-        lambda fs: fs.ls("FolderID/a.txt"),
-        lambda fs: fs.cat_file("FolderID/a.txt"),
-    ],
-    ids=["info", "ls", "cat_file"],
-)
-def test_path_under_a_trashed_folder_id_root_is_missing_while_drive_lists_it(
-    mock_drive, operation
-):
-    a_file = {"name": "a.txt", "id": "A", "mimeType": "text/plain"}
-    drive, requests = mock_drive(
-        response({"mimeType": FOLDER_MIME_TYPE, "trashed": True}),
-        listing(a_file),
-    )
-    with pytest.raises(FileNotFoundError):
-        operation(filesystem(drive, "FolderID"))
-    (stat,) = requests
-    assert "trashed" in query(stat)["fields"][0].split(",")
-
-
-@pytest.mark.parametrize(("detail", "nothing"), [(False, []), (True, {})])
-def test_find_under_a_trashed_folder_id_root_finds_nothing_while_drive_lists_it(
-    mock_drive, detail, nothing
-):
-    a_file = {"name": "a.txt", "id": "A", "mimeType": "text/plain"}
-    drive, requests = mock_drive(
-        response({"mimeType": FOLDER_MIME_TYPE, "trashed": True}),
-        listing(a_file),
-    )
-    fs = filesystem(drive, "FolderID")
-    assert fs.find("FolderID/a.txt", detail=detail) == nothing
-    (stat,) = requests
-    assert "trashed" in query(stat)["fields"][0].split(",")
-
-
 @pytest.mark.parametrize("survivors", [[], [folder("empty", "B")]])
 def test_find_after_external_removal_of_a_cached_named_folder(
     mock_drive, survivors
@@ -4211,19 +4163,6 @@ def test_upload_progress_goes_up_to_the_file_size(
     assert (progress.size, progress.value) == (size, size)
 
 
-def test_recursive_get_makes_one_download_per_file_and_no_lookup(
-    mock_drive, tmp_path
-):
-    drive, requests = mock_drive(
-        listing(folder("source", "S")),
-        listing(TEXT_FILE),
-        DOWNLOAD,
-    )
-    filesystem(drive).get("root/source", str(tmp_path / "out"), recursive=True)
-    assert (tmp_path / "out" / "a.txt").read_bytes() == b"data"
-    assert len(requests) == 3
-
-
 @pytest.mark.parametrize("operation", ["get", "copy"])
 @pytest.mark.parametrize("source", ["root/a.txt", PurePosixPath("root/a.txt")])
 def test_recursive_transfer_of_one_file_keeps_the_first_id(
@@ -5078,27 +5017,6 @@ def test_wrapped_abstract_transfer_method_does_not_break_fallback(
     assert seen == [fs]
 
 
-def test_recursive_put_uploads_files_and_creates_empty_folders(
-    mock_drive, tmp_path
-):
-    (tmp_path / "source" / "empty").mkdir(parents=True)
-    (tmp_path / "source" / "a.txt").write_bytes(b"data")
-    drive, requests = mock_drive(
-        listing(),
-        listing(),
-        response({"id": "U"}),
-        response({"id": "A"}),
-        listing(),
-        response({"id": "E"}),
-    )
-    filesystem(drive).put(str(tmp_path / "source"), "root/up", recursive=True)
-    up, upload, empty = (r for r in requests if r[1] == "POST")
-    assert json.loads(up[2])["name"] == "up"
-    assert b'{"name": "a.txt", "parents": ["U"], "id": "new-2"}' in upload[2]
-    assert b"data" in upload[2]
-    assert json.loads(empty[2])["parents"] == ["U"]
-
-
 def test_recursive_copy_puts_the_contents_of_a_folder_into_the_root(
     mock_drive,
 ):
@@ -5117,59 +5035,6 @@ def test_recursive_copy_puts_the_contents_of_a_folder_into_the_root(
         "name": "a.txt",
         "parents": ["root"],
     }
-
-
-def test_get_file_of_a_listed_folder_creates_it_locally_without_requests(
-    mock_drive, tmp_path
-):
-    drive, requests = mock_drive(listing(folder("source", "S")))
-    fs = filesystem(drive)
-    fs.ls("root")
-    fs.get_file("root/source", tmp_path / "source")
-    assert (tmp_path / "source").is_dir()
-    assert len(requests) == 1
-
-
-def test_get_file_from_a_bare_file_id_asks_for_its_type_once(
-    mock_drive, tmp_path
-):
-    drive, requests = mock_drive(
-        response({"mimeType": "text/plain"}), DOWNLOAD, DOWNLOAD
-    )
-    fs = filesystem(drive, "FileID")
-    fs.get_file("FileID", tmp_path / "first")
-    fs.get_file("FileID", tmp_path / "second")
-    assert (tmp_path / "second").read_bytes() == b"data"
-    assert [query(r)["alt"] for r in requests] == [
-        ["json"],
-        ["media"],
-        ["media"],
-    ]
-
-
-def test_get_file_from_a_bare_folder_id_creates_the_local_folder(
-    mock_drive, tmp_path
-):
-    drive, _ = mock_drive(response({"mimeType": FOLDER_MIME_TYPE}))
-    filesystem(drive, "FolderID").get_file("FolderID", tmp_path / "folder")
-    assert (tmp_path / "folder").is_dir()
-
-
-@pytest.mark.parametrize("mime_type", [FOLDER_MIME_TYPE, "text/plain"])
-def test_get_file_from_a_trashed_bare_id_raises_not_found(
-    mock_drive, tmp_path, mime_type
-):
-    drive, _ = mock_drive(response({"mimeType": mime_type, "trashed": True}))
-    with pytest.raises(FileNotFoundError):
-        filesystem(drive, "ItemID").get_file("ItemID", tmp_path / "item")
-    assert not (tmp_path / "item").exists()
-
-
-def test_get_file_creates_missing_local_parent_folders(mock_drive, tmp_path):
-    drive, _ = mock_drive(listing(TEXT_FILE), DOWNLOAD)
-    dest = tmp_path / "new" / "nested" / "a.txt"
-    filesystem(drive).get_file("root/a.txt", dest)
-    assert dest.read_bytes() == b"data"
 
 
 @pytest.mark.parametrize(
@@ -5843,53 +5708,11 @@ def test_open_in_an_unsupported_mode_raises_value_error(mock_drive, mode):
     assert not requests
 
 
-def test_ls_of_a_file_returns_the_file_itself(mock_drive):
-    drive, requests = mock_drive(listing(NOTE), listing(NOTE))
-    fs = filesystem(drive)
-    assert fs.ls("root/note") == ["root/note"]
-    (entry,) = fs.ls("root/note", detail=True)
-    assert (entry["name"], entry["type"], entry["size"]) == (
-        "root/note",
-        "file",
-        len(DOWNLOAD[1]),
-    )
-    assert len(requests) == 2
-
-
-def test_ls_of_a_bare_file_id_returns_the_file_itself(mock_drive):
-    file = {"mimeType": "text/plain", "size": "5"}
-    drive, requests = mock_drive(response(file), response(file))
-    fs = filesystem(drive, "FileID")
-    assert fs.ls("FileID") == ["FileID"]
-    assert len(requests) == 1
-    (entry,) = fs.ls("FileID", detail=True)
-    assert (entry["name"], entry["type"], entry["size"]) == (
-        "FileID",
-        "file",
-        5,
-    )
-    assert len(requests) == 2
-
-
-def test_ls_of_a_trashed_bare_file_id_raises_not_found(mock_drive):
-    file = {"mimeType": "text/plain", "size": "5", "trashed": True}
-    drive, requests = mock_drive(response(file))
-    with pytest.raises(FileNotFoundError):
-        filesystem(drive, "FileID").ls("FileID")
-    assert len(requests) == 1
-
-
 def test_ls_of_a_missing_bare_id_asks_drive_once(mock_drive):
     drive, requests = mock_drive(error_response(404, "notFound"))
     with pytest.raises(PermissionError):
         filesystem(drive, "MissingID").ls("MissingID")
     assert len(requests) == 1
-
-
-def test_ls_of_a_missing_path_raises_not_found(mock_drive):
-    drive, _ = mock_drive(listing())
-    with pytest.raises(FileNotFoundError):
-        filesystem(drive).ls("root/missing")
 
 
 def note_of(content):
@@ -6181,24 +6004,6 @@ def test_ranged_shortcut_reads_the_target(mock_drive, size, bare):
     if size:
         assert urlsplit(requests[-1][0]).path.endswith("/files/T")
         assert requests[-1][3]["Range"] == "bytes=0-1"
-
-
-def test_mixed_range_on_a_shortcut_uses_the_target_size(mock_drive):
-    shortcut = dict(
-        NOTE,
-        mimeType=SHORTCUT_MIME_TYPE,
-        shortcutDetails={"targetId": "T", "targetMimeType": "text/plain"},
-    )
-    drive, requests = mock_drive(
-        listing(shortcut),
-        response({"size": "10", "md5Checksum": "digest"}),
-        ({"status": "206"}, b"78"),
-    )
-    assert filesystem(drive).cat_file("root/note", -3, 9) == b"78"
-    assert [urlsplit(r[0]).path for r in requests[1:]] == [
-        "/drive/v3/files/T"
-    ] * 2
-    assert requests[-1][3]["Range"] == "bytes=7-8"
 
 
 @pytest.mark.parametrize("bare", [False, True])
@@ -6786,34 +6591,6 @@ def test_explicit_missing_folder_shortcut_raises(mock_drive, tmp_path):
     )
     with pytest.raises(FileNotDownloadableError, match=r"root/portal.*gone"):
         filesystem(drive).get("root/portal", str(tmp_path), recursive=True)
-
-
-def test_recursive_get_from_a_bare_folder_shortcut_id(mock_drive, tmp_path):
-    drive, _ = mock_drive(
-        response(folder_link("portal", "A")),
-        response({"mimeType": FOLDER_MIME_TYPE}),
-        listing(NOTE),
-        DOWNLOAD,
-    )
-    out = tmp_path / "out"
-    filesystem(drive, "shortcut-portal").get(
-        "shortcut-portal", str(out), recursive=True
-    )
-    assert (out / "note").read_bytes() == DOWNLOAD[1]
-
-
-def test_recursive_get_can_start_below_a_folder_shortcut(mock_drive, tmp_path):
-    drive, requests = mock_drive(
-        listing(folder_link("portal", "A")),
-        response({"mimeType": FOLDER_MIME_TYPE}),
-        listing(folder("sub", "B")),
-        listing(NOTE),
-        DOWNLOAD,
-    )
-    out = tmp_path / "out"
-    filesystem(drive).get("root/portal/sub", str(out), recursive=True)
-    assert (out / "note").read_bytes() == DOWNLOAD[1]
-    assert "'B' in parents" in query(requests[3])["q"][0]
 
 
 def test_recursive_get_omits_a_missing_folder_shortcut_and_finishes(

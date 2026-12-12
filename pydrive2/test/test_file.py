@@ -186,6 +186,21 @@ def stored(service_auth, file_id, fields):
     return {field: file.get(field) for field in fields.split(",")}
 
 
+def test_upload_stores_the_parent_properties_and_modified_time(
+    service_auth, new_file, run_folder
+):
+    metadata = {
+        "name": "report",
+        "parents": [run_folder["id"]],
+        "properties": {"stage": "draft"},
+        "appProperties": {"private": "value"},
+        "modifiedTime": "2001-02-03T04:05:06.000Z",
+    }
+    file = new_file(metadata)
+    pydrive_retry(file.Upload)
+    assert stored(service_auth, file["id"], ",".join(metadata)) == metadata
+
+
 def test_upload_after_a_metadata_read_sends_the_edits_made_before_it(
     service_auth, uploaded_file
 ):
@@ -873,7 +888,7 @@ def test_content_string_by_id_of_a_sheet_as_csv_is_its_table(
     assert content.splitlines() == ["a,b", "1,2"]
 
 
-def test_content_buffer_by_id_of_a_shortcut_raises_file_not_downloadable(
+def test_reading_a_shortcut_by_id_raises_file_not_downloadable(
     service_auth, new_file, uploaded_document
 ):
     document, _ = uploaded_document
@@ -885,17 +900,22 @@ def test_content_buffer_by_id_of_a_shortcut_raises_file_not_downloadable(
         }
     )
     pydrive_retry(shortcut.Upload)
-    file = drive.CreateFile({"id": shortcut["id"]})
-    with pytest.raises(FileNotDownloadableError, match="shortcuts"):
-        pydrive_retry(file.GetContentIOBuffer)
+    check_unreadable_by_id(drive, shortcut["id"])
 
 
-def test_content_buffer_of_a_folder_by_id(service_auth, run_folder):
-    file = GoogleDrive(service_auth).CreateFile({"id": run_folder["id"]})
-    with pytest.raises(
-        FileNotDownloadableError, match="Folders and shortcuts"
-    ):
-        pydrive_retry(file.GetContentIOBuffer)
+def test_reading_a_folder_by_id_raises_file_not_downloadable(
+    service_auth, run_folder
+):
+    check_unreadable_by_id(GoogleDrive(service_auth), run_folder["id"])
+
+
+def check_unreadable_by_id(drive, file_id):
+    for method in ("GetContentString", "GetContentIOBuffer"):
+        file = drive.CreateFile({"id": file_id})
+        with pytest.raises(
+            FileNotDownloadableError, match="Folders and shortcuts"
+        ):
+            pydrive_retry(getattr(file, method))
 
 
 def test_content_file_by_id_of_a_google_doc_exports_pdf(
@@ -1030,46 +1050,22 @@ def test_CopyFileSameFolder(new_file, temp_file):
     assert file2.GetContentString() == content
 
 
-def test_CopyFileDifferentFolder(service_auth, new_file, temp_file):
-    drive = GoogleDrive(service_auth)
+def test_copy_into_another_folder_keeps_content_under_the_new_name(
+    service_auth, new_file, new_folder
+):
+    source = new_file({"name": "source"})
+    source.SetContentString("hello world!")
+    pydrive_retry(source.Upload)
 
-    content = "hello world!"
-
-    # create a temp file and set it's content to a known string
-    file1 = new_file()
-    filename = temp_file("copytestfile", content=content)
-    file1["name"] = filename
-    file1.SetContentFile(filename)
-    pydrive_retry(file1.Upload)
-
-    # create a temp directory
-    temp_dir = pydrive_retry(
-        drive.CreateFile,
-        {
-            "name": "temp_dir",
-            "mimeType": "application/vnd.google-apps.folder",
-            "parents": [file1["parents"][0]],
-        },
+    copy = pydrive_retry(
+        source.Copy, target_folder=new_folder, new_name="second"
     )
-    pydrive_retry(temp_dir.Upload)
-
-    # copy the file into the new folder
-    file2 = pydrive_retry(
-        file1.Copy, target_folder=temp_dir, new_name="copytestfile_copy"
-    )
-
-    assert file2 is not None
-
-    pydrive_retry(file2.FetchContent)
-    # assert that the content of the copied file is the same as the original (file1)
-    assert file2.GetContentString() == content
-
-    files = pydrive_retry(
-        lambda: drive.ListFile(
-            {"q": f"'{temp_dir['id']}' in parents"}
-        ).GetList()
-    )
-    assert "copytestfile_copy" in [f["name"] for f in files]
+    assert copy.uploaded and copy["id"] != source["id"]
+    assert stored(service_auth, copy["id"], "name,parents") == {
+        "name": "second",
+        "parents": [new_folder["id"]],
+    }
+    assert pydrive_retry(copy.GetContentString) == "hello world!"
 
 
 def test_update_of_a_large_file_in_several_parts_replaces_every_byte(

@@ -23,6 +23,7 @@ from pydrive2.auth import GoogleAuth
 from pydrive2.drive import GoogleDrive
 from pydrive2.files import (
     FOLDER_MIME_TYPE,
+    SHORTCUT_MIME_TYPE,
     ApiRequestError,
     FileNotDownloadableError,
 )
@@ -188,15 +189,7 @@ def test_info_for_a_binary_file_document_and_shortcut_matches_drive(
         }
     )
     pydrive_retry(doc.Upload)
-    link = drive.CreateFile(
-        {
-            "name": "link",
-            "parents": [remote_dir_id],
-            "mimeType": "application/vnd.google-apps.shortcut",
-            "shortcutDetails": {"targetId": doc["id"]},
-        }
-    )
-    pydrive_retry(link.Upload)
+    link = create_shortcut(drive, remote_dir_id, "link", doc["id"])
     for item in (plain, doc, link):
         path = f"{remote_dir}/{item['name']}"
         assert fs.info(path) == metadata_entry(drive, item["id"], path)
@@ -272,6 +265,19 @@ def create_on_drive(service_auth, parent_id, name, content=None, **extra):
         file.SetContentString(content)
     pydrive_retry(file.Upload)
     return file
+
+
+def create_shortcut(drive, parent_id, name, target_id):
+    link = drive.CreateFile(
+        {
+            "name": name,
+            "parents": [parent_id],
+            "mimeType": SHORTCUT_MIME_TYPE,
+            "shortcutDetails": {"targetId": target_id},
+        }
+    )
+    pydrive_retry(link.Upload)
+    return link
 
 
 @pytest.fixture
@@ -592,9 +598,28 @@ def test_rm_file_of_a_name_two_files_share_leaves_the_other_file(
     assert reader.cat_file(path) == other.encode()
 
 
-def test_ls_non_existing_dir(fs, remote_dir):
-    with pytest.raises(FileNotFoundError):
-        fs.ls(remote_dir + "dir/")
+def test_ls_missing_path(fs, remote_dir):
+    for path in (remote_dir, remote_dir + "/"):
+        with pytest.raises(FileNotFoundError):
+            fs.ls(path)
+
+
+def test_ls_returns_the_file_itself_by_name_and_by_id(
+    fs, service_auth, remote_dir, drive_calls
+):
+    path = remote_dir + "/note"
+    file = fs.upload_fobj(BytesIO(b"hello"), path)
+    file_id = file["id"]
+    by_id = GDriveFileSystem(file_id, service_auth)
+    for reader, key, method in (
+        (fs, path, "drive.files.list"),
+        (by_id, file_id, "drive.files.get"),
+    ):
+        expected = metadata_entry(fs.client, file_id, key)
+        drive_calls.clear()
+        assert reader.ls(key) == [key]
+        assert reader.ls(key, detail=True) == [expected]
+        assert drive_calls == [method, method]
 
 
 def test_find(fs, fs_factory, remote_dir):
@@ -735,20 +760,18 @@ def test_put_file(fs, tmpdir, remote_dir):
         assert stream.read() == b"data"
 
 
-def test_get_file(fs, tmpdir, remote_dir):
-    src_file = tmpdir / "a.txt"
-    dest_file = tmpdir / "b.txt"
-
-    with open(src_file, "wb") as file:
-        file.write(b"data")
-
-    fs.put_file(src_file, remote_dir + "/a.txt")
-    fs.get_file(remote_dir + "/a.txt", dest_file)
-    assert dest_file.read() == "data"
+def test_get_file_creates_missing_local_parent_folders(
+    fs, tmp_path, remote_dir
+):
+    source = remote_dir + "/a.txt"
+    fs.pipe_file(source, b"data")
+    dest = tmp_path / "new" / "nested" / "b.txt"
+    fs.get_file(source, dest)
+    assert dest.read_bytes() == b"data"
 
 
 def test_recursive_put_uploads_nested_files_and_empty_folders(
-    fs, tmp_path, remote_dir
+    fs, fs_factory, tmp_path, remote_dir
 ):
     source = tmp_path / "source"
     target = remote_dir + "/target"
@@ -759,9 +782,10 @@ def test_recursive_put_uploads_nested_files_and_empty_folders(
 
     fs.put(str(source), target, recursive=True)
 
-    assert fs.cat_file(target + "/a.txt") == b"a"
-    assert fs.cat_file(target + "/nested/b.txt") == b"b"
-    assert fs.isdir(target + "/empty")
+    reader, _ = fs_factory()
+    assert reader.cat_file(target + "/a.txt") == b"a"
+    assert reader.cat_file(target + "/nested/b.txt") == b"b"
+    assert reader.ls(target + "/empty") == []
 
 
 def test_recursive_get_downloads_nested_files_and_empty_folders(
@@ -794,16 +818,54 @@ def test_recursive_get_with_maxdepth_creates_missing_local_folders(
     assert (target / "nested" / "b.txt").read_bytes() == b"b"
 
 
-def test_get_file_downloads_a_file_addressed_by_its_id(
-    service_auth, tmp_path, remote_dir_id
+def test_get_file_by_id_reads_metadata_once_across_two_downloads(
+    service_auth, tmp_path, remote_dir_id, answered_requests
 ):
-    target = tmp_path / "target"
     item = create_on_drive(service_auth, remote_dir_id, "file.txt", "data")
     by_id = GDriveFileSystem(item["id"], service_auth)
+    answered_requests.clear()
 
-    by_id.get_file(item["id"], target)
+    for target in (tmp_path / "first", tmp_path / "second"):
+        by_id.get_file(item["id"], target)
+        assert target.read_bytes() == b"data"
 
-    assert target.read_bytes() == b"data"
+    assert len(answered_requests) == 3
+    assert len(media_requests(answered_requests)) == 2
+
+
+def test_get_file_from_a_folder_id_creates_an_empty_local_directory(
+    service_auth, folder_with_a_file, tmp_path
+):
+    fs = GDriveFileSystem(folder_with_a_file, service_auth)
+    dest = tmp_path / "folder"
+    fs.get_file(folder_with_a_file, dest)
+    assert list(dest.iterdir()) == []
+
+
+def test_get_file_of_a_listed_folder_creates_it_without_more_requests(
+    fs, service_auth, remote_dir, remote_dir_id, tmp_path, answered_requests
+):
+    create_on_drive(service_auth, remote_dir_id, "folder")
+    assert fs.ls(remote_dir) == [remote_dir + "/folder/"]
+    answered_requests.clear()
+    fs.get_file(remote_dir + "/folder", tmp_path / "folder")
+    assert (tmp_path / "folder").is_dir()
+    assert not answered_requests
+
+
+@pytest.mark.parametrize("content", ["data", None], ids=["file", "folder"])
+def test_get_file_and_ls_treat_a_trashed_id_as_missing(
+    service_auth, remote_dir_id, tmp_path, content
+):
+    item = create_on_drive(service_auth, remote_dir_id, "item", content)
+    pydrive_retry(item.Trash)
+    fs = GDriveFileSystem(item["id"], service_auth)
+    target = tmp_path / "target"
+    with pytest.raises(FileNotFoundError):
+        fs.get_file(item["id"], target)
+    assert not target.exists()
+    with pytest.raises(FileNotFoundError):
+        fs.ls(item["id"])
 
 
 def test_recursive_get_downloads_a_folder_addressed_by_its_id(
@@ -815,6 +877,22 @@ def test_recursive_get_downloads_a_folder_addressed_by_its_id(
     by_id.get(folder_with_a_file, str(target), recursive=True)
 
     assert (target / "a.txt").read_bytes() == b"a"
+
+
+def test_recursive_get_from_a_folder_shortcut_id_and_below_its_name(
+    service_auth, fs, remote_dir, remote_dir_id, tmp_path, listed_tree
+):
+    link = create_shortcut(
+        fs.client, remote_dir_id, "portal", fs._get_item_id(listed_tree)
+    )
+
+    by_id = GDriveFileSystem(link["id"], service_auth)
+    by_id.get(link["id"], str(tmp_path / "whole"), recursive=True)
+    assert (tmp_path / "whole" / "nested" / "b.txt").read_bytes() == b"b"
+    fs.get(
+        remote_dir + "/portal/nested", str(tmp_path / "part"), recursive=True
+    )
+    assert (tmp_path / "part" / "b.txt").read_bytes() == b"b"
 
 
 def test_get_file_callback(fs, tmpdir, remote_dir):
@@ -1681,8 +1759,9 @@ def folder_with_a_file(service_auth, fs_factory, request):
     return folder["id"]
 
 
-def assert_missing(fs, root):
+def assert_missing(fs, root, drive_calls):
     child = f"{root}/a.txt"
+    drive_calls.clear()
     for path in (root, child):
         with pytest.raises(FileNotFoundError):
             fs.ls(path)
@@ -1694,7 +1773,11 @@ def assert_missing(fs, root):
     # As for any missing path, find() and walk() return nothing.
     assert fs.find(root) == []
     assert fs.find(child) == []
+    assert fs.find(root, withdirs=True, detail=True) == {}
+    assert fs.find(child, detail=True) == {}
     assert list(fs.walk(root)) == []
+    # Drive can still list the contents of a trashed folder.
+    assert "drive.files.list" not in drive_calls
     # Drive accepts new files in a trashed folder.
     with pytest.raises(FileNotFoundError):
         fs.pipe_file(f"{root}/c.txt", b"c")
@@ -1703,7 +1786,7 @@ def assert_missing(fs, root):
 
 
 def test_folder_id_root_trashed_by_another_client_is_missing_with_or_without_cache(
-    service_auth, folder_with_a_file
+    service_auth, folder_with_a_file, drive_calls
 ):
     root = folder_with_a_file
     cached = GDriveFileSystem(root, service_auth, skip_instance_cache=True)
@@ -1715,9 +1798,9 @@ def test_folder_id_root_trashed_by_another_client_is_missing_with_or_without_cac
 
     # The filesystem learns of changes by other clients when told to.
     cached.invalidate_cache()
-    assert_missing(cached, root)
+    assert_missing(cached, root, drive_calls)
     new = GDriveFileSystem(root, service_auth, skip_instance_cache=True)
-    assert_missing(new, root)
+    assert_missing(new, root, drive_calls)
 
 
 @pytest.fixture
@@ -1758,15 +1841,12 @@ def test_recursive_get_after_google_files_writes_office_files_and_skips_the_rest
     archive = f"{google_files}/archive"
     fs.makedirs(archive)
     fs.pipe_file(f"{archive}/note.txt", b"archive")
-    alias = fs.client.CreateFile(
-        {
-            "name": "old-reports",
-            "parents": [fs._get_item_id(google_files)],
-            "mimeType": "application/vnd.google-apps.shortcut",
-            "shortcutDetails": {"targetId": fs._get_item_id(archive)},
-        }
+    create_shortcut(
+        fs.client,
+        fs._get_item_id(google_files),
+        "old-reports",
+        fs._get_item_id(archive),
     )
-    pydrive_retry(alias.Upload)
     target = tmp_path / "target"
     fs.get(google_files, str(target), recursive=True)
     office = ["doc-link.docx", "doc.docx", "sheet.xlsx", "slides.pptx"]
@@ -1845,6 +1925,15 @@ def test_head_downloads_only_the_bytes_asked_for(fs, two_mib_file, downloads):
     path, data = two_mib_file
     assert fs.head(path, 10) == data[:10]
     assert downloads == [("bytes=0-9", 10)]
+
+
+def test_mixed_range_on_a_shortcut_uses_the_target_size(
+    fs, service_auth, remote_dir, remote_dir_id, downloads
+):
+    target = create_on_drive(service_auth, remote_dir_id, "note", "0123456789")
+    create_shortcut(fs.client, remote_dir_id, "link", target["id"])
+    assert fs.cat_file(remote_dir + "/link", -3, 9) == b"78"
+    assert downloads == [("bytes=7-8", 2)]
 
 
 def test_tail_downloads_only_the_bytes_asked_for(fs, two_mib_file, downloads):

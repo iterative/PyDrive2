@@ -54,18 +54,6 @@ def test_request_for_a_file_carries_its_resource_key(
     assert request[3].get("X-Goog-Drive-Resource-Keys") == header
 
 
-@pytest.mark.parametrize("kind", ["folder", "shortcut"])
-def test_get_content_of_non_downloadable_file(mock_drive, kind):
-    drive, requests = mock_drive(
-        response(
-            {"id": "file", "mimeType": f"application/vnd.google-apps.{kind}"}
-        )
-    )
-    with pytest.raises(FileNotDownloadableError):
-        drive.CreateFile({"id": "file"}).GetContentString()
-    assert len(requests) == 1
-
-
 def test_cached_workspace_content_uses_export(mock_drive):
     metadata = {
         "id": "doc",
@@ -156,21 +144,6 @@ def test_upload_after_an_in_place_edit_of_content_hints_sends_them(
     assert json.loads(update[2]) == {
         "contentHints": {"indexableText": "final"}
     }
-
-
-def test_upload_updates_listed_file_with_id(mock_drive):
-    drive, requests = mock_drive(
-        response({"files": [{"id": "existing", "name": "original"}]}),
-        response({"id": "existing", "name": "renamed"}),
-    )
-    (file,) = drive.ListFile({"fields": "files(id,name)"}).GetList()
-    file["name"] = "renamed"
-    file.Upload()
-    listing, update = requests
-    assert listing[1] == "GET"
-    assert update[1] == "PATCH"
-    assert urlsplit(update[0]).path == "/drive/v3/files/existing"
-    assert json.loads(update[2]) == {"name": "renamed"}
 
 
 def test_move_fetches_current_parent_after_projected_update(mock_drive):
@@ -315,20 +288,6 @@ def test_insert_permission_rejects_a_drive_v2_field_before_signing_in(
         drive.CreateFile({"id": "file"}).InsertPermission(permission)
 
 
-def test_upload_sends_drive_v3_parents_and_properties(mock_drive):
-    drive, requests = mock_drive(response({"id": "new"}))
-    metadata = {
-        "name": "new",
-        "parents": ["folder"],
-        "properties": {"k": "v"},
-        "appProperties": {"private": "v"},
-        "modifiedTime": "2001-02-03T04:05:06.000Z",
-    }
-    drive.CreateFile(metadata).Upload()
-    (create,) = requests
-    assert json.loads(create[2]) == metadata
-
-
 @pytest.mark.parametrize(
     ("field", "replacement"),
     [
@@ -379,20 +338,6 @@ def test_custom_transport_is_used_without_mutating_params(mock_drive):
     assert json.loads(trash[2]) == {"trashed": True}
     assert json.loads(untrash[2]) == {"trashed": False}
     assert params == {"http": http} and not default_requests
-
-
-def test_copy_sets_name_and_parent(mock_drive):
-    drive, requests = mock_drive(response({"id": "copy"}))
-    copy = drive.CreateFile({"id": "source"}).Copy(
-        target_folder={"id": "destination"}, new_name="second"
-    )
-    assert copy.uploaded and copy["id"] == "copy"
-    (request,) = requests
-    assert urlsplit(request[0]).path.endswith("/files/source/copy")
-    assert json.loads(request[2]) == {
-        "name": "second",
-        "parents": ["destination"],
-    }
 
 
 def test_copy_rejects_new_title_keyword_before_signing_in(monkeypatch):
