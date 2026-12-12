@@ -143,6 +143,34 @@ def test_upload_rejects_listed_file_without_id(mock_drive):
     assert [request[1] for request in requests] == ["GET"]
 
 
+def test_upload_sends_only_properties_edited_in_place_on_a_listed_file(
+    mock_drive,
+):
+    item = {
+        "id": "existing",
+        "name": "unchanged",
+        "properties": {"stage": "draft"},
+        "appProperties": {"sync": "pending"},
+    }
+    drive, requests = mock_drive(
+        response({"files": [item]}), response({"id": item["id"]})
+    )
+    (file,) = drive.ListFile(
+        {"fields": "files(id,name,properties,appProperties)"}
+    ).GetList()
+    file["properties"]["stage"] = "final"
+    file["appProperties"]["sync"] = "done"
+    file.Upload()
+
+    _, update = requests
+    assert update[1] == "PATCH"
+    assert urlsplit(update[0]).path == "/drive/v3/files/existing"
+    assert json.loads(update[2]) == {
+        "properties": {"stage": "final"},
+        "appProperties": {"sync": "done"},
+    }
+
+
 def test_upload_after_an_in_place_edit_of_content_hints_sends_them(
     mock_drive,
 ):
@@ -351,6 +379,21 @@ def test_custom_transport_is_used_without_mutating_params(mock_drive):
     assert json.loads(trash[2]) == {"trashed": True}
     assert json.loads(untrash[2]) == {"trashed": False}
     assert params == {"http": http} and not default_requests
+
+
+def test_copy_sets_name_and_parent(mock_drive):
+    drive, requests = mock_drive(response({"id": "copy"}))
+    copy = drive.CreateFile({"id": "source"}).Copy(
+        target_folder={"id": "destination"}, new_name="second"
+    )
+    assert copy.uploaded and copy["id"] == "copy"
+    (request,) = requests
+    assert urlsplit(request[0]).path.endswith("/files/source/copy")
+    assert query(request)["fields"] == [DEFAULT_FILE_FIELDS]
+    assert json.loads(request[2]) == {
+        "name": "second",
+        "parents": ["destination"],
+    }
 
 
 def test_copy_rejects_new_title_keyword_before_signing_in(monkeypatch):

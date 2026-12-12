@@ -157,8 +157,24 @@ def test_find_after_external_removal_of_a_cached_named_folder(
         ]
 
 
+def test_find_and_ls_stop_at_a_trashed_folder_id_before_listing_children(
+    mock_drive,
+):
+    trashed = response({"mimeType": FOLDER_MIME_TYPE, "trashed": True})
+    drive, requests = mock_drive(trashed, trashed)
+    fs = filesystem(drive, "FolderID")
+    assert fs.find("FolderID/a.txt", detail=True) == {}
+    with pytest.raises(FileNotFoundError):
+        fs.ls("FolderID/a.txt")
+    assert len(requests) == 2
+    for request in requests:
+        assert urlsplit(request[0]).path.endswith("/files/FolderID")
+        assert "trashed" in query(request)["fields"][0].split(",")
+
+
+@pytest.mark.parametrize("operation", ["find", "ls"])
 @pytest.mark.parametrize("mount", ["Blob", "root", "root/note"])
-def test_find_file_returns_stat(mock_drive, mount):
+def test_file_listing_refreshes_stat(mock_drive, mount, operation):
     first = {
         "id": "Blob",
         "name": "note",
@@ -178,14 +194,16 @@ def test_find_file_returns_stat(mock_drive, mount):
     fs = filesystem(drive, mount)
     for item in (first, updated):
         before = len(requests)
-        assert fs.find(path, withdirs=True, detail=True) == {
-            path: {
-                "name": path,
-                "type": "file",
-                "size": int(item["size"]),
-                "checksum": item["md5Checksum"],
-            }
+        entry = {
+            "name": path,
+            "type": "file",
+            "size": int(item["size"]),
+            "checksum": item["md5Checksum"],
         }
+        if operation == "find":
+            assert fs.find(path, withdirs=True, detail=True) == {path: entry}
+        else:
+            assert fs.ls(path, detail=True) == [entry]
         (get,) = requests[before:]
         assert get[1] == "GET"
         if bare:
@@ -2480,6 +2498,20 @@ def test_two_threads_writing_one_new_path_create_one_file(mock_drive):
     later.result(timeout=5)
     assert early == []
     assert [r[1] for r in second_requests] == ["PATCH"]
+
+
+def test_invalidating_a_file_forgets_its_id_but_keeps_its_parent(mock_drive):
+    item = {"id": "A", "name": "item", "parents": ["D"]}
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        response(item),
+        response(dict(item, id="B")),
+    )
+    fs = filesystem(drive)
+    fs.pipe_file("root/dir/item", b"one")
+    fs.invalidate_cache("root/dir/item")
+    fs.pipe_file("root/dir/item", b"two")
+    assert [r[1] for r in requests] == ["GET", "POST", "POST"]
 
 
 def test_invalidating_a_folder_forgets_descendants_and_keeps_siblings(
@@ -5699,6 +5731,28 @@ def test_open_in_an_unsupported_mode_raises_value_error(mock_drive, mode):
     assert not requests
 
 
+def test_ls_of_a_trashed_file_id_invalidates_it_for_the_next_download(
+    mock_drive, tmp_path
+):
+    trashed = response(dict(NOTE, trashed=True))
+    drive, requests = mock_drive(response(NOTE), DOWNLOAD, trashed, trashed)
+    fs = filesystem(drive, NOTE["id"])
+    fs.get_file(NOTE["id"], tmp_path / "first")
+    assert (tmp_path / "first").read_bytes() == DOWNLOAD[1]
+
+    with pytest.raises(FileNotFoundError):
+        fs.ls(NOTE["id"])
+    with pytest.raises(FileNotFoundError):
+        fs.get_file(NOTE["id"], tmp_path / "second")
+    assert not (tmp_path / "second").exists()
+    assert [query(r)["alt"] for r in requests] == [
+        ["json"],
+        ["media"],
+        ["json"],
+        ["json"],
+    ]
+
+
 def test_ls_of_a_missing_bare_id_asks_drive_once(mock_drive):
     drive, requests = mock_drive(error_response(404, "notFound"))
     with pytest.raises(PermissionError):
@@ -6661,9 +6715,10 @@ def test_get_skips_a_doc_export_when_a_binary_already_has_the_local_name(
     assert list(tmp_path.iterdir()) == [saved]
     assert saved.read_bytes() == DOWNLOAD[1]
     assert len(requests) == 3
-    assert caplog.messages == [
-        f"Skipping root/doc: another item was saved as {saved}"
-    ]
+    (warning,) = caplog.messages
+    assert warning.replace("\\", "/") == (
+        f"Skipping root/doc: another item was saved as {saved.as_posix()}"
+    )
 
 
 def test_recursive_get_after_a_dangling_shortcut_saves_a_file_of_its_name(

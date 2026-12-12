@@ -149,6 +149,19 @@ def test_list_wildcard_includes_page_token(mock_drive):
     assert query(requests[0])["fields"] == ["*"]
 
 
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [(None, "*"), ("user/displayName", "user/displayName")],
+)
+def test_about_fields(mock_drive, fields, expected):
+    about = {"user": {"displayName": "Drive User"}}
+    drive, requests = mock_drive(response(about))
+    assert drive.GetAbout(fields=fields) == about
+    (request,) = requests
+    assert urlsplit(request[0]).path == "/drive/v3/about"
+    assert query(request)["fields"] == [expected]
+
+
 def test_get_about_from_two_threads_sharing_a_drive_uses_each_threads_transport(
     mock_drive,
 ):

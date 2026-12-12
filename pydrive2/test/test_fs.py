@@ -1912,13 +1912,13 @@ def assert_missing(fs, root, drive_calls):
     assert fs.find(root, withdirs=True, detail=True) == {}
     assert fs.find(child, detail=True) == {}
     assert list(fs.walk(root)) == []
-    # Drive can still list the contents of a trashed folder.
-    assert "drive.files.list" not in drive_calls
-    # Drive accepts new files in a trashed folder.
     with pytest.raises(FileNotFoundError):
         fs.pipe_file(f"{root}/c.txt", b"c")
     with pytest.raises(FileNotFoundError):
         fs.rm_file(root)
+    # Drive can still list children and accept writes in a trashed folder.
+    # Every operation above must stop at the metadata check.
+    assert set(drive_calls) == {"drive.files.get"}
 
 
 def test_folder_id_root_trashed_by_another_client_is_missing_with_or_without_cache(
