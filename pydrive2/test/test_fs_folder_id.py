@@ -9,10 +9,15 @@ import uuid
 import fsspec
 import pytest
 
+from pydrive2.auth import GoogleAuth
 from pydrive2.drive import GoogleDrive
 from pydrive2.files import FOLDER_MIME_TYPE
 from pydrive2.fs import GDriveFileSystem
-from pydrive2.test.test_util import pydrive_retry, upload_in_parts
+from pydrive2.test.test_util import (
+    auth_test_settings,
+    pydrive_retry,
+    upload_in_parts,
+)
 
 pytestmark = pytest.mark.drive
 
@@ -224,3 +229,90 @@ def test_moving_a_folder_into_itself_raises_and_changes_nothing(
         fs.mv(f"{root}/d", f"{root}/d/sub/inner")
 
     assert filesystem(service_auth, root).find(root) == [f"{root}/d/sub/x.txt"]
+
+
+@pytest.fixture(
+    params=["service", pytest.param("browser", marks=pytest.mark.manual)]
+)
+def shared_drive_folder(request, tmp_path):
+    """Give each run its own folder on the designated shared drive."""
+    parent_id = os.getenv("GDRIVE_SHARED_DRIVE_ID", "").strip()
+    if not parent_id:
+        pytest.skip("Set GDRIVE_SHARED_DRIVE_ID to run shared-drive writes")
+
+    if request.param == "service":
+        auth = request.getfixturevalue("service_auth")
+    else:
+        settings = auth_test_settings("test_oauth_test_03.yaml", tmp_path)
+        settings.update(save_credentials=False, get_refresh_token=False)
+        auth = GoogleAuth(settings=settings)
+        auth.LocalWebserverAuth()
+
+    parent = GoogleDrive(auth).CreateFile({"id": parent_id})
+    pydrive_retry(
+        parent.FetchMetadata,
+        fields="id,driveId,mimeType,trashed,capabilities("
+        "canAddChildren,canMoveChildrenWithinDrive,canTrashChildren)",
+    )
+    if (
+        parent["mimeType"] != FOLDER_MIME_TYPE
+        or parent["trashed"]
+        or not parent.get("driveId")
+    ):
+        pytest.fail("Choose a shared drive or a folder in one")
+    for permission in (
+        "canAddChildren",
+        "canMoveChildrenWithinDrive",
+        "canTrashChildren",
+    ):
+        if not parent["capabilities"].get(permission):
+            pytest.fail(f"Shared-drive test account lacks {permission}")
+
+    name = f"pydrive2-shared-test-{uuid.uuid4().hex}"
+    folder = filesystem(auth, parent_id)._gdrive_create_dir(parent_id, name)
+    assert folder["id"] not in (parent["id"], parent["driveId"])
+    try:
+        yield auth, folder["id"]
+    finally:
+        pydrive_retry(folder.Trash)
+
+
+def test_shared_drive_writes(shared_drive_folder):
+    auth, root = shared_drive_folder
+    fs = filesystem(auth, root, trash_only=True)
+    source = f"{root}/original.txt"
+    copy = f"{root}/copy.txt"
+    moved = f"{root}/dest/moved.txt"
+
+    # Check each write through a new filesystem with an empty cache.
+    fs.pipe_file(source, b"first")
+    reader = filesystem(auth, root)
+    original_id = reader._get_item_id(source)
+    assert reader.cat_file(source) == b"first"
+
+    fs.pipe_file(source, b"second")
+    reader = filesystem(auth, root)
+    assert reader.ls(root) == [source]
+    assert reader._get_item_id(source) == original_id
+    assert reader.cat_file(source) == b"second"
+
+    fs.cp_file(source, copy)
+    reader = filesystem(auth, root)
+    copy_id = reader._get_item_id(copy)
+    assert copy_id != original_id
+    assert reader.cat_file(copy) == b"second"
+
+    fs.makedirs(f"{root}/dest")
+    fs.mv(copy, moved)
+    reader = filesystem(auth, root)
+    assert not reader.exists(copy)
+    assert reader._get_item_id(moved) == copy_id
+    assert reader.cat_file(moved) == b"second"
+
+    fs.rm_file(moved)
+    trashed = GoogleDrive(auth).CreateFile({"id": copy_id})
+    pydrive_retry(trashed.FetchMetadata, fields="trashed")
+    assert trashed["trashed"]
+    reader = filesystem(auth, root)
+    assert reader.find(root) == [source]
+    assert reader.cat_file(source) == b"second"
