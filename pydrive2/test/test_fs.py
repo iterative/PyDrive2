@@ -9,6 +9,7 @@ import time
 import tracemalloc
 import uuid
 from concurrent import futures
+from contextlib import closing
 from io import BytesIO, StringIO
 from urllib.parse import parse_qsl, urlsplit
 from zipfile import ZipFile
@@ -925,17 +926,42 @@ def test_get_file_callback(fs, tmpdir, remote_dir):
     assert callback.value == 40
 
 
-def carried_out(response, content):
-    if 200 <= response.status < 300:
+@pytest.fixture
+def observe_http(service_auth, monkeypatch):
+    """Call an observer after Drive answers each request on this thread."""
+    http = service_auth.Get_Http_Object()
+    send = http.request
+
+    def install(observe):
+        def request(uri, method="GET", body=None, headers=None, **kwargs):
+            response, content = send(
+                uri, method, body=body, headers=headers, **kwargs
+            )
+            observe(
+                method, uri, response.status, headers=headers, content=content
+            )
+            return response, content
+
+        monkeypatch.setattr(http, "request", request)
+        monkeypatch.setattr(
+            service_auth.thread_local, "http", http, raising=False
+        )
+
+    with closing(http):
+        yield install
+
+
+def carried_out(status, content):
+    if 200 <= status < 300:
         return True
-    if response.status != 409:
+    if status != 409:
         return False
     error = json.loads(content)["error"]["errors"][0]
     return error["reason"] == "fileIdInUse"
 
 
 @pytest.fixture
-def lose_answers(service_auth, monkeypatch):
+def lose_answers(observe_http):
     """Send requests of this thread to Drive and lose their answers.
 
     Drive has done what a request asked by then, as when a connection
@@ -949,26 +975,19 @@ def lose_answers(service_auth, monkeypatch):
     """
 
     def install(lost_method, path_end, times=1):
-        http = service_auth.Get_Http_Object()
-        send = http.request
         lost = []
 
-        def request(uri, method="GET", **kwargs):
-            answer = send(uri, method, **kwargs)
+        def lose(method, uri, status, *, content, **_):
             if (
                 method == lost_method
                 and urlsplit(uri).path.endswith(path_end)
-                and carried_out(*answer)
+                and carried_out(status, content)
                 and len(lost) < times
             ):
                 lost.append(uri)
                 raise ConnectionResetError("the answer was lost")
-            return answer
 
-        monkeypatch.setattr(http, "request", request)
-        monkeypatch.setattr(
-            service_auth.thread_local, "http", http, raising=False
-        )
+        observe_http(lose)
         return lost
 
     return install
@@ -2057,23 +2076,16 @@ def test_cat_file_after_an_item_with_no_download_raises(
 
 
 @pytest.fixture
-def downloads(service_auth, monkeypatch):
+def downloads(observe_http):
     """The range asked for and the bytes received in each download."""
-    http = service_auth.Get_Http_Object()
-    send = http.request
     seen = []
 
-    def request(uri, method="GET", body=None, headers=None, **kwargs):
-        response, content = send(
-            uri, method, body=body, headers=headers, **kwargs
-        )
-        if 200 <= response.status < 300 and "alt=media" in uri:
+    def record(_method, uri, status, *, headers, content):
+        if 200 <= status < 300 and "alt=media" in uri:
             asked = {k.lower(): v for k, v in (headers or {}).items()}
             seen.append((asked.get("range"), len(content)))
-        return response, content
 
-    monkeypatch.setattr(http, "request", request)
-    monkeypatch.setattr(service_auth.thread_local, "http", http, raising=False)
+    observe_http(record)
     return seen
 
 
@@ -2529,31 +2541,25 @@ def listed_tree(service_auth, fs_factory, base_remote_dir):
 
 
 @pytest.fixture
-def answered_requests(service_auth, monkeypatch):
+def answered_requests(observe_http, service_auth, monkeypatch):
     """The method and URL of every request of this thread that Drive did.
 
     A request that Drive refused, for example with a rate limit, and that
     the filesystem then repeated, counts once.
     """
-    http = service_auth.Get_Http_Object()
-    send = http.request
     answered = []
 
-    def request(uri, method="GET", **kwargs):
-        response, content = send(uri, method, **kwargs)
-        if response.status < 400:
+    def record(method, uri, status, **_):
+        if status < 400:
             answered.append((method, uri))
-        return response, content
 
-    monkeypatch.setattr(http, "request", request)
-    monkeypatch.setattr(service_auth.thread_local, "http", http, raising=False)
+    observe_http(record)
     session = service_auth._download_session()
     send_stream = session.send
 
     def send_download(request, **kwargs):
         response = send_stream(request, **kwargs)
-        if response.status_code < 400:
-            answered.append((request.method, request.url))
+        record(request.method, request.url, response.status_code)
         return response
 
     monkeypatch.setattr(session, "send", send_download)
