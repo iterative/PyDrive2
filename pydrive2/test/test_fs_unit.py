@@ -7866,3 +7866,68 @@ def test_rm_refreshes_a_glob_expanded_mount_before_deleting_children(
     with pytest.raises(FileNotFoundError):
         fs.rm("D/**", recursive=recursive, maxdepth=1 if recursive else None)
     assert all(method == "GET" for _, method, *_ in requests)
+
+
+def test_exists_rechecks_unqueried_renamed_sibling_ancestor_before_write(
+    mock_drive,
+):
+    old_parent = folder("old", "P")
+    sibling_parent = folder("dup", "Q")
+    sub_p = dict(folder("sub", "S1"), parents=["P"])
+    sub_q = dict(folder("sub", "S2"), parents=["Q"])
+    dir_item = dict(folder("item", "Z"), parents=["S1"])
+    file_item = dict(WRITTEN_FILE, id="A", parents=["S2"])
+    drive, requests = mock_drive(
+        listing(old_parent),
+        listing(sub_p),
+        listing(dir_item),
+        listing(dict(old_parent, name="dup"), sibling_parent),
+        listing(sub_p, sub_q),
+        listing(dir_item, file_item),
+        response(file_item),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/old/sub/item")
+    fs.ls("root")
+
+    before = len(requests)
+    assert fs.exists("root/dup/sub/item")
+    assert sent(requests[before:]) == [("GET", "files"), ("GET", "files")]
+
+    after = len(requests)
+    fs.pipe_file("root/dup/sub/item", b"new")
+    assert sent(requests[after:]) == [("PATCH", "A")]
+
+
+def test_exists_rechecks_incomplete_moved_ancestor_sibling_before_write(
+    mock_drive,
+):
+    left = folder("dup", "P")
+    right = folder("dup", "Q")
+    sub_q = dict(folder("sub", "S1"), parents=["Q"])
+    sub_root = folder("sub", "S2")
+    moved_sub = dict(sub_root, parents=["P"])
+    dir_item = dict(folder("item", "Z"), parents=["S1"])
+    file_item = dict(WRITTEN_FILE, id="A", parents=["S2"])
+    drive, requests = mock_drive(
+        listing(left, right),
+        listing(sub_q),
+        listing(dir_item),
+        listing(sub_root),
+        response({"parents": ["RealRoot"]}),
+        response(moved_sub),
+        listing(moved_sub, sub_q),
+        listing(file_item, dir_item),
+        response(file_item),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/dup/sub/item")
+    fs.mv("root/sub", "root/dup")
+
+    before = len(requests)
+    assert fs.exists("root/dup/sub/item")
+    assert sent(requests[before:]) == [("GET", "files"), ("GET", "files")]
+
+    after = len(requests)
+    fs.pipe_file("root/dup/sub/item", b"new")
+    assert sent(requests[after:]) == [("PATCH", "A")]
