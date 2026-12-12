@@ -54,7 +54,7 @@ def base_remote_dir(base_folder, run_folder):
         return base_folder["id"]
     if mount == "path":
         return f"root/{run_folder['name']}/{base_folder['name']}"
-    pytest.fail("PYDRIVE2_TEST_FS_MOUNT must be 'path' or 'id'")
+    raise ValueError("PYDRIVE2_TEST_FS_MOUNT must be 'path' or 'id'")
 
 
 @pytest.fixture
