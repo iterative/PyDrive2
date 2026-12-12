@@ -42,16 +42,16 @@ class CredentialStore:
         return "file" if isinstance(self.destination, Path) else "dictionary"
 
     def load(self) -> "StoredUserCredentials | None":
-        if isinstance(self.destination, Path):
-            serialized = _read_file(self.destination, self.lock)
-        else:
-            dictionary, key = self.destination
-            with self.lock:
-                serialized = dictionary.get(key)
-        if not serialized:
-            return None
-
         try:
+            if isinstance(self.destination, Path):
+                serialized = _read_file(self.destination, self.lock)
+            else:
+                dictionary, key = self.destination
+                with self.lock:
+                    serialized = dictionary.get(key)
+            if not serialized:
+                return None
+
             info = json.loads(serialized)
             if isinstance(info, dict) and (
                 "_class" in info or "_module" in info

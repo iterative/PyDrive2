@@ -166,15 +166,11 @@ def LoadAuth(decoratee):
             with _auth_creation_lock:
                 if self.auth is None:
                     self.auth = GoogleAuth()
-        # Re-create access token if it expired.
-        if self.auth.access_token_expired:
+        # Re-create access token if it expired and initialise service if needed.
+        if self.auth.access_token_expired or self.auth.service is None:
             # A second thread waits here until the first has signed in.
             with self.auth._refresh_lock:
                 _sign_in_if_expired(self.auth)
-
-        # Initialise service if not built yet.
-        if self.auth.service is None:
-            with self.auth._refresh_lock:
                 if self.auth.service is None:
                     self.auth.Authorize()
 
@@ -342,8 +338,9 @@ class GoogleAuth(ApiAttributeMixin):
         """
         if self.settings.get("save_credentials"):
             self._require_cache_from_creation(saving=True)
-            if self.credentials is None:
-                self._load_credentials(self._login_store)
+            with self._refresh_lock:
+                if self.credentials is None:
+                    self._load_credentials(self._login_store)
         if not self.access_token_expired:
             return
         if self.credentials is not None and (
@@ -407,58 +404,58 @@ class GoogleAuth(ApiAttributeMixin):
 
     def ServiceAuth(self):
         """Authenticate with a service account, optionally acting for a user."""
-        self.auth_method = "service"
-        if not isinstance(self.credentials, service_account.Credentials):
-            self.LoadServiceConfigSettings()
-            config = self.client_config
-            options = {
-                "scopes": self.settings["oauth_scope"],
-                "subject": config.get("client_user_email"),
-            }
-            if "client_pkcs12_file_path" in config:
-                with open(config["client_pkcs12_file_path"], "rb") as stream:
-                    key, _, _ = pkcs12.load_key_and_certificates(
-                        stream.read(), b"notasecret"
-                    )
-                if key is None:
-                    raise InvalidCredentialsError(
-                        "No private key in PKCS12 file"
-                    )
-                self.credentials = service_account.Credentials(
-                    RSASigner(key),
-                    config["client_service_email"],
-                    "https://oauth2.googleapis.com/token",
-                    **options,
-                )
-            else:
-                try:
-                    if "client_json_dict" in config:
-                        source = "in client_json_dict"
-                        info = config["client_json_dict"]
-                    elif "client_json" in config:
-                        source = "in client_json"
-                        info = json.loads(config["client_json"])
-                    else:
-                        path = config["client_json_file_path"]
-                        source = f"file {path}"
-                        with open(path, encoding="utf-8") as stream:
-                            info = json.load(stream)
-                    info = {
-                        "token_uri": "https://oauth2.googleapis.com/token",
-                        **info,
-                    }
-                    self.credentials = (
-                        service_account.Credentials.from_service_account_info(
-                            info, **options
+        with self._refresh_lock:
+            if not isinstance(self.credentials, service_account.Credentials):
+                self.LoadServiceConfigSettings()
+                config = self.client_config
+                options = {
+                    "scopes": self.settings["oauth_scope"],
+                    "subject": config.get("client_user_email"),
+                }
+                if "client_pkcs12_file_path" in config:
+                    with open(
+                        config["client_pkcs12_file_path"], "rb"
+                    ) as stream:
+                        key, _, _ = pkcs12.load_key_and_certificates(
+                            stream.read(), b"notasecret"
                         )
+                    if key is None:
+                        raise InvalidCredentialsError(
+                            "No private key in PKCS12 file"
+                        )
+                    self.credentials = service_account.Credentials(
+                        RSASigner(key),
+                        config["client_service_email"],
+                        "https://oauth2.googleapis.com/token",
+                        **options,
                     )
-                except (TypeError, ValueError) as exc:
-                    raise InvalidConfigError(
-                        f"Invalid service account key {source}: {exc}"
-                    ) from exc
-        self._refresh_if_expired()
-        if self.service is None:
-            self.Authorize()
+                else:
+                    try:
+                        if "client_json_dict" in config:
+                            source = "in client_json_dict"
+                            info = config["client_json_dict"]
+                        elif "client_json" in config:
+                            source = "in client_json"
+                            info = json.loads(config["client_json"])
+                        else:
+                            path = config["client_json_file_path"]
+                            source = f"file {path}"
+                            with open(path, encoding="utf-8") as stream:
+                                info = json.load(stream)
+                        info = {
+                            "token_uri": "https://oauth2.googleapis.com/token",
+                            **info,
+                        }
+                        from_info = service_account.Credentials.from_service_account_info
+                        self.credentials = from_info(info, **options)
+                    except (TypeError, ValueError) as exc:
+                        raise InvalidConfigError(
+                            f"Invalid service account key {source}: {exc}"
+                        ) from exc
+            self.auth_method = "service"
+            self._refresh_if_expired()
+            if self.service is None:
+                self.Authorize()
 
     def _cache_destination(self):
         """The cache setting as it is written, and the place it names."""
@@ -521,7 +518,7 @@ class GoogleAuth(ApiAttributeMixin):
 
     def _storage_for(self, backend, filename=None):
         if filename is not None:
-            return CredentialStore(Path(filename))
+            return CredentialStore(Path(os.path.abspath(filename)))
         self._require_cache_from_creation()
         store = self._configured_store
         if store is None or store.backend != backend:
