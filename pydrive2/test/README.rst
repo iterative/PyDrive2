@@ -62,7 +62,7 @@ own folder. Sharing a folder from My Drive does not exercise the shared
 drive's listing and permission rules.
 
 For CI, give the existing service account Content manager access and set
-the GitHub Actions repository variable ``GDRIVE_SHARED_DRIVE_ID`` to the
+the GitHub Actions repository secret ``GDRIVE_SHARED_DRIVE_ID`` to the
 drive ID (the part after ``/folders/`` when you open the drive). To limit
 access to one folder on that drive, grant access there and use its ID
 instead. The Linux live job runs the test automatically. An unset ID

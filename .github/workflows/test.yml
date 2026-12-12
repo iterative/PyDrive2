@@ -65,7 +65,7 @@ jobs:
       shell: bash
       env:
         GDRIVE_USER_CREDENTIALS_DATA: ${{ secrets.GDRIVE_USER_CREDENTIALS_DATA }}
-        GDRIVE_SHARED_DRIVE_ID: ${{ matrix.os == 'ubuntu-latest' && vars.GDRIVE_SHARED_DRIVE_ID || '' }}
+        GDRIVE_SHARED_DRIVE_ID: ${{ matrix.os == 'ubuntu-latest' && secrets.GDRIVE_SHARED_DRIVE_ID || '' }}
       run: |
         if [[ -z "$GDRIVE_USER_CREDENTIALS_DATA" ]]; then
           echo "::error::Drive test credentials are unavailable for this run."
