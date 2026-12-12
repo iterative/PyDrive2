@@ -656,6 +656,7 @@ class _ListedItems:
     def __init__(self, *, download):
         self.download = download
         self.ids: dict[str, _ListedChild] = {}
+        self.duplicates: set[str] = set()
         # A folder's Drive ID identifies it even when display paths collide.
         self._unreachable: set[str] = set()
         self.complete = True
@@ -673,21 +674,34 @@ class _ListedItems:
                 self._unreachable.add(item.id)
             return
         known = self.ids.get(path)
+        if known is not None and known.id != item.id:
+            self.duplicates.add(path)
         if known is None or item.id < known.id:
             self.ids[path] = item
 
     def invalidate(self) -> None:
         self.complete = False
         self.ids.clear()
+        self.duplicates.clear()
         self._unreachable.clear()
 
     def finish(self, paths=None) -> None:
         self._unreachable.clear()
         if paths is not None:
-            self.ids = {p: self.ids[p] for p in paths if p in self.ids}
+            kept = set(paths)
+            self.ids = {p: self.ids[p] for p in kept if p in self.ids}
+            self.duplicates &= kept
 
     def lookup(self, path: str) -> _ListedChild | None:
         return self.ids.get(path)
+
+    def unique_file(self, path: str) -> _ListedChild | None:
+        if path in self.duplicates:
+            return None
+        item = self.ids.get(path)
+        if item is None or item.is_folder:
+            return None
+        return item
 
 
 _TRANSFER_LISTING: ContextVar[
@@ -696,6 +710,9 @@ _TRANSFER_LISTING: ContextVar[
 _TRANSFER_ITEM: ContextVar[
     tuple["GDriveFileSystem", str, _ListedChild] | None
 ] = ContextVar("_transfer_item", default=None)
+_REMOVAL_ITEM: ContextVar[
+    tuple["GDriveFileSystem", str, _ListedChild] | None
+] = ContextVar("_removal_item", default=None)
 
 
 def _check_replaceable(path, mime_type):
@@ -2063,7 +2080,8 @@ class GDriveFileSystem(AbstractFileSystem):
                 file = None
             else:
                 if listed is not None:
-                    listed.record(start, file)
+                    for item in match.files:
+                        listed.record(start, item)
                 return {start: file.entry(start)} if detail else [start]
 
         if call:
@@ -3081,9 +3099,79 @@ class GDriveFileSystem(AbstractFileSystem):
                 path,
             )
 
+    @contextmanager
+    def _using_removal_item(self, path, item):
+        if item is None:
+            yield
+            return
+        token = _REMOVAL_ITEM.set((self, path, item))
+        try:
+            yield
+        finally:
+            _REMOVAL_ITEM.reset(token)
+
+    def _lookup_literal_files(self, items):
+        """Batch-resolve explicit literal siblings under a single parent."""
+        by_parent: dict[str, list[tuple[str, str]]] = {}
+        for item in items:
+            _, base = self._split_mounted_path(item)
+            if not base or self._dirs.has_directory(
+                base, self.base, folders_only=False
+            ):
+                continue
+            parent_base, name = posixpath.split(base)
+            by_parent.setdefault(parent_base, []).append((item, name))
+        resolved: dict[str, _ListedChild] = {}
+        resolver: _PathResolver | None = None
+        for parent_base, children in by_parent.items():
+            if len(children) < 2:
+                continue
+            if resolver is None:
+                resolver = self._resolver()
+            if not parent_base:
+                if (
+                    self.root not in _ROOT_ALIASES
+                    and self._root_metadata.get("mimeType") != FOLDER_MIME_TYPE
+                ):
+                    continue
+                parent_ids = [self.root]
+            else:
+                match = resolver.resolve(parent_base, folders_only=True)
+                if len(match.folders) != 1:
+                    continue
+                parent_ids = match.folders
+            parent_id = parent_ids[0]
+            wanted = {name: item for item, name in children}
+            rows: dict[str, _ListedChild] = {}
+            for batch in _batches(list(wanted), _MAX_QUERY_TERMS):
+                for raw in self._query_children(
+                    parent_ids, batch, fields=_NAME_FIELDS
+                ):
+                    if raw["name"] in wanted:
+                        rows[raw["id"]] = _ListedChild.from_drive(
+                            parent_id, raw
+                        )
+            by_name: dict[str, list[_ListedChild]] = {}
+            for child in rows.values():
+                by_name.setdefault(child.name, []).append(child)
+            for name, found in by_name.items():
+                if (
+                    len(found) == 1
+                    and not found[0].is_folder
+                    and not found[0].ambiguous
+                ):
+                    resolved[wanted[name]] = found[0]
+        return resolved
+
     def _lookup_removal_target(self, path, *, recursive=False):
         """Return the ID, folder flag and any file entry needed for eviction."""
         root, base = self._split_mounted_path(path)
+        hint = _REMOVAL_ITEM.get()
+        if hint is not None and hint[0] is self and hint[1] == path:
+            _REMOVAL_ITEM.set(None)
+            item = hint[2]
+            if base and not item.is_folder:
+                return item.id, False, item
         if not base:
             is_folder = (
                 root in _ROOT_ALIASES
@@ -3113,33 +3201,84 @@ class GDriveFileSystem(AbstractFileSystem):
         )
         # A root named outright is refused before any request.
         checked_root = False
+        stripped = []
         for operand in operands:
+            raw = self._strip_protocol(os.fspath(operand))
+            stripped.append(raw)
             if (
-                self._refuse_drive_root(
-                    self._strip_protocol(os.fspath(operand)),
-                    fresh=not checked_root,
-                )
+                self._refuse_drive_root(raw, fresh=not checked_root)
                 is not None
             ):
                 checked_root = True
+        if maxdepth is not None and maxdepth < 1:
+            raise ValueError("maxdepth must be at least 1")
         bounded = maxdepth is not None
-        expanded = self.expand_path(
-            operands, recursive=recursive and bounded, maxdepth=maxdepth
-        )
-        items = sorted(
-            {
-                posixpath.join(*self._split_mounted_path(item)).rstrip("/")
-                for item in expanded
-            }
-        )
+        has_glob = any(has_magic(raw) for raw in stripped)
+        default_expand = self._uses_default("expand_path")
+        listed: _ListedItems | None = None
+        if not has_glob and not (recursive and bounded) and default_expand:
+            if not stripped:
+                raise FileNotFoundError(operands)
+            items = sorted({self._canonical_path(raw) for raw in stripped})
+        else:
+            if default_expand:
+                seen_literals: set[str] = set()
+                canonical_operands = []
+                for raw in stripped:
+                    if has_magic(raw):
+                        canonical_operands.append(raw)
+                    else:
+                        canonical = self._canonical_path(raw)
+                        if canonical not in seen_literals:
+                            seen_literals.add(canonical)
+                            canonical_operands.append(canonical)
+                expand_arg: object = canonical_operands
+            else:
+                expand_arg = operands
+            if has_glob or (recursive and bounded):
+                listed = _ListedItems(download=False)
+                token = _TRANSFER_LISTING.set((self, listed))
+                try:
+                    expanded = self.expand_path(
+                        expand_arg,
+                        recursive=recursive and bounded,
+                        maxdepth=maxdepth,
+                    )
+                finally:
+                    _TRANSFER_LISTING.reset(token)
+            else:
+                expanded = self.expand_path(
+                    expand_arg,
+                    recursive=recursive and bounded,
+                    maxdepth=maxdepth,
+                )
+            items = sorted(
+                {
+                    posixpath.join(*self._split_mounted_path(item)).rstrip("/")
+                    for item in expanded
+                }
+            )
+            if listed is not None:
+                listed.finish(items)
         if not checked_root and items and items[0] == self.root:
             self._refuse_drive_root(self.root, fresh=not recursive or bounded)
         if not recursive:
+            prefetched = (
+                self._lookup_literal_files(items)
+                if listed is None and len(items) > 1
+                else {}
+            )
             for item in reversed(items):
-                self.rm_file(item)
+                listed_file = (
+                    listed.unique_file(item)
+                    if listed is not None
+                    else prefetched.get(item)
+                )
+                with self._using_removal_item(item, listed_file):
+                    self.rm_file(item)
             return
         if bounded:
-            self._rm_bounded(items)
+            self._rm_bounded(items, listed=listed)
             return
         targets: dict[str, tuple[str, bool, _ListedChild | None]] = {}
         folders: set[str] = set()
@@ -3147,10 +3286,17 @@ class GDriveFileSystem(AbstractFileSystem):
         for item in items:
             if not folders.isdisjoint(_ancestors(item)):
                 continue
-            # Like rmdir, refuse a path that two folders share.
-            item_id, is_folder, file = self._lookup_removal_target(
-                item, recursive=True
+            listed_file = (
+                listed.unique_file(item) if listed is not None else None
             )
+            file: _ListedChild | None
+            if listed_file is not None:
+                item_id, is_folder, file = listed_file.id, False, listed_file
+            else:
+                # Like rmdir, refuse a path that two folders share.
+                item_id, is_folder, file = self._lookup_removal_target(
+                    item, recursive=True
+                )
             targets.setdefault(item_id, (item, is_folder, file))
             if is_folder:
                 folders.add(item)
@@ -3160,10 +3306,16 @@ class GDriveFileSystem(AbstractFileSystem):
         for item_id, (item, is_folder, file) in targets.items():
             self._remove(item_id, item, is_folder=is_folder, file=file)
 
-    def _rm_bounded(self, paths):
+    def _rm_bounded(self, paths, *, listed=None):
         folders = set()
         targets: dict[str, tuple[str, bool, _ListedChild | None]] = {}
         for path in paths:  # expand_path sorts parents before their children.
+            listed_file = (
+                listed.unique_file(path) if listed is not None else None
+            )
+            if listed_file is not None:
+                targets[listed_file.id] = (path, False, listed_file)
+                continue
             if posixpath.dirname(path) in folders:
                 # expand_path collapses duplicate names. Inside a selected
                 # folder each same-name file is part of its contents.
