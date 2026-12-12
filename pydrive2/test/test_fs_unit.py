@@ -5233,13 +5233,16 @@ def test_writer_discards_without_uploading_on_context_error(
         "upload_fobj",
         lambda body, path: uploads.append((path, body.read())),
     )
-    with (
-        pytest.raises(RuntimeError, match="boom"),
-        fs.open("root/file", mode) as writer,
-    ):
-        spool = writer.buffer if mode == "wb" else writer.buffer.buffer
-        writer.write(b"partial" if mode == "wb" else "partial")
-        raise RuntimeError("boom")
+    writer = fs.open("root/file", mode)
+    spool = writer.buffer if mode == "wb" else writer.buffer.buffer
+    errors = []
+    try:
+        with writer:
+            writer.write(b"partial" if mode == "wb" else "partial")
+            raise RuntimeError("boom")
+    except RuntimeError as exc:
+        errors.append(str(exc))
+    assert errors == ["boom"]
     assert writer.closed
     assert spool.closed
     writer.close()
@@ -5331,14 +5334,21 @@ def test_transaction_discards_all_files_on_exception(mock_drive, monkeypatch):
         "upload_fobj",
         lambda body, path: uploads.append((path, body.read())),
     )
-    with pytest.raises(RuntimeError, match="abort"), fs.transaction:
-        with fs.open("root/bin", "wb") as f:
-            f.write(b"bin-data")
-            bin_spool = f.buffer
-        with fs.open("root/txt", "w", encoding="utf-8") as f:
-            f.write("txt-data")
-            txt_spool = f.buffer.buffer
-        raise RuntimeError("abort")
+    spools = []
+    errors = []
+    try:
+        with fs.transaction:
+            with fs.open("root/bin", "wb") as f:
+                f.write(b"bin-data")
+                spools.append(f.buffer)
+            with fs.open("root/txt", "w", encoding="utf-8") as f:
+                f.write("txt-data")
+                spools.append(f.buffer.buffer)
+            raise RuntimeError("abort")
+    except RuntimeError as exc:
+        errors.append(str(exc))
+    assert errors == ["abort"]
+    bin_spool, txt_spool = spools
     assert not uploads
     assert bin_spool.closed
     assert txt_spool.closed
