@@ -1339,11 +1339,16 @@ class GDriveFileSystem(AbstractFileSystem):
                     if item.get("trashed"):
                         self.invalidate_cache(self.root)
                     else:
-                        self._root_metadata = {
+                        root_metadata = {
                             "spaces": item.get("spaces", ()),
                             "driveId": item.get("driveId"),
                             "mimeType": item.get("mimeType"),
                         }
+                        if "parents" in fields.split(","):
+                            root_metadata["parents"] = tuple(
+                                item.get("parents", ())
+                            )
+                        self._root_metadata = root_metadata
             # A trashed folder still lists its children for a while.
             if item.get("trashed") and (
                 not allow_trashed or item.get("mimeType") == FOLDER_MIME_TYPE
@@ -3081,6 +3086,29 @@ class GDriveFileSystem(AbstractFileSystem):
                 path,
             )
 
+    def _lookup_path_fresh(self, base):
+        resolver = _PathResolver(self, fresh=True)
+        if (
+            self.base
+            and base != self.base
+            and not base.startswith(self.base + "/")
+        ):
+            last_mount, mount = resolver._walk(self.base, folders_only=False)
+            if not mount.folders:
+                self._dirs.invalidate(
+                    last_mount, folders_only=bool(mount.files)
+                )
+            if not mount or last_mount != self.base:
+                raise FileNotFoundError(
+                    errno.ENOENT,
+                    os.strerror(errno.ENOENT),
+                    f"Confirm {self.path} exists and you can access it",
+                )
+        last, match = resolver._walk(base, folders_only=False)
+        if not match.folders:
+            self._dirs.invalidate(last, folders_only=bool(match.files))
+        return match if last == base else _PathMatch([])
+
     def _lookup_removal_target(self, path, *, recursive=False):
         """Return the ID, folder flag and any file entry needed for eviction."""
         root, base = self._split_mounted_path(path)
@@ -3091,7 +3119,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 == FOLDER_MIME_TYPE
             )
             return root, is_folder, None
-        match, _ = self._lookup_path(base)
+        match = self._lookup_path_fresh(base)
         item_id = _select_item_id(path, match.ids)
         is_folder = item_id in match.folders
         if len(match.ids) > 1 and match.folders and (is_folder or recursive):
@@ -3133,7 +3161,7 @@ class GDriveFileSystem(AbstractFileSystem):
             }
         )
         if not checked_root and items and items[0] == self.root:
-            self._refuse_drive_root(self.root, fresh=not recursive or bounded)
+            self._refuse_drive_root(self.root, fresh=True)
         if not recursive:
             for item in reversed(items):
                 self.rm_file(item)
@@ -3161,14 +3189,23 @@ class GDriveFileSystem(AbstractFileSystem):
             self._remove(item_id, item, is_folder=is_folder, file=file)
 
     def _rm_bounded(self, paths):
-        folders = set()
+        folders: dict[str, str] = {}
         targets: dict[str, tuple[str, bool, _ListedChild | None]] = {}
         for path in paths:  # expand_path sorts parents before their children.
-            if posixpath.dirname(path) in folders:
+            parent_path = posixpath.dirname(path)
+            if parent_path in folders:
                 # expand_path collapses duplicate names. Inside a selected
                 # folder each same-name file is part of its contents.
                 _, base = self._split_mounted_path(path)
-                match, _ = self._lookup_path(base)
+                resolver = _PathResolver(self, fresh=True)
+                match, _ = resolver.child(
+                    [folders[parent_path]],
+                    base,
+                    posixpath.basename(base),
+                    folders_only=False,
+                )
+                if not match.folders:
+                    self._dirs.invalidate(base, folders_only=bool(match.files))
                 if not match:
                     raise FileNotFoundError(
                         errno.ENOENT, os.strerror(errno.ENOENT), path
@@ -3190,7 +3227,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 )
             if is_folder:
                 self._require_scopes_that_list_everything(path)
-                folders.add(path)
+                folders[path] = item_id
             targets[item_id] = (path, is_folder, file)
 
         for item_id, (path, is_folder, file) in reversed(targets.items()):
@@ -3212,9 +3249,30 @@ class GDriveFileSystem(AbstractFileSystem):
         if base:
             return None
         if root not in _ROOT_ALIASES:
-            metadata = self._get_root_metadata(path, fresh=fresh)
-            if metadata.get("driveId") != root:
-                return metadata
+            metadata = self._get_root_metadata(
+                path,
+                fresh=fresh or "parents" not in self._root_metadata,
+                fields="driveId,mimeType,parents,trashed",
+            )
+            if metadata.get("driveId") == root:
+                raise PermissionError(
+                    errno.EPERM, "Cannot remove a Drive root", path
+                )
+            if (
+                metadata.get("mimeType") == FOLDER_MIME_TYPE
+                and not metadata.get("driveId")
+                and not metadata.get("parents")
+            ):
+                alias = (
+                    "appDataFolder"
+                    if "appDataFolder" in metadata.get("spaces", ())
+                    else "root"
+                )
+                if root == self._canonical_id(alias):
+                    raise PermissionError(
+                        errno.EPERM, "Cannot remove a Drive root", path
+                    )
+            return metadata
         raise PermissionError(errno.EPERM, "Cannot remove a Drive root", path)
 
     def _check_removable_folder(self, item_id, path):
