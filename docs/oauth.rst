@@ -66,10 +66,13 @@ Request timeout
 ---------------
 
 Drive requests and token refreshes use a socket timeout of 60 seconds. A
-connect, send or read that makes no progress for that long fails, and a
-Drive call using httplib2 then raises ``TimeoutError``. Streaming downloads
-use Requests, which can raise ``requests.exceptions.Timeout`` or another
-``OSError`` subclass when reading the response. A request that keeps making
+connect, send or read that makes no progress for that long fails: a Drive
+call using httplib2 raises ``TimeoutError`` (and other httplib2 refresh
+transport errors raise ``google.auth.exceptions.TransportError``). Streaming
+downloads use Requests, which can raise ``requests.exceptions.Timeout`` or
+another ``OSError`` subclass when reading the response, and
+``google.auth.exceptions.TransportError`` when a token refresh times out or
+fails on the transport. A request that keeps making
 progress can take longer. Change the limit with
 ``GoogleAuth(http_timeout=120)``, or pass ``http_timeout=None`` to wait
 without a limit. ``GDriveFileSystem`` takes the same option for the
@@ -82,11 +85,17 @@ connection.
 CA certificates
 ---------------
 
-Every request checks the server's certificate against the first CA bundle
-set in ``HTTPLIB2_CA_CERTS``, ``REQUESTS_CA_BUNDLE`` or ``CURL_CA_BUNDLE``,
-or against each library's default bundle when none is set. A directory of
-certificates applies only to the downloads of ``fs.open()`` and
-``fs.get_file()``, because httplib2 accepts only a file.
+Drive API requests, token refreshes, and streaming downloads check the
+server's certificate against the first CA bundle set in
+``HTTPLIB2_CA_CERTS``, ``REQUESTS_CA_BUNDLE`` or ``CURL_CA_BUNDLE``, or
+against each library's default bundle when none is set. A directory of
+certificates applies only to Requests (``fs.open()``, ``fs.get_file()``, and
+download token refreshes), because httplib2 accepts only a file.
+
+Interactive sign-in flows (``LocalWebserverAuth()``, ``CommandLineAuth()``,
+and ``Authenticate()`` / ``Auth()``) use ``InstalledAppFlow`` over
+``requests``, so they follow ``REQUESTS_CA_BUNDLE`` and ``CURL_CA_BUNDLE``
+rather than ``HTTPLIB2_CA_CERTS``.
 
 Settings reference
 ------------------

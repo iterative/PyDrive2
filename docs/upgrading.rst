@@ -5,8 +5,18 @@ PyDrive2 2.0 requires Python 3.11 or newer, authenticates with google-auth,
 and uses Google Drive API v3. Drive file and folder IDs remain valid.
 The optional filesystem backend requires fsspec 2026.9.0 or newer.
 
-PyDrive2 no longer installs ``appdirs``, ``funcy`` or ``tqdm``. If your
-project imports one of them, add it to your own dependencies.
+PyDrive2 no longer installs ``oauth2client`` or ``pyOpenSSL`` in the core
+package, or ``appdirs``, ``funcy`` or ``tqdm`` in the ``[fsspec]`` extra.
+If your project imports any of them, add them to your own dependencies. On
+Windows, PyDrive2 now installs ``pywin32`` to secure saved credential files.
+
+The built wheel no longer ships ``pydrive2.test`` (it remains in the source
+distribution).
+
+Installing PyDrive2 alongside ``fsspec`` now registers the ``gdrive``
+``fsspec.specs`` entry point, which takes precedence over fsspec's built-in
+mapping to ``gdrive-fsspec``. See :doc:`fsspec` if you need to select
+``gdrive-fsspec`` explicitly.
 
 Credentials
 -----------
@@ -25,6 +35,34 @@ forward the callback port or sign in locally and transfer the saved credentials.
 After sign-in, ``gauth.credentials`` is a google-auth credentials object.
 If you read the access token directly, change
 ``gauth.credentials.access_token`` to ``gauth.credentials.token``.
+
+``gauth.flow`` is now a ``google_auth_oauthlib.flow.InstalledAppFlow`` with
+PKCE enabled (``autogenerate_code_verifier=True``) instead of
+``oauth2client``'s ``OAuth2WebServerFlow``. Custom web flows that call
+``GetAuthUrl()`` and later ``Auth(code)`` must keep the same ``GoogleAuth``
+instance (or preserve its flow and PKCE verifier) across the redirect;
+creating a separate instance for the callback will fail. See :doc:`oauth`.
+
+``gauth.Authorize()`` and ``gauth.Get_Http_Object()`` now produce a
+``google_auth_httplib2.AuthorizedHttp`` wrapper (stored on ``gauth.http``)
+rather than a mutated ``httplib2.Http`` instance. Access ``.http`` if you
+need the underlying ``httplib2.Http`` object.
+
+When an access token expires mid-request or Drive returns HTTP 401,
+google-auth refreshes the token automatically. If that refresh fails,
+PyDrive2 raises ``pydrive2.auth.RefreshError`` (an ``AuthError`` subclass)
+instead of letting ``google.auth.exceptions.RefreshError`` propagate, both
+on Drive API calls and on streaming filesystem downloads.
+
+``SaveCredentials()`` and ``SaveCredentialsFile()`` now raise
+``InvalidCredentialsError`` if ``gauth.credentials`` is not a signed-in user
+credential (including service-account credentials and ``None``).
+``LoadCredentials()`` and ``LoadCredentialsFile()`` raise
+``InvalidCredentialsError`` when cached credentials are malformed or still
+in the PyDrive2 1.x format (an empty or missing cache still sets
+``gauth.credentials`` to ``None``). File-backed caches require a writable
+cache directory so PyDrive2 can create ``<file>.lock`` and atomically
+replace the token file on refresh.
 
 A settings file that cannot be read or parsed now raises ``SettingsError``.
 It used to be ignored, and the default settings were used. A path that you
@@ -66,6 +104,12 @@ Filesystem directories
 Both raise ``FileExistsError`` if the folder already exists. Use
 ``fs.makedirs(path, exist_ok=True)`` when repeating a setup step.
 
+``fs.rmdir(path)`` is now implemented and removes an empty folder (honoring
+``trash_only``). It raises ``OSError`` with ``errno.ENOTEMPTY`` for a
+non-empty folder, ``NotADirectoryError`` for a file, ``FileExistsError`` for
+an ambiguous name, and ``PermissionError`` for a Drive root or insufficient
+scopes.
+
 Non-recursive ``rm()`` and ``rm_file()`` now require folders to be empty.
 An unbounded recursive removal checks the entire subtree before removing
 a folder. Insufficient capabilities or scopes that cannot list all children
@@ -86,8 +130,8 @@ Writing to the path of a known folder
 raises ``IsADirectoryError``, and to the path of a known Google Docs file
 or shortcut ``PermissionError``. ``cp_file()`` onto a known regular file
 and ``mv()`` onto an existing regular file now replace it. The old file
-goes to the trash by default. Previously, ``mv()`` raised
-``NotADirectoryError``. If the selected target is a native Google
+goes to the trash by default. Previously, ``mv()`` passed the existing
+file's ID as a parent folder and raised ``ApiRequestError``. If the selected target is a native Google
 Workspace file or a Drive shortcut, copy and move raise ``PermissionError``
 before changing either item, including with ``trash_only=False``.
 If the transfer succeeds but removal of the old regular file fails, the
@@ -101,6 +145,23 @@ The :doc:`fsspec filesystem <fsspec>` now caches folders returned by
 can reuse its ID without sending a Drive request.
 If another client moves or removes a folder, list its parent again or
 call ``fs.invalidate_cache("root/data")`` before checking the old path.
+
+Other filesystem behavior changes in 2.0:
+
+- ``GDriveFileSystem.ls()`` keeps ``detail=False`` by default (returning
+  path strings), unlike standard fsspec filesystems and ``gdrive-fsspec``
+  which default to ``detail=True``. Calling ``ls()`` on a file path or a
+  filesystem mounted at a file ID now returns a single-element list
+  containing that file's entry (in 1.x it returned ``[]``).
+- ``GDriveBufferedWriter.flush()`` now flushes only the local buffer; it no
+  longer uploads to Drive or closes the writer. Closing the writer performs
+  the upload and reports any upload error.
+- For a bare file or folder ID in the trash, ``exists()`` now returns
+  ``False`` and ``info()`` raises ``FileNotFoundError``.
+- Invalid filesystem arguments that previously failed with
+  ``AssertionError`` — such as paths outside the mounted Drive root,
+  creating a file without a filename, or opening with an unsupported mode —
+  now raise ``ValueError``.
 
 Filesystem listings and path lookups read Drive metadata pages directly.
 If your application intercepts requests through ``GoogleDrive.ListFile()``,
@@ -127,7 +188,8 @@ previously caught only ``ApiRequestError`` or ``OSError``.
 Filesystem reads can raise ``FileNotDownloadableError`` for unavailable
 shortcut targets, unsupported files and refused exports. Opening a folder for reading, by
 name or by ID, raises ``IsADirectoryError``. Downloading a folder with
-``get_file()`` still creates the corresponding local directory. To export
+``get_file()`` now creates the corresponding local directory (in 1.x it
+raised ``ApiRequestError``). To export
 a Google Sheet as CSV, use ``GoogleDriveFile.GetContentString(mimetype="text/csv")``.
 
 Google files in the filesystem
@@ -145,7 +207,8 @@ raising. Use ``on_error="ignore"`` for a warning-only result for those
 omissions. See :ref:`fsspec-google-files`.
 
 To read a Doc's text through the core API, call
-``GetContentString(mimetype="text/plain")`` on the file.
+``GetContentString()`` (which defaults to ``text/plain`` for Google Docs) on
+the file.
 
 Drive API fields and requests
 -----------------------------
@@ -202,6 +265,10 @@ request, like every other call. It used to let
 ``googleapiclient.errors.HttpError`` through; that error is now the
 ``__cause__`` of the new one.
 
+``GetPermissions()`` and ``GetRevisions()`` now follow all pages, always
+return a ``list`` (even when empty, instead of ``None``), and wrap
+``googleapiclient.errors.HttpError`` in ``ApiRequestError``.
+
 See :doc:`filemanagement` for a Workspace import example and Google's
 `Drive v2 to v3 reference`_ for the full API mapping.
 
@@ -216,6 +283,18 @@ file ID. Metadata fields such as ``file["name"]`` work as before.
 ``GoogleDriveFile`` no longer inherits from ``ApiAttributeMixin``. Code that
 accessed its internal ``attr`` or ``dirty`` dictionaries should use file
 attributes and metadata directly.
+
+``SetContentFile()`` now falls back to ``application/octet-stream`` when the
+filename's MIME type cannot be guessed (in 1.x ``file["mimeType"]`` was set
+to ``None``). After a successful ``Upload()``, PyDrive2 closes the file
+handle opened by ``SetContentFile()`` and sets ``file.content = None`` (and
+also clears ``file.content`` after importing into a Google Workspace MIME
+type).
+
+:class:`~pydrive2.files.IoBuffer` no longer takes an ``encoding`` argument:
+``IoBuffer()`` buffers raw bytes starting at ``b""``, and ``read()``
+returns the chunk and resets the buffer to ``b""``. Incremental text
+decoding is handled by :class:`~pydrive2.files.MediaIoReadable`.
 
 PyDrive2 2.0 cannot load ``GoogleDriveFile`` objects pickled by 1.x.
 If you cached a listing this way, rebuild it in 2.0. To reopen individual
@@ -233,6 +312,12 @@ used it can fetch the metadata at the start of the method:
 
     if not self.uploaded:
         self.FetchMetadata()
+
+The following public names are also removed:
+
+- ``pydrive2.auth.CheckAuth`` and ``pydrive2.auth.CheckServiceAuth``
+- ``GoogleAuth.SERVICE_CONFIGS_LIST``
+- ``pydrive2.files.BLOCK_SIZE``
 
 The ``revoke_uri`` client setting is no longer read. A settings file that
 still has it keeps working.

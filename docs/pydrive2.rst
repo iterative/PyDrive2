@@ -47,9 +47,14 @@ pydrive2.settings module
     :undoc-members:
     :show-inheritance:
 
-pydrive2.fs module
-------------------
+pydrive2.fs package
+-------------------
 
 .. autoclass:: pydrive2.fs.GDriveFileSystem
-    :members: __init__
+    :members:
+    :special-members: __init__
+    :undoc-members:
+    :show-inheritance:
+
+.. autoexception:: pydrive2.fs.spec.GDriveAuthError
     :show-inheritance:
