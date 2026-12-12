@@ -575,6 +575,8 @@ class GoogleDriveFile(ApiResource):
             self._owns_content = False
         self._content = stream
         self._content_changed = stream is not None
+        self._export_mimetype = None
+        self.has_bom = True
 
     def SetContentString(self, content, encoding="utf-8"):
         """Set content of this file to be a string.
@@ -588,8 +590,6 @@ class GoogleDriveFile(ApiResource):
         :param content: content of the file in string.
         :type content: str
         """
-        self._export_mimetype = None
-        self.has_bom = True
         self.content = io.BytesIO(content.encode(encoding))
         if self.get("mimeType") is None and self.get("id") is None:
             self["mimeType"] = "text/plain"
@@ -634,7 +634,11 @@ class GoogleDriveFile(ApiResource):
         stale = not self._content_changed and (
             self.has_bom == remove_bom or self._export_mimetype != mimetype
         )
-        if not isinstance(self.content, io.BytesIO) or stale:
+        if (
+            not isinstance(self.content, io.BytesIO)
+            or self.content.closed
+            or stale
+        ):
             self.FetchContent(mimetype, remove_bom)
         return self.content.getvalue().decode(encoding)
 

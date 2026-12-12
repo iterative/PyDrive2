@@ -870,6 +870,72 @@ def test_replacing_content_on_a_copy_closes_only_the_owned_file(
     assert b"external" in requests[-1][2]
 
 
+def test_get_content_string_refetches_after_uploaded_stream_is_closed(
+    mock_drive,
+):
+    drive, requests = mock_drive(
+        response({"id": "file", "mimeType": "text/plain"}),
+        ({"status": "200"}, b"from-drive"),
+    )
+    file = drive.CreateFile({"name": "note.txt", "mimeType": "text/plain"})
+    with io.BytesIO(b"uploaded") as stream:
+        file.content = stream
+        file.Upload()
+    assert file.content.closed
+    assert file.GetContentString() == "from-drive"
+    assert not file.content.closed
+    assert file.GetContentString() == "from-drive"
+    upload, download = requests
+    assert upload[1] == "POST"
+    assert download[1] == "GET"
+    assert urlsplit(download[0]).path == "/drive/v3/files/file"
+    assert query(download)["alt"] == ["media"]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "initial", "uploaded", "refetched", "expected"),
+    [
+        (
+            {"remove_bom": True},
+            BOM_UTF8 + b"old",
+            BOM_UTF8 + b"new",
+            BOM_UTF8 + b"new",
+            "new",
+        ),
+        (
+            {"mimetype": "text/csv"},
+            b"old,csv",
+            b"raw-text",
+            b"new,csv",
+            "new,csv",
+        ),
+    ],
+    ids=["remove-bom", "export-mimetype"],
+)
+def test_assigning_content_resets_cached_bom_and_export_flags(
+    mock_drive, kwargs, initial, uploaded, refetched, expected
+):
+    drive, requests = mock_drive(
+        ({"status": "200"}, initial),
+        response({"id": "file", "mimeType": "text/plain"}),
+        ({"status": "200"}, refetched),
+    )
+    file = drive.CreateFile({"id": "file", "mimeType": "text/plain"})
+    file.GetContentString(**kwargs)
+    file.content = io.BytesIO(uploaded)
+    assert file.has_bom is True
+    assert file._export_mimetype is None
+    file.Upload()
+    # Default read reuses the freshly uploaded buffer without refetching.
+    assert file.GetContentString() == uploaded.decode()
+    assert len(requests) == 2
+    # Requesting the earlier BOM/export variant refetches instead of using stale flags.
+    assert file.GetContentString(**kwargs) == expected
+    assert len(requests) == 3
+    assert file.has_bom is (not kwargs.get("remove_bom", False))
+    assert file._export_mimetype == kwargs.get("mimetype")
+
+
 def test_missing_field_of_a_fetched_file_raises_key_error_with_its_name(
     mock_drive,
 ):
