@@ -1,3 +1,4 @@
+import errno
 import gc
 import io
 import json
@@ -1119,3 +1120,169 @@ def test_get_list_after_a_thousand_files_keeps_under_1600_bytes_each(
     assert len(files) == 1000
     # CPython 3.11 retains about 1,530 bytes per file here (2,118 on main).
     assert kept / len(files) < 1600
+
+
+def test_media_stream_initial_206_uses_content_range_total_and_resumes(
+    mock_drive, mocker
+):
+    drive, requests = mock_drive(
+        (
+            {
+                "status": "206",
+                "content-length": "2",
+                "content-range": "bytes 0-1/5",
+            },
+            b"ab",
+        ),
+        ({"status": "206", "content-range": "bytes 2-4/5"}, b"cde"),
+    )
+    stream = drive.CreateFile({"id": "file"})._GetContentStream(chunksize=2)
+    first_close = mocker.spy(stream._response, "close")
+    assert stream.size == 5
+    assert stream.read() == b"ab"
+    with pytest.raises(ConnectionError, match="after 2 of 5 bytes"):
+        stream.read()
+    first_close.assert_called_once_with()
+    assert stream._response is None
+    assert stream.read() == b"cd"
+    second_close = mocker.spy(stream._response, "close")
+    assert stream.read() == b"e"
+    assert stream.read() is None
+    assert stream.done
+    second_close.assert_called_once_with()
+    assert requests[1][3]["range"] == "bytes=2-"
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"status": "206"},
+        {"status": "206", "content-range": "bytes 0-1/*"},
+        {"status": "206", "content-range": "bytes 2-4/5"},
+    ],
+    ids=["missing-range", "unknown-total", "nonzero-start"],
+)
+def test_media_stream_initial_206_rejects_invalid_range_and_closes(
+    mock_drive, headers
+):
+    drive, _ = mock_drive((headers, b"ab"))
+    adapter = drive.auth.thread_local.session.get_adapter("https://")
+    with pytest.raises(OSError) as caught:
+        drive.CreateFile({"id": "file"})._GetContentStream(chunksize=2)
+    assert caught.value.errno == errno.EIO
+    assert adapter.bodies[0].closed
+
+
+@pytest.mark.parametrize("encoding", ["gzip", "GZIP"])
+def test_media_stream_ignores_content_length_for_encoded_response(
+    mock_drive, encoding
+):
+    drive, _ = mock_drive(
+        (
+            {
+                "status": "200",
+                "content-encoding": encoding,
+                "content-length": "10",
+            },
+            b"ok",
+        )
+    )
+    stream = drive.CreateFile({"id": "file"})._GetContentStream(chunksize=4)
+    assert stream.size is None
+    assert stream.read() == b"ok"
+    assert stream.read() is None
+    assert stream.done
+
+
+@pytest.mark.parametrize("encoding", ["identity", "Identity"])
+def test_media_stream_trusts_content_length_for_identity_response(
+    mock_drive, encoding
+):
+    drive, _ = mock_drive(
+        (
+            {
+                "status": "200",
+                "content-encoding": encoding,
+                "content-length": "2",
+            },
+            b"ok",
+        )
+    )
+    stream = drive.CreateFile({"id": "file"})._GetContentStream(chunksize=4)
+    assert stream.size == 2
+    assert stream.read() == b"ok"
+    assert stream.read() is None
+
+
+@pytest.mark.parametrize(
+    ("headers", "chunksize", "error_type"),
+    [
+        ({"status": "200", "content-length": "not-a-number"}, 2, ValueError),
+        ({"status": "200", "content-length": "2"}, "bad", TypeError),
+    ],
+    ids=["malformed-content-length", "invalid-chunksize"],
+)
+def test_media_stream_closes_response_on_open_setup_error(
+    mock_drive, headers, chunksize, error_type
+):
+    drive, _ = mock_drive((headers, b"ab"))
+    adapter = drive.auth.thread_local.session.get_adapter("https://")
+    with pytest.raises(error_type):
+        drive.CreateFile({"id": "file"})._GetContentStream(chunksize=chunksize)
+    assert adapter.bodies[0].closed
+
+
+def test_media_stream_closes_response_on_keyboard_interrupt_in_open(
+    mock_drive, monkeypatch
+):
+    drive, _ = mock_drive(({"status": "200", "content-length": "2"}, b"ab"))
+    adapter = drive.auth.thread_local.session.get_adapter("https://")
+    send = adapter.send
+
+    def interrupted(request, **kwargs):
+        answer = send(request, **kwargs)
+
+        def fail(_chunksize):
+            raise KeyboardInterrupt
+
+        answer.iter_content = fail
+        return answer
+
+    monkeypatch.setattr(adapter, "send", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        drive.CreateFile({"id": "file"})._GetContentStream(chunksize=2)
+    assert adapter.bodies[0].closed
+
+
+def test_media_stream_closes_response_on_keyboard_interrupt_in_read(
+    mock_drive, monkeypatch
+):
+    class InterruptingBody(io.BytesIO):
+        def __init__(self, data):
+            super().__init__(data)
+            self.calls = 0
+
+        def read(self, size=-1):
+            self.calls += 1
+            if self.calls == 2:
+                raise KeyboardInterrupt
+            return super().read(size)
+
+    drive, _ = mock_drive(({"status": "200", "content-length": "4"}, b"abcd"))
+    adapter = drive.auth.thread_local.session.get_adapter("https://")
+    send = adapter.send
+
+    def interrupted(request, **kwargs):
+        answer = send(request, **kwargs)
+        answer.raw = InterruptingBody(answer.raw.getvalue())
+        adapter.bodies[-1] = answer.raw
+        return answer
+
+    monkeypatch.setattr(adapter, "send", interrupted)
+    stream = drive.CreateFile({"id": "file"})._GetContentStream(chunksize=2)
+    assert stream.read() == b"ab"
+    assert not adapter.bodies[0].closed
+    with pytest.raises(KeyboardInterrupt):
+        stream.read()
+    assert adapter.bodies[0].closed
+    assert stream._response is None

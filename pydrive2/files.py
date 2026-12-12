@@ -398,29 +398,52 @@ class _MediaStream:
             timeout=self._timeout,
             verify=self._session.verify,
         )
-        if self.progress:
-            if response.status_code not in (200, 206, 404, 410, 416):
-                raise ApiRequestError(_http_error(response, self._uri))
-            answer = _range_answer(response)
-            if (
-                answer is None
-                or answer[0] != self.progress
-                or (self.size is not None and answer[1] != self.size)
-            ):
-                response.close()
-                raise OSError(
-                    errno.EIO,
-                    "Drive cannot continue this download from byte "
-                    f"{self.progress}; it changed or must start over",
-                )
-            self.size = answer[1]
-        else:
-            if response.status_code not in (200, 206):
-                raise ApiRequestError(_http_error(response, self._uri))
-            length = response.headers.get("content-length")
-            self.size = int(length) if length else None
+        try:
+            size: int | None
+            if self.progress:
+                if response.status_code not in (200, 206, 404, 410, 416):
+                    raise ApiRequestError(_http_error(response, self._uri))
+                answer = _range_answer(response)
+                if (
+                    answer is None
+                    or answer[0] != self.progress
+                    or (self.size is not None and answer[1] != self.size)
+                ):
+                    raise OSError(
+                        errno.EIO,
+                        "Drive cannot continue this download from byte "
+                        f"{self.progress}; it changed or must start over",
+                    )
+                size = answer[1]
+            else:
+                if response.status_code not in (200, 206):
+                    raise ApiRequestError(_http_error(response, self._uri))
+                if response.status_code == 206:
+                    answer = _range_answer(response)
+                    if answer is None or answer[0] != 0:
+                        raise OSError(
+                            errno.EIO,
+                            "Drive returned an unexpected partial response "
+                            "for the start of this download",
+                        )
+                    size = answer[1]
+                elif (
+                    response.headers.get(
+                        "content-encoding", "identity"
+                    ).lower()
+                    == "identity"
+                ):
+                    length = response.headers.get("content-length")
+                    size = int(length) if length else None
+                else:
+                    size = None
+            pieces = response.iter_content(self._chunksize)
+        except BaseException:
+            response.close()
+            raise
+        self.size = size
         self._response = response
-        return response.iter_content(self._chunksize)
+        return pieces
 
     def read(self):
         """Return the next piece of up to chunksize bytes, or None at the end."""
@@ -435,7 +458,7 @@ class _MediaStream:
                     f"The download ended after {self.progress} of "
                     f"{self.size} bytes"
                 )
-        except Exception:
+        except BaseException:
             # A broken response cannot go on, so the next read opens another.
             self.close()
             raise
