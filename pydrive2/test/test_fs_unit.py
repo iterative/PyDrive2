@@ -7931,3 +7931,24 @@ def test_exists_rechecks_incomplete_moved_ancestor_sibling_before_write(
     after = len(requests)
     fs.pipe_file("root/dup/sub/item", b"new")
     assert sent(requests[after:]) == [("PATCH", "A")]
+
+
+def test_exists_reuses_warm_verified_nested_directory_without_requests(
+    mock_drive,
+):
+    top = folder("top", "P")
+    sub = dict(folder("sub", "S"), parents=["P"])
+    leaf = dict(folder("item", "Z"), parents=["S"])
+    drive, requests = mock_drive(
+        listing(top),
+        listing(sub),
+        listing(leaf),
+    )
+    fs = filesystem(drive)
+
+    assert fs.exists("root/top/sub/item")
+    assert len(requests) == 3
+
+    before = len(requests)
+    assert fs.exists("root/top/sub/item")
+    assert sent(requests[before:]) == []
