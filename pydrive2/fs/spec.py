@@ -653,16 +653,20 @@ def _select_item_id(path, ids):
 class _ListedItems:
     """Drive IDs and folder reachability gathered during one transfer listing."""
 
-    def __init__(self, *, download):
+    def __init__(self, *, download, recursive=False):
         self.download = download
+        self.recursive = recursive
         self.ids: dict[str, _ListedChild] = {}
+        self.real_dirs: set[str] = set()
         # A folder's Drive ID identifies it even when display paths collide.
         self._unreachable: set[str] = set()
         self.complete = True
 
+    def record_dir(self, path: str) -> None:
+        if self.recursive:
+            self.real_dirs.add(path)
+
     def record(self, path: str, item: _ListedChild) -> None:
-        if not self.complete:
-            return
         reachable = (
             bool(item.name)
             and "/" not in item.name
@@ -672,14 +676,23 @@ class _ListedItems:
             if item.is_folder:
                 self._unreachable.add(item.id)
             return
+        if self.recursive and item.is_folder:
+            self.real_dirs.add(path)
+        if not self.complete:
+            return
         known = self.ids.get(path)
+        if self.recursive and path in self.real_dirs:
+            if not item.is_folder:
+                return
+            if known is None or not known.is_folder or item.id < known.id:
+                self.ids[path] = item
+            return
         if known is None or item.id < known.id:
             self.ids[path] = item
 
     def invalidate(self) -> None:
         self.complete = False
         self.ids.clear()
-        self._unreachable.clear()
 
     def finish(self, paths=None) -> None:
         self._unreachable.clear()
@@ -694,7 +707,7 @@ _TRANSFER_LISTING: ContextVar[
     tuple["GDriveFileSystem", _ListedItems] | None
 ] = ContextVar("_transfer_listing", default=None)
 _TRANSFER_ITEM: ContextVar[
-    tuple["GDriveFileSystem", str, _ListedChild] | None
+    tuple["GDriveFileSystem", str, _ListedChild | None] | None
 ] = ContextVar("_transfer_item", default=None)
 
 
@@ -1545,6 +1558,8 @@ class GDriveFileSystem(AbstractFileSystem):
             # Consume once so callbacks invoked during transfer look up fresh.
             _TRANSFER_ITEM.set(None)
             item = hint[2]
+            if item is None:
+                return None, FOLDER_MIME_TYPE, None
             return item.id, item.mime_type, item
         if not base:
             if root in _ROOT_ALIASES:
@@ -2068,6 +2083,8 @@ class GDriveFileSystem(AbstractFileSystem):
 
         if call:
             call.real_dirs.add(start)
+        if listed is not None:
+            listed.record_dir(start)
         # Only fsspec consumes this mapping. It sorts the paths itself.
         glob_types: dict[str, dict] | None = (
             {} if detail and glob_types_only else None
@@ -2107,10 +2124,9 @@ class GDriveFileSystem(AbstractFileSystem):
             )
         )
         for parent, children, complete in walk:
-            if listed is not None and not complete:
+            if listed is not None and listed.complete and not complete:
                 # The cache distrusts this listing, so lookups decide.
                 listed.invalidate()
-                listed = None
             if children:
                 check_empty_root = False
             preferred = (
@@ -2165,7 +2181,7 @@ class GDriveFileSystem(AbstractFileSystem):
             if recursive
             else raw
         )
-        listed = _ListedItems(download=download)
+        listed = _ListedItems(download=download, recursive=bool(recursive))
         token = _TRANSFER_LISTING.set((self, listed))
         try:
             paths = self.expand_path(
@@ -2183,10 +2199,14 @@ class GDriveFileSystem(AbstractFileSystem):
             def isdir(path):
                 known = listed.lookup(path) if use_listed else None
                 call = kwargs.get("_get_call")
-                if (
-                    call
-                    and use_listed
-                    and (path in call.real_dirs or path in call.linked_dirs)
+                if use_listed and (
+                    path in listed.real_dirs
+                    or (
+                        call
+                        and (
+                            path in call.real_dirs or path in call.linked_dirs
+                        )
+                    )
                 ):
                     return True
                 return self.isdir(path) if known is None else known.is_folder
@@ -2213,8 +2233,8 @@ class GDriveFileSystem(AbstractFileSystem):
         )
 
     @contextmanager
-    def _using_listed_item(self, path, item):
-        if item is None:
+    def _using_listed_item(self, path, item, *, is_dir=False):
+        if item is None and not is_dir:
             yield
             return
         token = _TRANSFER_ITEM.set((self, path, item))
@@ -2315,7 +2335,10 @@ class GDriveFileSystem(AbstractFileSystem):
         )
         for p1, p2 in zip(paths1, paths2):
             try:
-                with self._using_listed_item(p1, listed.lookup(p1)):
+                is_dir = p1 in listed.real_dirs
+                with self._using_listed_item(
+                    p1, None if is_dir else listed.lookup(p1), is_dir=is_dir
+                ):
                     self.cp_file(p1, p2, **kwargs)
             except FileNotFoundError:
                 if on_error == "raise":

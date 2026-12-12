@@ -7866,3 +7866,187 @@ def test_rm_refreshes_a_glob_expanded_mount_before_deleting_children(
     with pytest.raises(FileNotFoundError):
         fs.rm("D/**", recursive=recursive, maxdepth=1 if recursive else None)
     assert all(method == "GET" for _, method, *_ in requests)
+
+
+@pytest.mark.parametrize(
+    "file_first", [True, False], ids=["file-first", "folder-first"]
+)
+def test_recursive_copy_prefers_nested_folder_over_lower_id_file(
+    mock_drive, file_first
+):
+    shadow = {
+        "id": "A",
+        "name": "sub",
+        "mimeType": "text/plain",
+        "parents": ["S"],
+    }
+    sub = dict(folder("sub", "Z"), parents=["S"])
+    siblings = [shadow, sub] if file_first else [sub, shadow]
+    note = {
+        "id": "N",
+        "name": "note",
+        "mimeType": "text/plain",
+        "parents": ["Z"],
+    }
+    drive, requests = mock_drive(
+        listing(folder("src", "S")),
+        listing(*siblings),
+        listing(note),
+        listing(),  # isdir("root/dst")
+        listing(),  # makedirs("root/dst")
+        response({"id": "D"}),
+        listing(),  # makedirs("root/dst/sub")
+        response({"id": "DS"}),
+        response({"id": "CN"}),  # copy("root/src/sub/note")
+    )
+    filesystem(drive).copy("root/src", "root/dst", recursive=True)
+
+    posts = [
+        (urlsplit(uri).path, json.loads(body))
+        for uri, verb, body, *_ in requests
+        if verb == "POST"
+    ]
+    assert [
+        (p, b["name"], b["parents"], b.get("mimeType")) for p, b in posts
+    ] == [
+        ("/drive/v3/files", "dst", ["root"], FOLDER_MIME_TYPE),
+        ("/drive/v3/files", "sub", ["D"], FOLDER_MIME_TYPE),
+        ("/drive/v3/files/N/copy", "note", ["DS"], None),
+    ]
+
+
+@pytest.mark.parametrize("warm", [False, True], ids=["cold", "warm"])
+def test_recursive_copy_prefers_start_folder_over_lower_id_file(
+    mock_drive, warm
+):
+    shadow = {"id": "A", "name": "src", "mimeType": "text/plain"}
+    src = folder("src", "Z")
+    note = {
+        "id": "N",
+        "name": "note",
+        "mimeType": "text/plain",
+        "parents": ["Z"],
+    }
+    drive, requests = mock_drive(
+        listing(shadow, src),
+        listing(note),
+        listing(),  # isdir("root/dst")
+        listing(),  # makedirs("root/dst")
+        response({"id": "D"}),
+        response({"id": "CN"}),  # copy("root/src/note")
+    )
+    fs = filesystem(drive)
+    if warm:
+        fs.ls("root")
+    fs.copy("root/src", "root/dst", recursive=True)
+
+    posts = [
+        (urlsplit(uri).path, json.loads(body))
+        for uri, verb, body, *_ in requests
+        if verb == "POST"
+    ]
+    assert [
+        (p, b["name"], b["parents"], b.get("mimeType")) for p, b in posts
+    ] == [
+        ("/drive/v3/files", "dst", ["root"], FOLDER_MIME_TYPE),
+        ("/drive/v3/files/N/copy", "note", ["D"], None),
+    ]
+
+
+def test_bounded_recursive_copy_filters_start_and_child_folders_beside_lower_id_files(
+    mock_drive,
+):
+    shadow = {"id": "A", "name": "src", "mimeType": "text/plain"}
+    src = folder("src", "Z")
+    child_shadow = {
+        "id": "A2",
+        "name": "sub",
+        "mimeType": "text/plain",
+        "parents": ["Z"],
+    }
+    child_dir = dict(folder("sub", "Z2"), parents=["Z"])
+    note = {
+        "id": "N",
+        "name": "note",
+        "mimeType": "text/plain",
+        "parents": ["Z"],
+    }
+    drive, requests = mock_drive(
+        listing(shadow, src),
+        listing(child_shadow, child_dir, note),
+        listing(),  # cp_file creates missing parent "root/dst"
+        response({"id": "D"}),
+        response({"id": "CN"}),
+    )
+    filesystem(drive).copy("root/src", "root/dst/", recursive=True, maxdepth=1)
+
+    posts = [
+        (urlsplit(uri).path, json.loads(body))
+        for uri, verb, body, *_ in requests
+        if verb == "POST"
+    ]
+    assert [
+        (p, b["name"], b["parents"], b.get("mimeType")) for p, b in posts
+    ] == [
+        ("/drive/v3/files", "dst", ["root"], FOLDER_MIME_TYPE),
+        ("/drive/v3/files/N/copy", "note", ["D"], None),
+    ]
+
+
+def test_recursive_copy_keeps_real_dirs_even_after_listing_invalidation(
+    mock_drive,
+):
+    shadow = {"id": "A", "name": "src", "mimeType": "text/plain"}
+    src = folder("src", "Z")
+    sub_shadow = {
+        "id": "A2",
+        "name": "sub",
+        "mimeType": "text/plain",
+        "parents": ["P"],
+    }
+    sub = dict(folder("sub", "Z2"), parents=["P"])
+    shared = {
+        "id": "N",
+        "name": "note",
+        "mimeType": "text/plain",
+        "parents": ["P", "Q"],
+    }
+    drive, requests = mock_drive(
+        listing(shadow, src),
+        listing(
+            dict(folder("p", "P"), parents=["Z"]),
+            dict(folder("q", "Q"), parents=["Z"]),
+        ),
+        # Multi-parent item across P and Q invalidates listed.ids.
+        listing(sub_shadow, sub, shared),
+        listing(),  # children of Z2 (empty)
+        listing(),  # isdir("root/dst")
+        listing(),  # makedirs("root/dst")
+        response({"id": "D"}),
+        listing(),  # makedirs("root/dst/p")
+        response({"id": "DP"}),
+        listing(
+            shared
+        ),  # fresh lookup for "root/src/p/note" after invalidation
+        response({"id": "CNP"}),
+        listing(),  # makedirs("root/dst/p/sub")
+        response({"id": "DPS"}),
+        listing(),  # makedirs("root/dst/q")
+        response({"id": "DQ"}),
+    )
+    filesystem(drive).copy("root/src", "root/dst", recursive=True)
+
+    posts = [
+        (urlsplit(uri).path, json.loads(body))
+        for uri, verb, body, *_ in requests
+        if verb == "POST"
+    ]
+    assert [
+        (p, b["name"], b["parents"], b.get("mimeType")) for p, b in posts
+    ] == [
+        ("/drive/v3/files", "dst", ["root"], FOLDER_MIME_TYPE),
+        ("/drive/v3/files", "p", ["D"], FOLDER_MIME_TYPE),
+        ("/drive/v3/files/N/copy", "note", ["DP"], None),
+        ("/drive/v3/files", "sub", ["DP"], FOLDER_MIME_TYPE),
+        ("/drive/v3/files", "q", ["D"], FOLDER_MIME_TYPE),
+    ]
