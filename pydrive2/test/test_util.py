@@ -1,3 +1,4 @@
+import json
 import os
 import posixpath
 import random
@@ -7,7 +8,6 @@ from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from itertools import chain
 from pathlib import Path
-from shutil import rmtree
 from uuid import uuid4
 
 from googleapiclient.http import MediaIoBaseUpload
@@ -28,6 +28,13 @@ GDRIVE_USER_CREDENTIALS_DATA = "GDRIVE_USER_CREDENTIALS_DATA"
 
 # Each live session creates one folder in root with this name prefix.
 RUN_FOLDER_PREFIX = "pydrive2-test-"
+_RUN_ROOT_FILE_NAME = re.compile(
+    re.escape(RUN_FOLDER_PREFIX) + r"[0-9a-f]{32}-root-file"
+)
+SHARED_DRIVE_FOLDER_PREFIX = "pydrive2-shared-test-"
+_SHARED_DRIVE_FOLDER_NAME = re.compile(
+    re.escape(SHARED_DRIVE_FOLDER_PREFIX) + r"[0-9a-f]{32}"
+)
 
 TESTS_ROOTDIR = os.path.dirname(__file__)
 SETTINGS_PATH = posixpath.join(TESTS_ROOTDIR, "settings/")
@@ -45,7 +52,7 @@ def auth_test_settings(filename, tmp_path):
         settings["client_config_file"] = str(Path(TESTS_ROOTDIR, client_file))
     service = settings.get("service_config")
     data = os.getenv(GDRIVE_USER_CREDENTIALS_DATA)
-    if service and data is not None:
+    if service and data and data.strip():
         keyfile = tmp_path / "service.json"
         keyfile.write_text(data, encoding="utf-8")
         service["client_json_file_path"] = str(keyfile)
@@ -57,6 +64,33 @@ def auth_test_settings(filename, tmp_path):
     return settings
 
 
+def service_credentials_json(filename="default.yaml"):
+    """Return the service-account JSON string from env or test settings."""
+    data = os.getenv(GDRIVE_USER_CREDENTIALS_DATA)
+    if data and data.strip():
+        return data
+    local = Path(LOCAL_PATH, filename)
+    settings_path = local if local.exists() else Path(SETTINGS_PATH, filename)
+    settings = LoadSettingsFile(settings_path) or {}
+    service = settings.get("service_config")
+    if isinstance(service, dict):
+        raw_json = service.get("client_json")
+        if isinstance(raw_json, str) and raw_json.strip():
+            return raw_json
+        json_dict = service.get("client_json_dict")
+        if isinstance(json_dict, dict):
+            return json.dumps(json_dict)
+        path = service.get("client_json_file_path")
+        if isinstance(path, str) and path:
+            keyfile = Path(TESTS_ROOTDIR, path)
+            if keyfile.exists():
+                return keyfile.read_text(encoding="utf-8")
+    raise RuntimeError(
+        f"Set {GDRIVE_USER_CREDENTIALS_DATA} or configure a readable "
+        f"service-account JSON key in {settings_path}"
+    )
+
+
 class PyDriveRetriableError(Exception):
     pass
 
@@ -66,10 +100,15 @@ def _call_once(call, *args, **kwargs):
         return call(*args, **kwargs)
     except ApiRequestError as exception:
         code = exception.error["code"]
+        reason = exception.GetField("reason")
         # Drive sometimes answers 409 Conflict to a delete right after the
         # file changed.
-        conflict = code == 409 and exception.GetField("reason") == "conflict"
-        if conflict or code in (403, 429, 500, 502, 503, 504):
+        conflict = code == 409 and reason == "conflict"
+        rate_limited = code == 403 and reason in (
+            "rateLimitExceeded",
+            "userRateLimitExceeded",
+        )
+        if conflict or rate_limited or code in (429, 500, 502, 503, 504):
             raise PyDriveRetriableError(
                 f"Google API request failed: {exception}"
             ) from exception
@@ -106,7 +145,8 @@ def pydrive_list_item(drive, query, max_results=1000):
     file_list = drive.ListFile(param)
 
     # Isolate and decorate fetching of remote drive items in pages
-    get_list = lambda: pydrive_retry(next, file_list, None)
+    def get_list():
+        return pydrive_retry(next, file_list, None)
 
     # Fetch pages until None is received, lazily flatten the thing
     return chain.from_iterable(iter(get_list, None))
@@ -130,19 +170,50 @@ def delete_run_folder(folder):
 
 
 def remove_old_run_folders(drive):
-    """Delete the run folders in root that are more than a day old."""
+    """Delete stale run folders and root test files older than a day."""
     cutoff = datetime.now(UTC) - timedelta(days=1)
     query = (
-        f"'root' in parents and trashed = false"
-        f" and mimeType = '{FOLDER_MIME_TYPE}'"
+        "'root' in parents and trashed = false"
         f" and name contains '{RUN_FOLDER_PREFIX}'"
         f" and createdTime < '{cutoff:%Y-%m-%dT%H:%M:%S}Z'"
     )
-    for folder in pydrive_list_item(drive, query):
+    # Finish paging before deleting anything from the result set.
+    for item in list(pydrive_list_item(drive, query)):
+        name = item["name"]
         # Drive matches the start of any word in the name, not of the name.
-        if not folder["name"].startswith(RUN_FOLDER_PREFIX):
+        if item.get("mimeType") == FOLDER_MIME_TYPE:
+            if not name.startswith(RUN_FOLDER_PREFIX):
+                continue
+        elif not _RUN_ROOT_FILE_NAME.fullmatch(name):
             continue
-        delete_run_folder(folder)
+        delete_run_folder(item)
+
+
+def remove_old_shared_drive_folders(drive, parent_id, drive_id):
+    """Trash marked test folders left in a shared drive by cancelled CI runs."""
+    cutoff = datetime.now(UTC) - timedelta(days=1)
+    listing = drive.ListFile(
+        {
+            "corpora": "drive",
+            "driveId": drive_id,
+            "q": (
+                f"'{parent_id}' in parents and trashed = false"
+                f" and mimeType = '{FOLDER_MIME_TYPE}'"
+                f" and name contains '{SHARED_DRIVE_FOLDER_PREFIX}'"
+                f" and createdTime < '{cutoff:%Y-%m-%dT%H:%M:%S}Z'"
+            ),
+            "fields": "files(id,name)",
+        }
+    )
+    # Finish paging before trashing anything from the result set.
+    for folder in pydrive_retry(listing.GetList):
+        if not _SHARED_DRIVE_FOLDER_NAME.fullmatch(folder["name"]):
+            continue
+        try:
+            pydrive_retry(folder.Trash)
+        except ApiRequestError as error:
+            if error.error["code"] != 404:
+                raise
 
 
 def CreateRandomFileName():
@@ -192,7 +263,3 @@ def delete_file(path):
         os.remove(path)
         return True
     return False
-
-
-def delete_dir(path):
-    rmtree(path, ignore_errors=True)

@@ -32,11 +32,11 @@ from pydrive2.files import (
 from pydrive2.fs import GDriveFileSystem
 from pydrive2.test import big_listing
 from pydrive2.test.test_util import (
-    GDRIVE_USER_CREDENTIALS_DATA,
     auth_test_settings,
     new_app_data_test_name,
     pydrive_retry,
     remove_old_app_data_items,
+    service_credentials_json,
 )
 
 pytestmark = pytest.mark.drive
@@ -102,7 +102,7 @@ def test_fs_service_json_file(base_remote_dir, tmp_path):
 
 
 def test_fs_service_json(base_remote_dir):
-    creds = os.environ[GDRIVE_USER_CREDENTIALS_DATA]
+    creds = service_credentials_json()
     fs = GDriveFileSystem(
         base_remote_dir,
         use_service_account=True,
@@ -1136,7 +1136,7 @@ def test_delete_after_drive_did_it_and_the_answer_was_lost_removes_the_file(
     assert items_below(fs_factory()[0], remote_dir) == []
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def workspace_files(service_auth, base_folder, base_remote_dir):
     """A Doc, its -link shortcut and a -sheet spreadsheet inside the mount."""
     drive = GoogleDrive(service_auth)
@@ -1925,7 +1925,7 @@ def test_rm_of_a_path_iterator_removes_the_file(
 
 
 @pytest.fixture
-def folder_with_a_file(service_auth, fs_factory, request):
+def folder_with_a_file(service_auth, fs_factory):
     drive = GoogleDrive(service_auth)
     base_id = fs_factory()[1]["id"]
     folder = drive.CreateFile(
@@ -1936,7 +1936,6 @@ def folder_with_a_file(service_auth, fs_factory, request):
         }
     )
     pydrive_retry(folder.Upload)
-    request.addfinalizer(lambda: pydrive_retry(folder.Delete))
     file = drive.CreateFile({"name": "a.txt", "parents": [folder["id"]]})
     file.SetContentString("a")
     pydrive_retry(file.Upload)

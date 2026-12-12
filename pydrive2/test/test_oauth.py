@@ -1,5 +1,4 @@
 import json
-import os
 import re
 from datetime import datetime
 from pathlib import Path
@@ -13,9 +12,9 @@ from google.oauth2.credentials import Credentials
 from pydrive2.auth import AuthenticationError, GoogleAuth
 from pydrive2.drive import GoogleDrive
 from pydrive2.test.test_util import (
-    GDRIVE_USER_CREDENTIALS_DATA,
     auth_test_settings,
     pydrive_retry,
+    service_credentials_json,
 )
 
 
@@ -113,7 +112,7 @@ def test_09_SaveLoadCredentialsUsesDefaultStorage(mocker, tmp_path):
 
 
 def key_info():
-    return json.loads(os.environ[GDRIVE_USER_CREDENTIALS_DATA])
+    return json.loads(service_credentials_json())
 
 
 def pkcs12_settings(tmp_path):
@@ -161,7 +160,7 @@ def service_login(service_config):
         ),
         pytest.param(
             lambda tmp_path: service_login(
-                {"client_json": json.dumps(key_info())}
+                {"client_json": service_credentials_json()}
             ),
             id="json-string",
         ),

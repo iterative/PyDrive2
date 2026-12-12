@@ -14,8 +14,10 @@ from pydrive2.drive import GoogleDrive
 from pydrive2.files import FOLDER_MIME_TYPE
 from pydrive2.fs import GDriveFileSystem
 from pydrive2.test.test_util import (
+    SHARED_DRIVE_FOLDER_PREFIX,
     auth_test_settings,
     pydrive_retry,
+    remove_old_shared_drive_folders,
     upload_in_parts,
 )
 
@@ -265,7 +267,8 @@ def shared_drive_folder(request, tmp_path):
         auth = GoogleAuth(settings=settings)
         auth.LocalWebserverAuth()
 
-    parent = GoogleDrive(auth).CreateFile({"id": parent_id})
+    drive = GoogleDrive(auth)
+    parent = drive.CreateFile({"id": parent_id})
     pydrive_retry(
         parent.FetchMetadata,
         fields="id,driveId,mimeType,trashed,capabilities("
@@ -285,7 +288,10 @@ def shared_drive_folder(request, tmp_path):
         if not parent["capabilities"].get(permission):
             pytest.fail(f"Shared-drive test account lacks {permission}")
 
-    name = f"pydrive2-shared-test-{uuid.uuid4().hex}"
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        remove_old_shared_drive_folders(drive, parent["id"], parent["driveId"])
+
+    name = f"{SHARED_DRIVE_FOLDER_PREFIX}{uuid.uuid4().hex}"
     folder = filesystem(auth, parent_id)._gdrive_create_dir(parent_id, name)
     assert folder["id"] not in (parent["id"], parent["driveId"])
     try:

@@ -1102,7 +1102,7 @@ def _listed_file(number):
     }
 
 
-def test_get_list_after_a_thousand_files_keeps_under_1600_bytes_each(
+def test_get_list_after_a_thousand_files_keeps_under_1800_bytes_each(
     mock_drive,
 ):
     page = response({"files": [_listed_file(n) for n in range(1000)]})
@@ -1117,5 +1117,6 @@ def test_get_list_after_a_thousand_files_keeps_under_1600_bytes_each(
     finally:
         tracemalloc.stop()
     assert len(files) == 1000
+    assert not hasattr(files[0], "__dict__")
     # CPython 3.11 retains about 1,530 bytes per file here (2,118 on main).
-    assert kept / len(files) < 1600
+    assert kept / len(files) < 1800

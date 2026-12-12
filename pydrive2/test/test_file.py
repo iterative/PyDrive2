@@ -1,14 +1,12 @@
 import filecmp
 import hashlib
 import os
-import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from itertools import count
 from pathlib import Path
 from time import time
 
 import pytest
-import timeout_decorator
 from googleapiclient import errors
 
 from pydrive2.auth import GoogleAuth
@@ -345,9 +343,19 @@ def test_upload_after_an_in_place_edit_of_parents_moves_the_file(
 def test_upload_after_an_in_place_edit_of_parents_of_a_listed_file_moves_it(
     service_auth, new_folder, uploaded_file
 ):
-    query = f"name = '{uploaded_file['name']}'"
-    listing = GoogleDrive(service_auth).ListFile({"q": query})
-    (listed,) = pydrive_retry(listing.GetList)
+    query = f"name = '{uploaded_file['name']}' and trashed = false"
+    drive = GoogleDrive(service_auth)
+
+    def find_uploaded():
+        # A newly uploaded file can take time to appear in name searches.
+        files = drive.ListFile({"q": query}).GetList()
+        if not files:
+            raise test_util.PyDriveRetriableError(
+                f"Drive has not indexed {uploaded_file['name']}"
+            )
+        return files
+
+    (listed,) = pydrive_retry(find_uploaded)
     listed["parents"][0] = new_folder["id"]
     pydrive_retry(listed.Upload)
 
@@ -898,7 +906,7 @@ def test_Gfile_Conversion_Add_Remove_BOM(uploaded_document):
     assert content_no_bom == buffer_no_bom
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def uploaded_sheet(new_file):
     file = new_file({"mimeType": "application/vnd.google-apps.spreadsheet"})
     file.SetContentString("a,b\n1,2\n")
@@ -1028,7 +1036,7 @@ def _parallel_uploader(
         futures = [
             pool.submit(pydrive_retry, file.Upload) for file in upload_files
         ]
-        for future in as_completed(futures):
+        for future in as_completed(futures, timeout=320):
             future.result()
 
     file_ids = [file["id"] for file in upload_files]
@@ -1070,7 +1078,7 @@ def _parallel_downloader(service_auth, temp_file, file_ids, num_of_workers):
             )
             for file_obj in download_files
         ]
-        for future in as_completed(futures):
+        for future in as_completed(futures, timeout=320):
             future.result()
 
     # Ensure all files were downloaded.
@@ -1078,11 +1086,6 @@ def _parallel_downloader(service_auth, temp_file, file_ids, num_of_workers):
         assert delete_file(file_obj["name"])
 
 
-@pytest.mark.skipif(
-    sys.platform == "win32",
-    reason="timeout_decorator doesn't support Windows",
-)
-@timeout_decorator.timeout(320)
 def test_Parallel_Insert_File_Passed_HTTP(service_auth, temp_file, new_file):
     files = _parallel_uploader(
         service_auth, temp_file, new_file, FILE_UPLOAD_COUNT, 10

@@ -8,12 +8,17 @@ import pytest
 from googleapiclient.http import HttpMockSequence
 
 from pydrive2.drive import GoogleDrive
-from pydrive2.files import ApiRequestError
+from pydrive2.files import FOLDER_MIME_TYPE, ApiRequestError
 from pydrive2.test.http_mock import error_response, query, response
 from pydrive2.test.test_util import (
+    RUN_FOLDER_PREFIX,
+    SHARED_DRIVE_FOLDER_PREFIX,
     delete_run_folder,
     new_app_data_test_name,
+    pydrive_retry,
     remove_old_app_data_items,
+    remove_old_run_folders,
+    remove_old_shared_drive_folders,
 )
 
 
@@ -101,6 +106,140 @@ def test_app_data_cleanup_reports_failed_deletions(mock_drive):
     with pytest.raises(ApiRequestError) as error:
         remove_old_app_data_items(drive)
     assert error.value.error["code"] == 400
+
+
+def test_run_folder_sweep_deletes_old_folders_and_root_files_only(
+    mock_drive, mocker
+):
+    clock = mocker.patch("pydrive2.test.test_util.datetime")
+    clock.now.return_value = datetime(2026, 1, 2, 12, tzinfo=UTC)
+    run_id = "0123456789abcdef" * 2
+    drive, requests = mock_drive(
+        response(
+            {
+                "files": [
+                    {
+                        "id": "run-folder",
+                        "name": RUN_FOLDER_PREFIX + run_id,
+                        "mimeType": FOLDER_MIME_TYPE,
+                    },
+                    {
+                        "id": "root-file",
+                        "name": f"{RUN_FOLDER_PREFIX}{run_id}-root-file",
+                        "mimeType": "application/octet-stream",
+                    },
+                    {
+                        "id": "unrelated-folder",
+                        "name": f"keep-{RUN_FOLDER_PREFIX}{run_id}",
+                        "mimeType": FOLDER_MIME_TYPE,
+                    },
+                    {
+                        "id": "unrelated-file",
+                        "name": f"{RUN_FOLDER_PREFIX}notes.txt",
+                        "mimeType": "text/plain",
+                    },
+                    {
+                        "id": "prefixed-root-file",
+                        "name": f"keep-{RUN_FOLDER_PREFIX}{run_id}-root-file",
+                        "mimeType": "text/plain",
+                    },
+                ]
+            }
+        ),
+        response({}),
+        response({}),
+    )
+    remove_old_run_folders(drive)
+
+    listing, *deletes = requests
+    assert listing[1] == "GET"
+    assert query(listing)["q"][0] == (
+        "'root' in parents and trashed = false"
+        f" and name contains '{RUN_FOLDER_PREFIX}'"
+        " and createdTime < '2026-01-01T12:00:00Z'"
+    )
+    assert [(r[1], urlsplit(r[0]).path) for r in deletes] == [
+        ("DELETE", "/drive/v3/files/run-folder"),
+        ("DELETE", "/drive/v3/files/root-file"),
+    ]
+
+
+def test_shared_drive_sweep_trashes_only_old_marked_folders(
+    mock_drive, mocker
+):
+    clock = mocker.patch("pydrive2.test.test_util.datetime")
+    clock.now.return_value = datetime(2026, 1, 2, 12, tzinfo=UTC)
+    hex_a = "0123456789abcdef" * 2
+    hex_b = "fedcba9876543210" * 2
+    drive, requests = mock_drive(
+        response(
+            {
+                "files": [
+                    {
+                        "id": "stale-a",
+                        "name": SHARED_DRIVE_FOLDER_PREFIX + hex_a,
+                    },
+                    {
+                        "id": "stale-b",
+                        "name": SHARED_DRIVE_FOLDER_PREFIX + hex_b,
+                    },
+                    {
+                        "id": "other-prefix",
+                        "name": "keep-" + SHARED_DRIVE_FOLDER_PREFIX + hex_a,
+                    },
+                    {
+                        "id": "short-hex",
+                        "name": SHARED_DRIVE_FOLDER_PREFIX + "abc",
+                    },
+                ]
+            }
+        ),
+        error_response(404, "notFound"),  # Another CI job already trashed it.
+        response({"id": "stale-b", "trashed": True}),
+    )
+    remove_old_shared_drive_folders(drive, "parent-id", "shared-drive-id")
+
+    listing, *trashes = requests
+    assert listing[1] == "GET"
+    assert query(listing)["corpora"] == ["drive"]
+    assert query(listing)["driveId"] == ["shared-drive-id"]
+    assert query(listing)["q"][0] == (
+        "'parent-id' in parents and trashed = false"
+        f" and mimeType = '{FOLDER_MIME_TYPE}'"
+        f" and name contains '{SHARED_DRIVE_FOLDER_PREFIX}'"
+        " and createdTime < '2026-01-01T12:00:00Z'"
+    )
+    assert [(r[1], urlsplit(r[0]).path) for r in trashes] == [
+        ("PATCH", "/drive/v3/files/stale-a"),
+        ("PATCH", "/drive/v3/files/stale-b"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("reason", "retried"),
+    [
+        ("rateLimitExceeded", True),
+        ("userRateLimitExceeded", True),
+        ("insufficientFilePermissions", False),
+        ("forbidden", False),
+    ],
+)
+def test_pydrive_retry_only_retries_rate_limit_403(
+    mock_drive, monkeypatch, reason, retried
+):
+    monkeypatch.setattr("pydrive2.test.test_util.time.sleep", lambda _: None)
+    responses = [error_response(403, reason)]
+    if retried:
+        responses.append(response({"id": "file"}))
+    drive, requests = mock_drive(*responses)
+    file = drive.CreateFile({"id": "file"})
+    if retried:
+        pydrive_retry(file.FetchMetadata)
+        assert len(requests) == 2
+    else:
+        with pytest.raises(ApiRequestError):
+            pydrive_retry(file.FetchMetadata)
+        assert len(requests) == 1
 
 
 def test_list_retains_next_page_token(mock_drive):
