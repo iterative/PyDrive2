@@ -1,4 +1,6 @@
 import errno
+import importlib
+import inspect
 import io
 import json
 import subprocess
@@ -8,10 +10,17 @@ from urllib.parse import urlsplit
 import fsspec
 import pytest
 
+import pydrive2.apiattr
+import pydrive2.auth
+import pydrive2.drive
+import pydrive2.files
+import pydrive2.fs
+import pydrive2.fs.spec
+import pydrive2.settings
 from pydrive2.auth import AuthError
 from pydrive2.files import ApiRequestError
-from pydrive2.fs import GDriveFileSystem
-from pydrive2.fs.spec import FOLDER_MIME_TYPE, GDriveAuthError
+from pydrive2.fs import GDriveAuthError, GDriveFileSystem
+from pydrive2.fs.spec import FOLDER_MIME_TYPE
 from pydrive2.test.http_mock import error_response, query, response
 
 
@@ -241,3 +250,41 @@ def test_filesystem_login_failure_can_be_caught_as_an_auth_error(tmp_path):
             client_json_file_path=str(tmp_path / "missing.json"),
         )
     assert isinstance(error.value, GDriveAuthError)
+
+
+def test_public_api_exports():
+    assert GDriveAuthError is pydrive2.fs.spec.GDriveAuthError
+    assert pydrive2.fs.__all__ == ["GDriveAuthError", "GDriveFileSystem"]
+    assert "InvalidCredentialsError" in pydrive2.auth.__all__
+    for module in (
+        pydrive2.apiattr,
+        pydrive2.auth,
+        pydrive2.drive,
+        pydrive2.files,
+        pydrive2.settings,
+        pydrive2.fs,
+        pydrive2.fs.spec,
+    ):
+        assert hasattr(module, "__all__")
+        assert module.__all__
+        for name in module.__all__:
+            assert hasattr(module, name), f"{module.__name__} missing {name}"
+    assert not hasattr(pydrive2.settings, "SafeLoader")
+    assert not hasattr(pydrive2.fs.spec, "COMMON_SETTINGS")
+    assert not hasattr(pydrive2.files, "IoBuffer")
+    assert not hasattr(pydrive2.files, "WORKSPACE_EXPORT_TYPES")
+    assert importlib.import_module("pydrive2.fs._cache") is not None
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module("pydrive2.fs.cache")
+
+
+def test_cp_file_signature_matches_abstract_filesystem(mock_drive):
+    params = list(inspect.signature(GDriveFileSystem.cp_file).parameters)
+    assert params[:3] == ["self", "path1", "path2"]
+    source = {"name": "source", "id": "source-id", "mimeType": "text/plain"}
+    drive, requests = mock_drive(
+        response({"files": [source]}), response({"id": "copy"})
+    )
+    fs = fsspec.filesystem("gdrive", google_auth=drive.auth)
+    fs.cp_file(path1="root/source", path2="root/copy")
+    assert len(requests) == 2

@@ -7866,3 +7866,88 @@ def test_rm_refreshes_a_glob_expanded_mount_before_deleting_children(
     with pytest.raises(FileNotFoundError):
         fs.rm("D/**", recursive=recursive, maxdepth=1 if recursive else None)
     assert all(method == "GET" for _, method, *_ in requests)
+
+
+@pytest.mark.parametrize(
+    "remove",
+    [
+        lambda fs: fs.rmdir("root/dir"),
+        lambda fs: fs.rm_file("root/dir"),
+        lambda fs: fs.rm("root/dir"),
+    ],
+    ids=["rmdir", "rm_file", "rm"],
+)
+def test_non_empty_folder_removal_raises_plain_oserror(mock_drive, remove):
+    drive, _ = mock_drive(
+        listing(folder("dir", "D")),
+        listing({"id": "child"}),
+    )
+    with pytest.raises(OSError) as error:
+        remove(filesystem(drive))
+    assert type(error.value) is OSError
+    assert error.value.errno == errno.ENOTEMPTY
+    assert error.value.filename == "root/dir"
+
+
+def test_mkdir_mv_and_shared_delete_populate_oserror_errno_and_filename(
+    mock_drive,
+):
+    # Mount ID pointing to a regular file.
+    drive, _ = mock_drive(response({"mimeType": "text/plain"}))
+    with pytest.raises(FileExistsError) as error:
+        filesystem(drive, "FileID").makedirs("FileID", exist_ok=True)
+    assert error.value.errno == errno.EEXIST
+    assert error.value.filename == "FileID"
+
+    # Root already exists without exist_ok.
+    drive, _ = mock_drive()
+    with pytest.raises(FileExistsError) as error:
+        filesystem(drive).mkdir("root")
+    assert error.value.errno == errno.EEXIST
+    assert error.value.filename == "root"
+
+    # Existing remote folder without exist_ok.
+    drive, _ = mock_drive(listing(folder("dir", "D")))
+    fs = filesystem(drive)
+    with pytest.raises(FileExistsError) as error:
+        fs.mkdir("root/dir")
+    assert error.value.errno == errno.EEXIST
+    assert error.value.filename == "root/dir"
+
+    # Cached folder without exist_ok.
+    with pytest.raises(FileExistsError) as error:
+        fs.mkdir("root/dir")
+    assert error.value.errno == errno.EEXIST
+    assert error.value.filename == "root/dir"
+
+    # Moving a folder onto a file.
+    file = {"id": "A", "name": "dest", "mimeType": "text/plain"}
+    drive, _ = mock_drive(listing(file), listing(folder("dir", "D")))
+    with pytest.raises(NotADirectoryError) as error:
+        filesystem(drive).mv("root/dir", "root/dest")
+    assert error.value.errno == errno.ENOTDIR
+    assert error.value.filename == "root/dest"
+
+    # Moving a file into a parent path that is a regular file.
+    blocker = {"id": "B", "name": "block", "mimeType": "text/plain"}
+    drive, _ = mock_drive(
+        listing(blocker),
+        listing(NOTE),
+        listing(blocker),
+    )
+    with pytest.raises(NotADirectoryError) as error:
+        filesystem(drive).mv("root/note", "root/block/out")
+    assert error.value.errno == errno.ENOTDIR
+    assert error.value.filename == "root/block"
+
+    # Shared drive 403 insufficientFilePermissions during delete.
+    drive, _ = mock_drive(
+        response({"driveId": "shared"}),
+        listing(folder("dir", "folder-id")),
+        listing(),
+        error_response(403, "insufficientFilePermissions"),
+    )
+    with pytest.raises(PermissionError) as error:
+        filesystem(drive, "shared", trash_only=False).rm_file("shared/dir")
+    assert error.value.errno == errno.EACCES
+    assert error.value.filename == "shared/dir"

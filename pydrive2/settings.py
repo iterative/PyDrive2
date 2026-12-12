@@ -3,7 +3,16 @@ import copy
 import yaml
 from yaml import YAMLError, load
 
-SafeLoader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+__all__ = [
+    "SETTINGS_FILE",
+    "SETTINGS_STRUCT",
+    "InvalidConfigError",
+    "LoadSettingsFile",
+    "SettingsError",
+    "ValidateSettings",
+]
+
+_SafeLoader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 SETTINGS_FILE = "settings.yaml"
 SETTINGS_STRUCT = {
@@ -112,7 +121,7 @@ def LoadSettingsFile(filename=SETTINGS_FILE):
     """
     try:
         with open(filename, "rb") as stream:
-            data = load(stream, Loader=SafeLoader)
+            data = load(stream, Loader=_SafeLoader)
     except OSError as exc:
         raise SettingsError(
             f"Cannot read settings file {filename}: {exc.strerror or exc}"
