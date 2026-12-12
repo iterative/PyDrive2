@@ -11,6 +11,7 @@ SETTINGS_STRUCT = {
         "type": str,
         "required": True,
         "default": "file",
+        "allowed": ("file", "settings", "service"),
         "dependency": [
             {"value": "file", "attribute": ["client_config_file"]},
             {"value": "settings", "attribute": ["client_config"]},
@@ -25,7 +26,7 @@ SETTINGS_STRUCT = {
             {"value": True, "attribute": ["save_credentials_backend"]}
         ],
     },
-    "get_refresh_token": {"type": bool, "required": False, "default": False},
+    "get_refresh_token": {"type": bool, "required": False},
     "client_config_file": {
         "type": str,
         "required": False,
@@ -34,10 +35,13 @@ SETTINGS_STRUCT = {
     "save_credentials_backend": {
         "type": str,
         "required": False,
+        "allowed": ("file", "dictionary"),
         "dependency": [
             {"value": "file", "attribute": ["save_credentials_file"]},
-            {"value": "dictionary", "attribute": ["save_credentials_dict"]},
-            {"value": "dictionary", "attribute": ["save_credentials_key"]},
+            {
+                "value": "dictionary",
+                "attribute": ["save_credentials_dict", "save_credentials_key"],
+            },
         ],
     },
     "client_config": {
@@ -54,7 +58,7 @@ SETTINGS_STRUCT = {
             "token_uri": {
                 "type": str,
                 "required": True,
-                "default": "https://accounts.google.com/o/oauth2/token",
+                "default": "https://oauth2.googleapis.com/token",
             },
             "redirect_uri": {
                 "type": str,
@@ -89,7 +93,11 @@ SETTINGS_STRUCT = {
         "struct": str,
         "default": ["https://www.googleapis.com/auth/drive"],
     },
-    "save_credentials_file": {"type": str, "required": False},
+    "save_credentials_file": {
+        "type": str,
+        "required": False,
+        "non_empty": True,
+    },
     "save_credentials_dict": {"type": dict, "required": False, "struct": {}},
     "save_credentials_key": {"type": str, "required": False},
 }
@@ -140,6 +148,8 @@ def ValidateSettings(data):
     :type data: dict.
     :raises: InvalidConfigError
     """
+    if not isinstance(data, dict):
+        raise InvalidConfigError("Settings must be a mapping")
     _ValidateSettingsStruct(data, SETTINGS_STRUCT)
 
 
@@ -152,9 +162,9 @@ def _ValidateSettingsStruct(data, struct):
     :type struct: dict.
     :raises: InvalidConfigError
     """
-    # Validate required elements of the setting.
+    # Validate required elements and any optional elements that are provided.
     for key in struct:
-        if struct[key]["required"]:
+        if struct[key]["required"] or (key in data and data[key] is not None):
             _ValidateSettingsElement(data, struct, key)
 
 
@@ -180,10 +190,15 @@ def _ValidateSettingsElement(data, struct, key):
                 f"Missing required setting {key}"
             ) from None
         else:
-            data[key] = copy.deepcopy(default)
+            value = data[key] = copy.deepcopy(default)
     # If data exists, Check type of the data
     elif not isinstance(value, data_type):
         raise InvalidConfigError(f"Setting {key} should be type {data_type}")
+    allowed = struct[key].get("allowed")
+    if allowed is not None and value not in allowed:
+        raise InvalidConfigError(f"Unknown {key}: {value!r}")
+    if struct[key].get("non_empty") and not value:
+        raise InvalidConfigError(f"Setting {key} cannot be empty")
     # If type of this data is dict, check if structure of the data is valid.
     if data_type is dict:
         _ValidateSettingsStruct(data[key], struct[key]["struct"])
