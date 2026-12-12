@@ -1,4 +1,6 @@
-on: 
+name: Publish
+
+on:
   push:
     branches:
       - main
@@ -6,31 +8,134 @@ on:
     types: [published]
   workflow_dispatch:
 
-name: Publish
+permissions:
+  contents: read
 
 jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # setuptools-scm uses release tags to version the built distributions.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install build tools
+        run: python -m pip install build twine
+
+      - name: Build the package
+        run: python -m build --sdist --wheel --outdir dist/ .
+
+      - name: Verify distributions
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python -m twine check dist/*
+          python - <<'PY'
+          import email
+          import os
+          import tarfile
+          import zipfile
+          from pathlib import Path, PurePosixPath
+
+          dist = Path("dist")
+          wheels = sorted(dist.glob("*.whl"))
+          sdists = sorted(dist.glob("*.tar.gz"))
+          assert len(wheels) == 1, f"Expected 1 wheel, found {wheels}"
+          assert len(sdists) == 1, f"Expected 1 sdist, found {sdists}"
+
+          versions = set()
+          for wheel in wheels:
+              with zipfile.ZipFile(wheel) as zf:
+                  names = zf.namelist()
+                  test_files = [
+                      name
+                      for name in names
+                      if PurePosixPath(name).parts[:2] == ("pydrive2", "test")
+                  ]
+                  assert not test_files, (
+                      f"Wheel {wheel.name} unexpectedly contains test files: "
+                      f"{test_files}"
+                  )
+                  metadata_files = [
+                      name
+                      for name in names
+                      if len(PurePosixPath(name).parts) == 2
+                      and PurePosixPath(name).parts[0].endswith(".dist-info")
+                      and PurePosixPath(name).parts[1] == "METADATA"
+                  ]
+                  assert len(metadata_files) == 1, (
+                      f"Expected 1 METADATA file in {wheel.name}, "
+                      f"found {metadata_files}"
+                  )
+                  version = email.message_from_bytes(
+                      zf.read(metadata_files[0])
+                  )["Version"]
+                  assert version, f"Missing Version header in {wheel.name}"
+                  versions.add(version)
+
+          for sdist in sdists:
+              with tarfile.open(sdist, "r:gz") as tf:
+                  pkg_infos = [
+                      member
+                      for member in tf.getmembers()
+                      if member.isfile()
+                      and len(PurePosixPath(member.name).parts) == 2
+                      and PurePosixPath(member.name).parts[1] == "PKG-INFO"
+                  ]
+                  assert len(pkg_infos) == 1, (
+                      f"Expected 1 PKG-INFO file in {sdist.name}, "
+                      f"found {[m.name for m in pkg_infos]}"
+                  )
+                  extracted = tf.extractfile(pkg_infos[0])
+                  assert extracted is not None
+                  version = email.message_from_bytes(
+                      extracted.read()
+                  )["Version"]
+                  assert version, f"Missing Version header in {sdist.name}"
+                  versions.add(version)
+
+          assert len(versions) == 1, (
+              f"Mismatched wheel/sdist versions: {versions}"
+          )
+          built_version = next(iter(versions))
+          if os.environ.get("EVENT_NAME") == "release":
+              expected = os.environ.get("RELEASE_TAG", "").removeprefix("v")
+              assert expected, "RELEASE_TAG is empty on release event"
+              assert ".dev" not in built_version, (
+                  f"Refusing to publish dev version: {built_version}"
+              )
+              assert built_version == expected, (
+                  f"Built version {built_version!r} does not match "
+                  f"release tag {expected!r}"
+              )
+          PY
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+
   publish:
+    needs: build
+    if: github.event_name == 'release' && github.event.action == 'published'
     environment: pypi
     permissions:
-      contents: read
       id-token: write
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
 
-    - uses: actions/setup-python@v7
-      with:
-        python-version: '3.12'
-
-    - name: Install pypa/build
-      run: python -m pip install build
-
-    - name: Build the package
-      run: |
-        python -m build --sdist --wheel \
-        --outdir dist/ .
-
-    - name: Publish
-      if: github.event.action == 'published'
-      uses: pypa/gh-action-pypi-publish@release/v1
+      - name: Publish
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
