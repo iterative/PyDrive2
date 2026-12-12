@@ -2883,6 +2883,47 @@ class GDriveFileSystem(AbstractFileSystem):
 
         return IterStream(iter(read, None), on_close=stream.close)
 
+    def open(
+        self,
+        path,
+        mode="rb",
+        block_size=None,
+        cache_options=None,
+        compression=None,
+        **kwargs,
+    ):
+        if "b" not in mode and "r" not in mode:
+            text_kwargs = {
+                k: kwargs.pop(k)
+                for k in ("encoding", "errors", "newline")
+                if k in kwargs
+            }
+            binary = self.open(
+                path,
+                mode.replace("t", "") + "b",
+                block_size=block_size,
+                cache_options=cache_options,
+                compression=compression,
+                **kwargs,
+            )
+            try:
+                return _GDriveTextWriter(binary, **text_kwargs)
+            except BaseException:
+                discard = getattr(binary, "discard", None)
+                if discard is not None:
+                    discard()
+                else:
+                    binary.close()
+                raise
+        return super().open(
+            path,
+            mode=mode,
+            block_size=block_size,
+            cache_options=cache_options,
+            compression=compression,
+            **kwargs,
+        )
+
     def _open(self, path, mode, block_size=None, **kwargs):
         if mode not in {"rb", "wb"}:
             raise ValueError(
@@ -2890,7 +2931,9 @@ class GDriveFileSystem(AbstractFileSystem):
             )
         if mode == "wb":
             self._split_file_path(path)
-            return GDriveBufferedWriter(self, path)
+            return GDriveBufferedWriter(
+                self, path, autocommit=kwargs.get("autocommit", True)
+            )
         with _translate_not_found(path):
             # Drive serves a trashed file by its ID, so a read by ID does too.
             root, base = self._split_mounted_path(path)
@@ -3356,20 +3399,53 @@ class GDriveFileSystem(AbstractFileSystem):
             raise
 
 
-class GDriveBufferedWriter(io.BufferedIOBase):
-    """Stage a seekable body for the upload and send it on close."""
+class _GDriveTextWriter(io.TextIOWrapper):
+    """Text wrapper that discards the underlying writer on error or GC."""
 
-    def __init__(self, fs, path):
+    def _discard(self):
+        try:
+            buffer = self.buffer
+        except ValueError:
+            return
+        discard = getattr(buffer, "discard", None)
+        if discard is not None:
+            discard()
+        elif not self.closed:
+            super().close()
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is not None:
+            self._discard()
+            return None
+        return super().__exit__(exc_type, exc_val, exc_tb)
+
+    def __del__(self):
+        try:
+            closed = self.closed
+        except ValueError:
+            return
+        if not closed:
+            self._discard()
+
+
+class GDriveBufferedWriter(io.BufferedIOBase):
+    """Stage a seekable body for the upload and send it on commit/close."""
+
+    def __init__(self, fs, path, autocommit=True):
         super().__init__()
         self.fs = fs
         self.path = path
+        self.autocommit = autocommit
         self._memory_limit: int | None = fs.blocksize
-        # The writer owns the spool until close(), including failed uploads.
+        self._finalized = False
+        # The writer owns the spool until commit() or discard(), including
+        # failed uploads.
         self.buffer = tempfile.SpooledTemporaryFile(  # noqa: SIM115
             max_size=fs.blocksize
         )
 
     def writable(self):
+        self._checkClosed()
         return self.buffer.writable()
 
     def write(self, data):
@@ -3383,14 +3459,44 @@ class GDriveBufferedWriter(io.BufferedIOBase):
         return self.buffer.write(data)
 
     def flush(self):
-        self.buffer.flush()
+        self._checkClosed()
+        if not self._finalized:
+            self.buffer.flush()
 
-    def close(self):
-        if self.closed:
+    def commit(self):
+        if self._finalized:
             return
+        self._finalized = True
         with self.buffer:
             try:
                 self.buffer.seek(0)
                 self.fs.upload_fobj(self.buffer, self.path)
             finally:
+                if not self.closed:
+                    super().close()
+
+    def discard(self):
+        if self._finalized:
+            return
+        self._finalized = True
+        with self.buffer:
+            if not self.closed:
                 super().close()
+
+    def close(self):
+        if self.closed:
+            return
+        if self.autocommit:
+            self.commit()
+        else:
+            super().close()
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is not None:
+            self.discard()
+        else:
+            self.close()
+
+    def __del__(self):
+        if getattr(self, "buffer", None) is not None:
+            self.discard()

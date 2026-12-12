@@ -5221,6 +5221,170 @@ def test_large_write_after_close_does_not_open_a_tempfile(mock_drive, mocker):
     backing_file.assert_not_called()
 
 
+@pytest.mark.parametrize("mode", ["wb", "w", "wt"])
+def test_writer_discards_without_uploading_on_context_error(
+    mock_drive, monkeypatch, mode
+):
+    drive, _ = mock_drive()
+    fs = filesystem(drive)
+    uploads = []
+    monkeypatch.setattr(
+        fs,
+        "upload_fobj",
+        lambda body, path: uploads.append((path, body.read())),
+    )
+    with (
+        pytest.raises(RuntimeError, match="boom"),
+        fs.open("root/file", mode) as writer,
+    ):
+        spool = writer.buffer if mode == "wb" else writer.buffer.buffer
+        writer.write(b"partial" if mode == "wb" else "partial")
+        raise RuntimeError("boom")
+    assert writer.closed
+    assert spool.closed
+    writer.close()
+    assert not uploads
+
+
+@pytest.mark.parametrize("mode", ["wb", "w", "wt"])
+def test_writer_garbage_collection_discards_without_uploading(
+    mock_drive, monkeypatch, mode
+):
+    drive, _ = mock_drive()
+    fs = filesystem(drive)
+    uploads = []
+    monkeypatch.setattr(
+        fs,
+        "upload_fobj",
+        lambda body, path: uploads.append((path, body.read())),
+    )
+    writer = fs.open("root/file", mode)
+    spool = writer.buffer if mode == "wb" else writer.buffer.buffer
+    writer.write(b"partial" if mode == "wb" else "partial")
+    del writer
+    gc.collect()
+    assert spool.closed
+    assert not uploads
+
+
+def test_writer_autocommit_false_defers_upload_until_commit_or_discard(
+    mock_drive, monkeypatch
+):
+    drive, _ = mock_drive()
+    fs = filesystem(drive)
+    uploads = []
+    monkeypatch.setattr(
+        fs,
+        "upload_fobj",
+        lambda body, path: uploads.append((path, body.read())),
+    )
+
+    with fs.open("root/committed", "wb", autocommit=False) as committed:
+        committed.write(b"staged")
+    assert committed.closed
+    assert not committed.buffer.closed
+    assert not uploads
+    with pytest.raises(ValueError, match="closed"):
+        committed.write(b"more")
+    committed.commit()
+    assert committed.buffer.closed
+    assert uploads == [("root/committed", b"staged")]
+    committed.commit()
+    committed.discard()
+    assert uploads == [("root/committed", b"staged")]
+
+    with fs.open("root/discarded", "wb", autocommit=False) as discarded:
+        discarded.write(b"unused")
+    assert discarded.closed
+    assert not discarded.buffer.closed
+    discarded.discard()
+    assert discarded.buffer.closed
+    discarded.commit()
+    assert uploads == [("root/committed", b"staged")]
+
+
+def test_transaction_commits_on_clean_exit(mock_drive, monkeypatch):
+    drive, _ = mock_drive()
+    fs = filesystem(drive)
+    uploads = []
+    monkeypatch.setattr(
+        fs,
+        "upload_fobj",
+        lambda body, path: uploads.append((path, body.read())),
+    )
+    with fs.transaction:
+        with fs.open("root/bin", "wb") as f:
+            f.write(b"bin-data")
+        with fs.open("root/txt", "w", encoding="utf-8") as f:
+            f.write("txt-data")
+        assert not uploads
+    assert uploads == [("root/bin", b"bin-data"), ("root/txt", b"txt-data")]
+    assert not fs._intrans
+
+
+def test_transaction_discards_all_files_on_exception(mock_drive, monkeypatch):
+    drive, _ = mock_drive()
+    fs = filesystem(drive)
+    uploads = []
+    monkeypatch.setattr(
+        fs,
+        "upload_fobj",
+        lambda body, path: uploads.append((path, body.read())),
+    )
+    with pytest.raises(RuntimeError, match="abort"), fs.transaction:
+        with fs.open("root/bin", "wb") as f:
+            f.write(b"bin-data")
+            bin_spool = f.buffer
+        with fs.open("root/txt", "w", encoding="utf-8") as f:
+            f.write("txt-data")
+            txt_spool = f.buffer.buffer
+        raise RuntimeError("abort")
+    assert not uploads
+    assert bin_spool.closed
+    assert txt_spool.closed
+    assert not fs._intrans
+
+
+def test_transaction_skips_writer_discarded_by_caught_inner_error(
+    mock_drive, monkeypatch
+):
+    drive, _ = mock_drive()
+    fs = filesystem(drive)
+    uploads = []
+    monkeypatch.setattr(
+        fs,
+        "upload_fobj",
+        lambda body, path: uploads.append((path, body.read())),
+    )
+    with fs.transaction:
+        try:
+            with fs.open("root/bad.txt", "w", encoding="utf-8") as f:
+                f.write("partial")
+                raise ValueError("inner")
+        except ValueError:
+            pass
+        with fs.open("root/good.txt", "w", encoding="utf-8") as f:
+            f.write("complete")
+    assert uploads == [("root/good.txt", b"complete")]
+
+
+def test_open_text_invalid_encoding_discards_buffered_writer(
+    mock_drive, monkeypatch
+):
+    drive, _ = mock_drive()
+    fs = filesystem(drive)
+    uploads = []
+    monkeypatch.setattr(
+        fs,
+        "upload_fobj",
+        lambda body, path: uploads.append((path, body.read())),
+    )
+    with pytest.raises(LookupError):
+        fs.open("root/file.txt", "w", encoding="no-such-encoding")
+    gc.collect()
+    assert not uploads
+
+
 def test_makedirs_creates_empty_drive_folders(mock_drive):
     drive, requests = mock_drive(
         response({"driveId": "shared", "mimeType": FOLDER_MIME_TYPE}),
