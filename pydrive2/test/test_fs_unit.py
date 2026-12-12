@@ -6558,6 +6558,147 @@ def test_one_request_for_ids_covers_many_new_folders(mock_drive):
     assert asked.count(True) == 1
 
 
+def test_generate_ids_requests_batch_of_1000_with_ids_field(mock_drive):
+    id_requests = []
+    drive, _ = mock_drive(
+        on_request=lambda request: (
+            id_requests.append(request)
+            if urlsplit(request[0]).path.endswith("/generateIds")
+            else None
+        ),
+    )
+    fs = filesystem(drive)
+    ids = [fs._new_id("files") for _ in range(105)]
+    assert len(set(ids)) == 105
+    assert len(id_requests) == 1
+    params = query(id_requests[0])
+    assert params["count"] == ["1000"]
+    assert params["fields"] == ["ids"]
+    assert params["type"] == ["files"]
+    assert params["space"] == ["drive"]
+
+
+def test_post_fork_new_id_clearing_keeps_same_lock_object(mock_drive):
+    id_requests = []
+    drive, _ = mock_drive(
+        on_request=lambda request: (
+            id_requests.append(request)
+            if urlsplit(request[0]).path.endswith("/generateIds")
+            else None
+        ),
+    )
+    fs = filesystem(drive)
+    original_lock = fs._new_ids_lock
+    parent_id = fs._new_id("files")
+    assert parent_id == "new-1"
+    fs._new_ids["shortcuts"].append("parent-shortcut")
+
+    # Simulate a forked child observing a different PID.
+    fs._new_ids_pid = -1
+    child_id = fs._new_id("files")
+    assert fs._new_ids_lock is original_lock
+    assert fs._new_ids_pid == os.getpid()
+    assert child_id == "new-1001"
+    assert list(fs._new_ids["shortcuts"]) == []
+    assert len(id_requests) == 2
+
+    # Direct _forget_new_ids() also preserves the lock instance.
+    fs._forget_new_ids()
+    assert fs._new_ids_lock is original_lock
+    assert list(fs._new_ids["files"]) == []
+
+
+def test_new_id_releases_locks_during_list_params_and_retry_sleep(
+    mock_drive, mocker
+):
+    lock_states = []
+    drive, _ = mock_drive(response({"mimeType": FOLDER_MIME_TYPE}))
+    fs = filesystem(drive, "folder-id")
+
+    orig_root_meta = fs._get_root_metadata
+
+    def check_root_meta(*args, **kwargs):
+        lock_states.append(
+            (
+                "list_params",
+                fs._new_ids_lock.locked(),
+                fs._new_ids_refill_locks["files"].locked(),
+            )
+        )
+        return orig_root_meta(*args, **kwargs)
+
+    mocker.patch.object(fs, "_get_root_metadata", side_effect=check_root_meta)
+
+    attempts = 0
+    orig_generate = fs.client._GenerateIds
+
+    def flaky_generate(count, space, kind):
+        nonlocal attempts
+        attempts += 1
+        assert not fs._new_ids_lock.locked()
+        if attempts == 1:
+            raise TimeoutError("transient generateIds timeout")
+        return orig_generate(count, space, kind)
+
+    mocker.patch.object(fs.client, "_GenerateIds", side_effect=flaky_generate)
+
+    def check_sleep(_seconds):
+        lock_states.append(
+            (
+                "sleep",
+                fs._new_ids_lock.locked(),
+                fs._new_ids_refill_locks["files"].locked(),
+            )
+        )
+
+    mocker.patch("time.sleep", side_effect=check_sleep)
+
+    assert fs._new_id("files") == "new-1"
+    assert attempts == 2
+    assert lock_states == [
+        ("list_params", False, False),
+        ("sleep", False, False),
+    ]
+
+
+def test_new_id_allows_concurrent_kinds_and_deduplicates_same_kind_refill(
+    mock_drive, mocker
+):
+    drive, _ = mock_drive()
+    fs = filesystem(drive)
+
+    files_started = Event()
+    release_files = Event()
+    calls = []
+
+    def generate(count, space, kind):
+        calls.append(kind)
+        if kind == "files":
+            files_started.set()
+            assert release_files.wait(5)
+            return [f"file-{i}" for i in range(10)]
+        return [f"shortcut-{i}" for i in range(10)]
+
+    mocker.patch.object(fs.client, "_GenerateIds", side_effect=generate)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        first_file = pool.submit(fs._new_id, "files")
+        assert files_started.wait(5)
+        second_file = pool.submit(fs._new_id, "files")
+        # Shortcut refill must not block on the in-flight files refill.
+        shortcut_id = fs._new_id("shortcuts")
+        assert shortcut_id == "shortcut-0"
+        release_files.set()
+        got_files = {
+            first_file.result(timeout=5),
+            second_file.result(timeout=5),
+        }
+
+    assert got_files == {"file-0", "file-1"}
+    assert calls.count("files") == 1
+    assert calls.count("shortcuts") == 1
+
+
 GOOGLE_DOC = {
     "id": "doc-ID",
     "name": "doc",

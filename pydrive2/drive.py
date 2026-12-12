@@ -45,7 +45,7 @@ class GoogleDrive(ApiAttributeMixin):
     def _GenerateIds(self, count, space, kind):
         """Ask Drive for IDs that new files or shortcuts can be created with."""
         request = self.auth.service.files().generateIds(
-            count=count, space=space, type=kind
+            count=count, space=space, type=kind, fields="ids"
         )
         return self._Execute(request)["ids"]
 
