@@ -8,6 +8,7 @@ import logging
 import multiprocessing
 import os
 import posixpath
+import random
 import re
 import shutil
 import ssl
@@ -18,6 +19,7 @@ import time
 import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import pairwise
@@ -2358,7 +2360,7 @@ def test_permanent_delete_retries_conflicts_on_the_same_id(
 
 
 @pytest.mark.parametrize(
-    ("other_errors", "expected_waits"),
+    ("other_errors", "expected_bases"),
     [
         ([], []),
         (
@@ -2372,7 +2374,7 @@ def test_permanent_delete_retries_conflicts_on_the_same_id(
     ids=["conflicts-only", "with-backoff"],
 )
 def test_third_delete_conflict_reaches_the_caller(
-    mock_drive, mocker, other_errors, expected_waits
+    mock_drive, mocker, other_errors, expected_bases
 ):
     sleep = mocker.patch("time.sleep")
     conflict = error_response(409, "conflict")
@@ -2384,7 +2386,9 @@ def test_third_delete_conflict_reaches_the_caller(
     assert caught.value.GetField("reason") == "conflict"
     assert [r[1] for r in requests] == ["GET"] + ["DELETE"] * len(failures)
     waits = [call.args[0] for call in sleep.call_args_list]
-    assert waits == expected_waits
+    assert len(waits) == len(expected_bases)
+    for wait, base in zip(waits, expected_bases, strict=True):
+        assert base * 0.5 <= wait <= base
 
 
 @pytest.mark.parametrize(
@@ -4035,9 +4039,9 @@ def test_copy_stops_after_sixteen_tries_when_drive_keeps_failing(
     assert len(requests) == 17
     waits = [call.args[0] for call in sleep.call_args_list]
     assert len(waits) == 15
-    assert waits[0] == 0.5
-    assert waits == sorted(waits)
-    assert waits[-1] == 20
+    for attempt, wait in enumerate(waits):
+        base = min(0.5 * 1.618**attempt, 20)
+        assert base * 0.5 <= wait <= base
 
 
 def test_copy_does_not_retry_a_permission_error(mock_drive, mocker):
@@ -7866,3 +7870,121 @@ def test_rm_refreshes_a_glob_expanded_mount_before_deleting_children(
     with pytest.raises(FileNotFoundError):
         fs.rm("D/**", recursive=recursive, maxdepth=1 if recursive else None)
     assert all(method == "GET" for _, method, *_ in requests)
+
+
+def _error_with_headers(code, reason, **headers):
+    resp, body = error_response(code, reason)
+    return {**resp, **headers}, body
+
+
+def test_retry_backoff_uses_equal_jitter_within_bounds(mock_drive, mocker):
+    sleep = mocker.patch("time.sleep")
+    uniform = mocker.patch(
+        "pydrive2.fs.spec.random.uniform", wraps=random.uniform
+    )
+    drive, _ = mock_drive(*[error_response(503, "backendError")] * 16)
+    with pytest.raises(ApiRequestError):
+        filesystem(drive).info("root/note")
+    waits = [call.args[0] for call in sleep.call_args_list]
+    assert len(waits) == 15
+    assert len(uniform.call_args_list) == 15
+    for attempt, (wait, call) in enumerate(
+        zip(waits, uniform.call_args_list, strict=True)
+    ):
+        base = min(0.5 * 1.618**attempt, 20)
+        assert call.args == (base * 0.5, base)
+        assert base * 0.5 <= wait <= base
+        assert wait > 0
+
+
+@pytest.mark.parametrize(
+    ("code", "reason"),
+    [(429, "rateLimitExceeded"), (503, "backendError")],
+)
+@pytest.mark.parametrize(
+    ("header", "expected"),
+    [("5", 5.0), (" 12.5 ", 12.5), ("120", 60.0)],
+)
+def test_retry_honors_numeric_retry_after_header(
+    mock_drive, mocker, code, reason, header, expected
+):
+    sleep = mocker.patch("time.sleep")
+    drive, _ = mock_drive(
+        _error_with_headers(code, reason, **{"Retry-After": header}),
+        listing(NOTE),
+    )
+    assert filesystem(drive).info("root/note")["size"] == 4
+    assert [call.args[0] for call in sleep.call_args_list] == [expected]
+
+
+def test_retry_after_below_backoff_preserves_jittered_floor(
+    mock_drive, mocker
+):
+    sleep = mocker.patch("time.sleep")
+    drive, _ = mock_drive(
+        _error_with_headers(
+            429, "rateLimitExceeded", **{"Retry-After": "0.1"}
+        ),
+        listing(NOTE),
+    )
+    assert filesystem(drive).info("root/note")["size"] == 4
+    (wait,) = [call.args[0] for call in sleep.call_args_list]
+    assert 0.25 <= wait <= 0.5
+
+
+@pytest.mark.parametrize(
+    ("code", "reason"),
+    [(429, "rateLimitExceeded"), (503, "backendError")],
+)
+@pytest.mark.parametrize(
+    ("delta", "expected", "naive"),
+    [(15, 15.0, False), (120, 60.0, False), (10, 10.0, True)],
+    ids=["future-gmt", "capped-future-gmt", "future-asctime"],
+)
+def test_retry_honors_http_date_retry_after_header(
+    mock_drive, mocker, code, reason, delta, expected, naive
+):
+    now = 1_700_000_000.0
+    mocker.patch("pydrive2.fs.spec.time.time", return_value=now)
+    sleep = mocker.patch("time.sleep")
+    target = datetime.fromtimestamp(now + delta, tz=UTC)
+    header = (
+        target.strftime("%a %b %d %H:%M:%S %Y")
+        if naive
+        else format_datetime(target, usegmt=True)
+    )
+    drive, _ = mock_drive(
+        _error_with_headers(code, reason, **{"Retry-After": header}),
+        listing(NOTE),
+    )
+    assert filesystem(drive).info("root/note")["size"] == 4
+    assert [call.args[0] for call in sleep.call_args_list] == [expected]
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "-5",
+        "0",
+        "",
+        "   ",
+        "not-a-date",
+        "nan",
+        "inf",
+        "-inf",
+        "Wed, 21 Oct 2015 07:28:00 GMT",
+    ],
+)
+def test_retry_falls_back_to_jittered_backoff_on_invalid_retry_after(
+    mock_drive, mocker, header
+):
+    sleep = mocker.patch("time.sleep")
+    drive, _ = mock_drive(
+        _error_with_headers(
+            429, "rateLimitExceeded", **{"Retry-After": header}
+        ),
+        listing(NOTE),
+    )
+    assert filesystem(drive).info("root/note")["size"] == 4
+    (wait,) = [call.args[0] for call in sleep.call_args_list]
+    assert 0.25 <= wait <= 0.5
