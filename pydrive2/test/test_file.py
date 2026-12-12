@@ -1,4 +1,5 @@
 import filecmp
+import hashlib
 import os
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -282,6 +283,27 @@ def test_move_after_a_partial_read_puts_the_file_in_the_new_folder(
     assert stored(service_auth, uploaded_file["id"], "parents") == {
         "parents": [new_folder["id"]]
     }
+
+
+def test_move_back_after_drive_returned_only_the_id_of_the_first_move(
+    service_auth, new_folder, uploaded_file
+):
+    file_id = uploaded_file["id"]
+    (original,) = uploaded_file["parents"]
+    destination = new_folder["id"]
+    pydrive_retry(
+        uploaded_file.Upload,
+        {"addParents": destination, "removeParents": original, "fields": "id"},
+    )
+    assert stored(service_auth, file_id, "parents") == {
+        "parents": [destination]
+    }
+
+    # The first response omitted parents. Reusing the old parent would make
+    # moving back to it look like a no-op.
+    uploaded_file["parents"] = [original]
+    pydrive_retry(uploaded_file.Upload)
+    assert stored(service_auth, file_id, "parents") == {"parents": [original]}
 
 
 @pytest.mark.parametrize(
@@ -754,12 +776,21 @@ def test_Files_Delete_Permission_Invalid(uploaded_file):
         pydrive_retry(uploaded_file.DeletePermission, "invalid id")
 
 
-def test_Files_Get_Revisions(uploaded_file):
-    assert "revisions" not in uploaded_file
+def test_revisions_match_the_two_uploaded_versions(new_file):
+    file = new_file({"name": "versions.txt"})
+    versions = {}
+    for text in ("first", "second"):
+        file.SetContentString(text)
+        pydrive_retry(file.Upload, {"fields": "headRevisionId"})
+        versions[file["headRevisionId"]] = hashlib.md5(
+            text.encode()
+        ).hexdigest()
 
-    revisions = pydrive_retry(uploaded_file.GetRevisions)
-    assert revisions is not None
-    assert "revisions" in uploaded_file
+    assert "revisions" not in file
+    revisions = pydrive_retry(file.GetRevisions)
+    assert file["revisions"] == revisions
+    assert len(revisions) == len(versions) == 2
+    assert {rev["id"]: rev["md5Checksum"] for rev in revisions} == versions
 
 
 def test_ApiRequestError_HttpError_Propagation(new_file):
@@ -886,6 +917,36 @@ def test_content_string_by_id_of_a_sheet_as_csv_is_its_table(
     file = GoogleDrive(service_auth).CreateFile({"id": uploaded_sheet["id"]})
     content = pydrive_retry(file.GetContentString, mimetype="text/csv")
     assert content.splitlines() == ["a,b", "1,2"]
+
+
+def test_updating_a_doc_by_id_discards_the_source_and_reads_the_export(
+    service_auth, uploaded_document
+):
+    document, _ = uploaded_document
+    file = GoogleDrive(service_auth).CreateFile({"id": document["id"]})
+    file.SetContentString("replacement")
+    pydrive_retry(file.Upload, {"fields": "id"}, media_mime_type="text/plain")
+    assert file.content is None
+    assert file["mimeType"] == "application/vnd.google-apps.document"
+    exported = pydrive_retry(file.GetContentString, remove_bom=True)
+    assert test_util.StripNewlines(exported) == "replacement"
+
+
+def test_small_email_round_trips_without_reencoding(
+    service_auth, new_file, tmp_path
+):
+    message = (
+        "Subject: café\r\nContent-Transfer-Encoding: 8bit\r\n\r\ncafé\r\n"
+    ).encode()
+    source = tmp_path / "mail.eml"
+    source.write_bytes(message)
+    file = new_file()
+    file.SetContentFile(source)
+    assert file["mimeType"] == "message/rfc822"
+    pydrive_retry(file.Upload)
+
+    reader = GoogleDrive(service_auth).CreateFile({"id": file["id"]})
+    assert b"".join(pydrive_retry(reader.GetContentIOBuffer)) == message
 
 
 def test_reading_a_shortcut_by_id_raises_file_not_downloadable(

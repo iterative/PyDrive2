@@ -32,7 +32,6 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from fsspec.callbacks import Callback
-from fsspec.implementations.local import make_path_posix
 from fsspec.spec import AbstractFileSystem
 from google.auth.exceptions import RefreshError as GoogleRefreshError
 from google.auth.exceptions import TransportError
@@ -1785,17 +1784,6 @@ def test_copy_or_move_refuses_to_replace_a_workspace_file_or_shortcut(
     assert [req[1] for req in requests] == ["GET", "GET"]
 
 
-def test_cp_file_to_an_unknown_name_skips_the_destination_lookup(mock_drive):
-    source = {"id": "S", "name": "source", "mimeType": "text/plain"}
-    drive, requests = mock_drive(
-        listing(source), response(dict(source, id="C"))
-    )
-    filesystem(drive).cp_file("root/source", "root/dest")
-    lookup, copy = requests
-    assert lookup[1] == "GET" and "name='source'" in query(lookup)["q"][0]
-    assert copy[1] == "POST" and urlsplit(copy[0]).path.endswith("/S/copy")
-
-
 def test_mv_of_a_folder_after_a_file_at_the_target_raises_and_changes_nothing(
     mock_drive,
 ):
@@ -2492,24 +2480,6 @@ def test_two_threads_writing_one_new_path_create_one_file(mock_drive):
     later.result(timeout=5)
     assert early == []
     assert [r[1] for r in second_requests] == ["PATCH"]
-
-
-@pytest.mark.parametrize(
-    ("invalidated", "method"),
-    [("root/unrelated", "PATCH"), ("root/item", "POST"), (None, "POST")],
-)
-def test_write_after_invalidating_a_file(mock_drive, invalidated, method):
-    item = {"id": "A", "name": "item", "parents": ["RealRoot"]}
-    drive, requests = mock_drive(response(item), response(item))
-    fs = filesystem(drive)
-    fs.pipe_file("root/item", b"one")
-
-    fs.invalidate_cache(invalidated)
-    fs.pipe_file("root/item", b"two")
-
-    assert [request[1] for request in requests] == ["POST", method]
-    if method == "PATCH":
-        assert urlsplit(requests[-1][0]).path.endswith("/files/A")
 
 
 def test_invalidating_a_folder_forgets_descendants_and_keeps_siblings(
@@ -6303,22 +6273,6 @@ def test_mv_between_folders_repeats_a_read_that_timed_out_and_moves_once(
     assert query(move)["removeParents"] == ["S"]
 
 
-def test_mv_to_another_folder_under_a_new_name_renames_and_moves(mock_drive):
-    drive, requests = mock_drive(
-        listing(folder("dst", "D")),
-        listing(),
-        listing(folder("src", "S")),
-        listing(MOVED_NOTE),
-        PARENTS_READ,
-        response(dict(NOTE, name="renamed", parents=["D"])),
-    )
-    filesystem(drive).mv("root/src/note", "root/dst/renamed")
-    move = requests[-1]
-    assert json.loads(move[2]) == {"name": "renamed"}
-    assert query(move)["addParents"] == ["D"]
-    assert query(move)["removeParents"] == ["S"]
-
-
 def test_info_of_a_bare_id_repeats_a_read_that_timed_out(mock_drive, mocker):
     mocker.patch("time.sleep")
     attempts, on_request = fail_requests(
@@ -6635,23 +6589,6 @@ def test_get_keeps_an_existing_export_extension(mock_drive, tmp_path):
     drive, _ = mock_drive(listing(doc), ({"status": "200"}, b"PK"))
     filesystem(drive).get(["root/report.DOCX"], f"{tmp_path}/")
     assert (tmp_path / "report.DOCX").read_bytes() == b"PK"
-
-
-def test_get_after_a_doc_and_a_file_named_like_its_export_keeps_the_first(
-    mock_drive, tmp_path, caplog
-):
-    stored = {"id": "file-ID", "name": "doc.docx", "mimeType": "text/plain"}
-    drive, requests = mock_drive(
-        listing(GOOGLE_DOC), ({"status": "200"}, b"PK"), listing(stored)
-    )
-    filesystem(drive).get(["root/doc", "root/doc.docx"], f"{tmp_path}/")
-    assert os.listdir(tmp_path) == ["doc.docx"]
-    assert (tmp_path / "doc.docx").read_bytes() == b"PK"
-    assert len(requests) == 3
-    saved = make_path_posix(str(tmp_path / "doc.docx"))
-    assert caplog.messages == [
-        f"Skipping root/doc.docx: another item was saved as {saved}"
-    ]
 
 
 def test_recursive_get_after_a_dangling_shortcut_saves_a_file_of_its_name(
@@ -7246,46 +7183,10 @@ def test_stale_write_refuses_a_surviving_known_folder(mock_drive):
     assert [r[1] for r in requests] == ["GET", "PATCH"]
 
 
-def test_move_into_folder_uses_the_final_filename(mock_drive):
-    dest = folder("dest", "D")
-    source = dict(WRITTEN_FILE, id="source")
-    old = dict(WRITTEN_FILE, id="old", parents=["D"])
-    drive, requests = mock_drive(
-        listing(dest),
-        listing(source),
-        listing(old),
-        response({"parents": ["root"]}),
-        response(source),
-        response({}),
-    )
-    filesystem(drive).mv("root/item", "root/dest")
-    assert "name='item'" in query(requests[2])["q"][0]
-    assert [
-        urlsplit(r[0]).path.rsplit("/", 1)[-1]
-        for r in requests
-        if r[1] == "PATCH"
-    ] == ["source", "old"]
-
-
 def test_move_to_own_folder_skips_update(mock_drive):
     drive, requests = mock_drive(listing(WRITTEN_FILE))
     filesystem(drive).mv("root/item", "root")
     assert [r[1] for r in requests] == ["GET"]
-
-
-def test_move_into_folder_refuses_child_directory(mock_drive):
-    drive, requests = mock_drive(
-        listing(folder("dest", "D")),
-        listing(WRITTEN_FILE),
-        listing(folder("item", "Z")),
-    )
-    with pytest.raises(IsADirectoryError) as exc:
-        filesystem(drive).mv("root/item", "root/dest")
-    assert (exc.value.errno, exc.value.filename) == (
-        errno.EISDIR,
-        "root/dest/item",
-    )
-    assert all(r[1] == "GET" for r in requests)
 
 
 def test_writes_recheck_an_unplaced_parent_only_once(mock_drive):

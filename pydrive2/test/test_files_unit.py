@@ -146,25 +146,6 @@ def test_upload_after_an_in_place_edit_of_content_hints_sends_them(
     }
 
 
-def test_move_fetches_current_parent_after_projected_update(mock_drive):
-    drive, requests = mock_drive(
-        response({"parents": ["A"]}),
-        response({"id": "file"}),
-        response({"parents": ["B"]}),
-        response({"parents": ["C"]}),
-    )
-    file = drive.CreateFile({"id": "file"})
-    file.FetchMetadata()
-    file.Upload({"addParents": "B", "removeParents": "A", "fields": "id"})
-    file["parents"] = ["C"]
-    file.Upload()
-    _, _, fetch_parents, move = requests
-    assert query(fetch_parents)["fields"] == ["parents"]
-    assert query(move)["removeParents"] == ["B"]
-    assert query(move)["addParents"] == ["C"]
-    assert "parents" not in json.loads(move[2])
-
-
 @pytest.mark.parametrize("alias", ["root", "appDataFolder"])
 @pytest.mark.parametrize("previous", [["canonical-root"], []])
 def test_move_to_existing_root_by_alias(mock_drive, alias, previous):
@@ -358,16 +339,6 @@ def test_workspace_import_uses_source_media_type(mock_drive):
     assert f'"mimeType": "{target}"'.encode() in create[2]
     assert b"Content-Type: text/csv" in create[2]
     assert file["id"] == "sheet" and file.content is None
-
-
-def test_id_only_workspace_update_discards_source_bytes(mock_drive):
-    target = "application/vnd.google-apps.document"
-    drive, requests = mock_drive(response({"id": "doc", "mimeType": target}))
-    file = drive.CreateFile({"id": "doc"})
-    file.SetContentString("source")
-    file.Upload({"fields": "id"}, media_mime_type="text/plain")
-    assert file.content is None
-    assert query(requests[0])["fields"] == ["mimeType,id"]
 
 
 def test_insert_permission_respects_projection_and_refreshes_cache(mock_drive):
@@ -644,34 +615,6 @@ def test_uploading_a_stream_that_ends_early_raises_and_sends_nothing(
     with pytest.raises(EOFError, match="after 3 of 10 bytes"):
         file.Upload()
     assert not requests
-
-
-def test_uploading_a_small_email_file_sends_its_bytes_unchanged(
-    mock_drive, tmp_path
-):
-    message = (
-        "Subject: caf\u00e9\r\nContent-Transfer-Encoding: 8bit\r\n\r\ncaf\u00e9\r\n"
-    ).encode()
-    source = tmp_path / "mail.eml"
-    source.write_bytes(message)
-    sent = []
-
-    def keep_body(request):
-        body = request[2]
-        if hasattr(body, "read"):
-            sent.append(body.read())
-
-    drive, requests = mock_drive(
-        ({"status": "200", "location": "https://example.test/session"}, ""),
-        response({"id": "file"}),
-        on_request=keep_body,
-    )
-    file = drive.CreateFile()
-    file.SetContentFile(source)
-    assert file["mimeType"] == "message/rfc822"
-    file.Upload()
-    assert query(requests[0])["uploadType"] == ["resumable"]
-    assert sent == [message]
 
 
 @pytest.mark.parametrize("existing", [False, True], ids=["create", "update"])

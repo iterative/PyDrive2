@@ -15,6 +15,7 @@ from zipfile import ZipFile
 
 import fsspec
 import pytest
+from fsspec.implementations.local import make_path_posix
 from google.auth.transport.requests import AuthorizedSession
 from googleapiclient.http import HttpRequest
 from urllib3.exceptions import ProtocolError
@@ -1147,6 +1148,26 @@ def test_du_counts_a_shortcut_as_empty(fs, remote_dir, workspace_files):
     assert fs.du(remote_dir, detail=False) == 5
 
 
+@pytest.fixture
+def file_and_folder_with_same_name(service_auth, remote_dir_id):
+    folder = create_on_drive(service_auth, remote_dir_id, "dup")
+    child = create_on_drive(service_auth, folder["id"], "inside", "child")
+    file = create_on_drive(service_auth, remote_dir_id, "dup", "file")
+    return file["id"], folder["id"], child["id"]
+
+
+def test_du_counts_a_file_and_the_contents_of_a_same_name_folder(
+    fs, remote_dir, file_and_folder_with_same_name
+):
+    path = remote_dir + "/dup"
+    assert fs.du(path, total=False, withdirs=True) == {
+        path: 4,
+        path + "/": 0,
+        path + "/inside": 5,
+    }
+    assert fs.du(path) == 9
+
+
 def test_cp_file_copies_a_google_doc_which_drive_gives_its_own_id(
     fs, fs_factory, remote_dir, workspace_files
 ):
@@ -1163,6 +1184,24 @@ def test_cp_file_of_a_shortcut_after_the_answer_was_lost_leaves_one_copy(
     fs.cp_file(f"root/{workspace_files}-link", remote_dir + "/copy")
     assert len(lost) == 1
     assert items_below(fs_factory()[0], remote_dir) == ["copy"]
+
+
+def test_removing_a_copied_shortcut_leaves_the_link_and_target_intact(
+    fs, service_auth, remote_dir, remote_dir_id
+):
+    target = create_on_drive(service_auth, remote_dir_id, "note", "text")
+    link = create_shortcut(fs.client, remote_dir_id, "link", target["id"])
+    fs.cp_file(remote_dir + "/link", remote_dir + "/copy")
+    (copy_id,) = ids_in(service_auth, remote_dir_id, "copy")
+    copy = metadata_on_drive(service_auth, copy_id, "mimeType,shortcutDetails")
+    assert copy["mimeType"] == SHORTCUT_MIME_TYPE
+    assert copy["shortcutDetails"]["targetId"] == target["id"]
+
+    fs.rm_file(remote_dir + "/copy")
+    assert state_on_drive(service_auth, copy_id) == "is in the trash"
+    assert state_on_drive(service_auth, link["id"]) == "is in place"
+    assert state_on_drive(service_auth, target["id"]) == "is in place"
+    assert fs.cat_file(remote_dir + "/link") == b"text"
 
 
 def content_on_drive(service_auth, file_id):
@@ -1210,11 +1249,14 @@ def test_write_after_makedirs_of_the_parent_creates_the_file_in_one_request(
     assert drive_calls == ["drive.files.create"]
 
 
+@pytest.mark.parametrize("invalidate_sibling", [False, True])
 def test_write_after_a_write_to_the_path_replaces_the_file_in_one_request(
-    fs, fs_factory, remote_dir, drive_calls
+    fs, fs_factory, remote_dir, drive_calls, invalidate_sibling
 ):
     path = remote_dir + "/file"
     fs.pipe_file(path, b"old")
+    if invalidate_sibling:
+        fs.invalidate_cache(remote_dir + "/unrelated")
     drive_calls.clear()
 
     fs.pipe_file(path, b"new")
@@ -1223,6 +1265,24 @@ def test_write_after_a_write_to_the_path_replaces_the_file_in_one_request(
     other, _ = fs_factory()
     assert items_below(other, remote_dir) == ["file"]
     assert other.cat_file(path) == b"new"
+
+
+@pytest.mark.parametrize("clear_all", [False, True], ids=["file", "all"])
+def test_write_after_forgetting_a_file_leaves_the_original_untouched(
+    fs, service_auth, remote_dir, remote_dir_id, clear_all
+):
+    path = remote_dir + "/file"
+    original = fs.upload_fobj(BytesIO(b"old"), path)["id"]
+    fs.invalidate_cache(None if clear_all else path)
+
+    written = fs.upload_fobj(BytesIO(b"new"), path)["id"]
+
+    assert written != original
+    assert sorted(ids_in(service_auth, remote_dir_id, "file")) == sorted(
+        [written, original]
+    )
+    assert content_on_drive(service_auth, original) == b"old"
+    assert content_on_drive(service_auth, written) == b"new"
 
 
 @pytest.mark.parametrize(
@@ -1450,6 +1510,23 @@ def test_write_after_mv_to_the_path_replaces_the_moved_file(
     assert other.cat_file(remote_dir + "/target") == b"new"
 
 
+def test_cp_file_to_an_unknown_target_keeps_both_files_without_an_extra_lookup(
+    fs, service_auth, remote_dir, remote_dir_id, drive_calls
+):
+    fs.pipe_file(remote_dir + "/source", b"new")
+    old = create_on_drive(service_auth, remote_dir_id, "target", "old")
+    drive_calls.clear()
+
+    fs.cp_file(remote_dir + "/source", remote_dir + "/target")
+
+    assert drive_calls == ["drive.files.list", "drive.files.copy"]
+    targets = ids_in(service_auth, remote_dir_id, "target")
+    targets.remove(old["id"])
+    (copy_id,) = targets
+    assert content_on_drive(service_auth, old["id"]) == b"old"
+    assert content_on_drive(service_auth, copy_id) == b"new"
+
+
 def test_cp_file_after_a_write_to_the_target_replaces_it_and_trashes_the_old_file(
     service_auth, fs, remote_dir, remote_dir_id, drive_calls
 ):
@@ -1491,21 +1568,45 @@ def test_cp_file_after_exists_found_the_target_deletes_it_without_trash(
     assert state_on_drive(service_auth, old_id) == "is gone"
 
 
+@pytest.mark.parametrize(
+    "destination,name",
+    [("sub/target", "target"), ("sub", "source")],
+    ids=["rename", "into-folder"],
+)
 def test_mv_after_another_client_made_the_target_replaces_it_and_keeps_the_moved_id(
-    service_auth, fs, remote_dir, remote_dir_id
+    service_auth, fs, remote_dir, remote_dir_id, destination, name
 ):
     sub_id = create_on_drive(service_auth, remote_dir_id, "sub")["id"]
-    old_id = create_on_drive(service_auth, sub_id, "target", "old")["id"]
+    old_id = create_on_drive(service_auth, sub_id, name, "old")["id"]
     source_id = create_on_drive(service_auth, remote_dir_id, "source", "new")[
         "id"
     ]
 
-    fs.mv(remote_dir + "/source", remote_dir + "/sub/target")
+    fs.mv(remote_dir + "/source", f"{remote_dir}/{destination}")
 
     assert ids_in(service_auth, sub_id) == [source_id]
+    assert metadata_on_drive(service_auth, source_id, "name")["name"] == name
     assert ids_in(service_auth, remote_dir_id, "source") == []
     assert content_on_drive(service_auth, source_id) == b"new"
     assert state_on_drive(service_auth, old_id) == "is in the trash"
+
+
+def test_move_into_a_folder_refuses_to_replace_a_child_directory(
+    fs, service_auth, remote_dir, remote_dir_id, drive_calls
+):
+    source = create_on_drive(service_auth, remote_dir_id, "item", "data")
+    destination = create_on_drive(service_auth, remote_dir_id, "dest")
+    child = create_on_drive(service_auth, destination["id"], "item")
+    drive_calls.clear()
+
+    with pytest.raises(IsADirectoryError) as error:
+        fs.mv(remote_dir + "/item", remote_dir + "/dest")
+
+    assert error.value.errno == errno.EISDIR
+    assert error.value.filename == remote_dir + "/dest/item"
+    assert set(drive_calls) == {"drive.files.list"}
+    assert ids_in(service_auth, remote_dir_id, "item") == [source["id"]]
+    assert ids_in(service_auth, destination["id"]) == [child["id"]]
 
 
 def test_mv_after_a_write_to_the_target_in_the_same_folder_deletes_the_old_file(
@@ -1708,6 +1809,25 @@ def test_rm_recursive_of_a_path_two_folders_share_raises_and_keeps_both(
     assert kept == [path + "/dup/a.txt", path + "/dup/b.txt"]
 
 
+def test_recursive_rm_refuses_a_name_shared_by_a_file_and_a_folder(
+    fs,
+    service_auth,
+    remote_dir,
+    remote_dir_id,
+    file_and_folder_with_same_name,
+    drive_calls,
+):
+    file_id, folder_id, child_id = file_and_folder_with_same_name
+    drive_calls.clear()
+
+    with pytest.raises(FileExistsError):
+        fs.rm(remote_dir + "/dup", recursive=True)
+
+    assert set(drive_calls) == {"drive.files.list"}
+    assert set(ids_in(service_auth, remote_dir_id)) == {file_id, folder_id}
+    assert ids_in(service_auth, folder_id) == [child_id]
+
+
 def test_rm_without_recursive_of_a_folder_with_files_raises_and_keeps_them(
     fs, fs_factory, remote_dir
 ):
@@ -1881,6 +2001,35 @@ def test_google_doc_opens_as_docx_by_path_and_by_id(
         mounted = GDriveFileSystem(item_id, service_auth)
         with mounted.open(item_id) as stream:
             assert stream.read(2) == b"PK"
+
+
+def test_get_keeps_the_first_file_when_a_doc_and_a_binary_share_a_local_name(
+    fs, remote_dir, remote_dir_id, tmp_path, caplog, answered_requests
+):
+    doc = fs.client.CreateFile(
+        {
+            "name": "report",
+            "mimeType": "application/vnd.google-apps.document",
+            "parents": [remote_dir_id],
+        }
+    )
+    pydrive_retry(doc.Upload)
+    path = remote_dir + "/report"
+    fs.pipe_file(path + ".docx", b"stored")
+    answered_requests.clear()
+
+    fs.get([path, path + ".docx"], f"{tmp_path}/")
+
+    saved = tmp_path / "report.docx"
+    assert list(tmp_path.iterdir()) == [saved]
+    with ZipFile(saved) as archive:
+        assert "word/document.xml" in archive.namelist()
+    (download,) = media_requests(answered_requests)
+    assert urlsplit(download).path.endswith(f"/{doc['id']}/export")
+    assert (
+        f"Skipping {path}.docx: another item was saved as {make_path_posix(str(saved))}"
+        in caplog.messages
+    )
 
 
 @pytest.mark.parametrize("name", ["form", "folder-link"])
