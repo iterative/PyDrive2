@@ -5211,35 +5211,33 @@ def test_read_and_read1_accept_none():
 
 
 def test_peek_defaults_and_non_positive_sizes():
-    pulled = 0
+    pulled = []
 
     def chunks():
-        nonlocal pulled
         for part in [b"abc", b"def"]:
-            pulled += 1
+            pulled.append(part)
             yield part
 
     stream = IterStream(chunks())
     assert stream.peek() == b"abc"
-    assert pulled == 1
+    assert len(pulled) == 1
     assert stream.peek(-1) == b"abc"
     assert stream.read1(1) == b"a"
     assert stream.peek() == b"bc"
     assert stream.peek(0) == b"bc"
     assert stream.peek(-1) == b"bc"
     assert stream.peek(-10) == b"bc"
-    assert pulled == 1
+    assert len(pulled) == 1
     assert stream.read() == b"bcdef"
     assert stream.peek() == b""
     assert stream.peek(-1) == b""
 
 
 def test_close_marks_stream_closed_when_on_close_fails():
-    calls = 0
+    calls = []
 
     def fail_close():
-        nonlocal calls
-        calls += 1
+        calls.append("close")
         raise OSError("close failed")
 
     stream = IterStream(iter([b"abcdef"]), on_close=fail_close)
@@ -5249,10 +5247,10 @@ def test_close_marks_stream_closed_when_on_close_fails():
         stream.close()
     assert stream.closed
     assert bytes(stream.leftover) == b""
-    assert calls == 1
+    assert len(calls) == 1
     # A second close (as during GC) does not invoke on_close again.
     stream.close()
-    assert calls == 1
+    assert len(calls) == 1
     with pytest.raises(ValueError, match="closed"):
         stream.read()
 
