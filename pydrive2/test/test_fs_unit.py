@@ -50,7 +50,8 @@ from pydrive2.files import (
     FileNotDownloadableError,
 )
 from pydrive2.fs import GDriveFileSystem
-from pydrive2.fs.spec import FOLDER_MIME_TYPE
+from pydrive2.fs.cache import DirectoryCache
+from pydrive2.fs.spec import FOLDER_MIME_TYPE, _ListedChild
 from pydrive2.fs.utils import IterStream
 from pydrive2.test.http_mock import error_response, query, response
 
@@ -7866,3 +7867,343 @@ def test_rm_refreshes_a_glob_expanded_mount_before_deleting_children(
     with pytest.raises(FileNotFoundError):
         fs.rm("D/**", recursive=recursive, maxdepth=1 if recursive else None)
     assert all(method == "GET" for _, method, *_ in requests)
+
+
+def _assert_cache_invariants(cache: DirectoryCache):
+    assert len(cache.parents) <= cache.folder_limit
+    assert cache.root not in cache.parents
+    valid_parents = {cache.root, *cache.parents}
+    for folder_id, loc in cache.parents.items():
+        # Every retained node must trace a cycle-free path back to root.
+        seen = set()
+        current = folder_id
+        while current != cache.root:
+            assert current not in seen
+            seen.add(current)
+            assert current in cache.parents
+            current = cache.parents[current].parent
+        assert folder_id in cache.children[loc.parent][loc.name]
+
+    expected_counts: dict[str, int] = {}
+    for parent, names in cache.children.items():
+        assert parent in valid_parents
+        assert names
+        total = 0
+        for name, ids in names.items():
+            assert len(ids) == len(set(ids))
+            total += len(ids)
+            for child_id in ids:
+                loc = cache.parents[child_id]
+                assert loc.parent == parent
+                assert loc.name == name
+        if total:
+            expected_counts[parent] = total
+
+    assert cache._child_counts == expected_counts
+    expected_leaves = {
+        folder_id
+        for folder_id in cache.parents
+        if folder_id not in expected_counts
+    }
+    assert set(cache._leaves) == expected_leaves
+    assert set(cache._listed_parents) <= valid_parents
+    for parent, name in cache.incomplete | cache.file_collisions:
+        assert parent in valid_parents
+        assert name in cache.children.get(parent, {})
+    for parent, names in cache.known_files._by_parent.items():
+        if parent not in valid_parents:
+            for name in names:
+                assert (parent, name) in cache.known_files._unplaced
+
+
+def _publish_folders(
+    cache: DirectoryCache, parent: str, children, *, name=None
+):
+    with cache.listing(cache.generation, [parent], name=name) as listed:
+        listed.observe(
+            [
+                _ListedChild.from_drive(parent, folder(child_name, child_id))
+                for child_name, child_id in children
+            ]
+        )
+
+
+def test_warm_parents_respects_limit():
+    cache = DirectoryCache("root", file_limit=100)
+    _publish_folders(cache, "root", [("a", "A"), ("b", "B"), ("c", "C")])
+    _publish_folders(cache, "A", [("a1", "A1"), ("a2", "A2")])
+    _publish_folders(cache, "B", [("b1", "B1"), ("b2", "B2")])
+    _publish_folders(cache, "C", [("c1", "C1"), ("c2", "C2")])
+    gen = cache.generation
+
+    assert list(cache.warm_parents(["root"], None, gen)) == [
+        "root",
+        "A",
+        "B",
+        "C",
+        "A1",
+        "A2",
+        "B1",
+        "B2",
+        "C1",
+        "C2",
+    ]
+    assert list(cache.warm_parents(["root"], None, gen, limit=4)) == [
+        "root",
+        "A",
+        "B",
+        "C",
+    ]
+    assert list(cache.warm_parents(["A", "B", "C"], None, gen, limit=2)) == [
+        "A",
+        "B",
+    ]
+    assert list(cache.warm_parents(["root"], 2, gen, limit=10)) == [
+        "root",
+        "A",
+        "B",
+        "C",
+    ]
+    assert cache.warm_parents(["root"], None, gen, limit=0) == {}
+
+
+@pytest.mark.parametrize("maxdepth", [None, 2, 3])
+def test_warm_find_waves_preserve_output_and_batch_count(
+    mock_drive, monkeypatch, maxdepth
+):
+    # Tree: root -> A, B, C; A -> A1, A2; B -> B1, B2; C -> C1, C2 (10 folders)
+    # plus duplicate folder name "dup" under A (D1, D2) when maxdepth is None.
+    tree = {
+        "root": [
+            folder("a", "A"),
+            folder("b", "B"),
+            folder("c", "C"),
+            dict(TEXT_FILE, id="F_ROOT", name="r.txt"),
+        ],
+        "A": [
+            folder("a1", "A1"),
+            folder("a2", "A2"),
+            dict(TEXT_FILE, id="F_A", name="a.txt"),
+        ],
+        "B": [
+            folder("b1", "B1"),
+            folder("b2", "B2"),
+            dict(TEXT_FILE, id="F_B", name="b.txt"),
+        ],
+        "C": [
+            folder("c1", "C1"),
+            folder("c2", "C2"),
+            dict(TEXT_FILE, id="F_C", name="c.txt"),
+        ],
+        "A1": [dict(TEXT_FILE, id="F_A1", name="a1.txt")],
+        "A2": [dict(TEXT_FILE, id="F_A2", name="a2.txt")],
+        "B1": [dict(TEXT_FILE, id="F_B1", name="b1.txt")],
+        "B2": [dict(TEXT_FILE, id="F_B2", name="b2.txt")],
+        "C1": [dict(TEXT_FILE, id="F_C1", name="c1.txt")],
+        "C2": [dict(TEXT_FILE, id="F_C2", name="c2.txt")],
+    }
+
+    def run_warm_find(wave_limit):
+        monkeypatch.setattr("pydrive2.fs.spec._MAX_QUERY_TERMS", 2)
+        monkeypatch.setattr("pydrive2.fs.spec._WARM_WAVE_LIMIT", wave_limit)
+        drive, _ = mock_drive()
+        fs = filesystem(drive)
+
+        # Warm the full directory tree first.
+        _publish_folders(
+            fs._dirs, "root", [("a", "A"), ("b", "B"), ("c", "C")]
+        )
+        _publish_folders(fs._dirs, "A", [("a1", "A1"), ("a2", "A2")])
+        _publish_folders(fs._dirs, "B", [("b1", "B1"), ("b2", "B2")])
+        _publish_folders(fs._dirs, "C", [("c1", "C1"), ("c2", "C2")])
+
+        queries = []
+        listing_sizes = []
+        orig_listing = fs._dirs.listing
+
+        def track_listing(generation, parents, *, name=None):
+            listing_sizes.append(len(parents))
+            return orig_listing(generation, parents, name=name)
+
+        def fake_query(parents, names=(), *, fields=None, trashed=False):
+            queries.append(list(parents))
+            for parent in parents:
+                for item in tree.get(parent, ()):
+                    yield dict(item, parents=[parent])
+
+        monkeypatch.setattr(fs._dirs, "listing", track_listing)
+        monkeypatch.setattr(fs, "_query_children", fake_query)
+        result = fs.find("root", maxdepth=maxdepth, withdirs=True, detail=True)
+        return result, queries, listing_sizes
+
+    unbounded_result, unbounded_queries, unbounded_listings = run_warm_find(
+        1000
+    )
+    wave_result, wave_queries, wave_listings = run_warm_find(4)
+
+    assert wave_result == unbounded_result
+    assert len(wave_queries) == len(unbounded_queries)
+    assert all(size <= 4 for size in wave_listings)
+    assert len(unbounded_listings) == 1
+    if maxdepth is None:
+        assert len(wave_listings) > 1
+    if maxdepth == 2:
+        listed_ids = {p for batch in wave_queries for p in batch}
+        assert listed_ids == {"root", "A", "B", "C"}
+
+
+def test_warm_find_wave_mutation_localizes_invalidation(
+    mock_drive, monkeypatch
+):
+    monkeypatch.setattr("pydrive2.fs.spec._WARM_WAVE_LIMIT", 3)
+    drive, _ = mock_drive()
+    fs = filesystem(drive)
+
+    # Warm root -> A, B and A -> A1, A2; B -> B1, B2 (7 folders total).
+    # Wave 1 (limit 3): {root, A, B}
+    # Wave 2 (limit 3): {A1, A2, B1}
+    # Wave 3 (limit 3): {B2}
+    _publish_folders(fs._dirs, "root", [("a", "A"), ("b", "B")])
+    _publish_folders(fs._dirs, "A", [("a1", "A1"), ("a2", "A2")])
+    _publish_folders(fs._dirs, "B", [("b1", "B1"), ("b2", "B2")])
+
+    # Each wave discovers a new folder; a concurrent file_added hits A1
+    # during Wave 2, which must only invalidate Wave 2 — Wave 1 already
+    # published and Wave 3 (B2) still publishes cleanly.
+    tree = {
+        "root": [folder("a", "A"), folder("b", "B")],
+        "A": [
+            folder("a1", "A1"),
+            folder("a2", "A2"),
+            folder("a_new", "A_NEW"),
+        ],
+        "B": [folder("b1", "B1"), folder("b2", "B2")],
+        "A1": [folder("a1_new", "A1_NEW")],
+        "A2": [],
+        "B1": [],
+        "B2": [folder("b2_new", "B2_NEW")],
+        "A_NEW": [],
+        "A1_NEW": [],
+        "B2_NEW": [],
+    }
+    mutated = False
+
+    def fake_query(parents, names=(), *, fields=None, trashed=False):
+        nonlocal mutated
+        if "A1" in parents and not mutated:
+            mutated = True
+            fs._dirs.file_added("A1", "collide", parent_path="a/a1")
+        for parent in parents:
+            for item in tree.get(parent, ()):
+                yield dict(item, parents=[parent])
+
+    monkeypatch.setattr(fs, "_query_children", fake_query)
+    found = fs.find("root", withdirs=True)
+
+    assert mutated
+    assert "root/a/a_new" in found
+    assert "root/a/a1/a1_new" in found
+    assert "root/b/b2/b2_new" in found
+
+    # Wave 1's A_NEW and Wave 3's B2_NEW are cached; Wave 2's A1_NEW was not.
+    assert fs._dirs.contains("a/a_new", fs._dirs.generation)
+    assert fs._dirs.contains("b/b2/b2_new", fs._dirs.generation)
+    assert not fs._dirs.contains("a/a1/a1_new", fs._dirs.generation)
+
+
+def test_directory_cache_eviction_bounds_size_and_preserves_invariants():
+    # 1. Wide tree: evicts oldest leaves and respects LRU touch on reads.
+    cache = DirectoryCache("root", file_limit=100, folder_limit=3)
+    _publish_folders(cache, "root", [("a", "A"), ("b", "B"), ("c", "C")])
+    _assert_cache_invariants(cache)
+    assert "root" in cache._listed_parents
+
+    # Touch A via lookup so B becomes the oldest leaf.
+    assert cache.lookup(
+        ["root"], "a", cache.generation, folders_only=True
+    ) == ["A"]
+    _publish_folders(cache, "root", [("d", "D")], name="d")
+    _assert_cache_invariants(cache)
+    assert set(cache.parents) == {"A", "C", "D"}
+    assert "root" not in cache._listed_parents
+
+    # 2. Multi-subtree: evicts leaves before parents so descendants are never orphaned.
+    cache = DirectoryCache("root", file_limit=100, folder_limit=4)
+    _publish_folders(cache, "root", [("a", "A"), ("b", "B")])
+    _publish_folders(cache, "A", [("a1", "A1")])
+    _publish_folders(cache, "A1", [("a2", "A2")])
+    cache.known_files.add("A2", "a/a1/a2/note.txt", "F1", "text/plain")
+    _publish_folders(cache, "B", [("b1", "B1")])
+    _publish_folders(cache, "B1", [("b2", "B2")])
+    _assert_cache_invariants(cache)
+    assert len(cache.parents) == 4
+    # A2 and A1 were evicted bottom-up; B -> B1 -> B2 and A remain rooted.
+    assert set(cache.parents) == {"A", "B", "B1", "B2"}
+    assert cache.known_files.get(["A2"], "note.txt") is None
+    # Adding C evicts A (now a leaf), keeping B -> B1 -> B2 intact.
+    _publish_folders(cache, "root", [("c", "C")], name="c")
+    _assert_cache_invariants(cache)
+    assert set(cache.parents) == {"B", "B1", "B2", "C"}
+    # Moving a retained subtree still satisfies rooted invariants and keeps
+    # its descendants warm under the moved folder ID.
+    cache.moved(
+        cache.generation,
+        "B1",
+        "C",
+        "b/b1",
+        "c/b1",
+        unique_source=True,
+    )
+    _assert_cache_invariants(cache)
+    assert cache.parents["B1"].parent == "C"
+    assert cache.lookup(["B1"], "b2", cache.generation, folders_only=True) == [
+        "B2"
+    ]
+
+    # 3. Deep chain longer than folder_limit keeps a rooted prefix.
+    cache = DirectoryCache("root", file_limit=100, folder_limit=3)
+    _publish_folders(cache, "root", [("d1", "D1")])
+    _publish_folders(cache, "D1", [("d2", "D2")])
+    _publish_folders(cache, "D2", [("d3", "D3")])
+    _publish_folders(cache, "D3", [("d4", "D4")])
+    _assert_cache_invariants(cache)
+    assert set(cache.parents) == {"D1", "D2", "D3"}
+    assert "D3" not in cache._listed_parents
+
+    # 4. Evicting one of two duplicate siblings marks the edge incomplete.
+    cache = DirectoryCache("root", file_limit=100, folder_limit=3)
+    _publish_folders(cache, "root", [("dup", "D1"), ("dup", "D2")])
+    _publish_folders(cache, "D2", [("child", "CH")])
+    _publish_folders(cache, "root", [("other", "O")], name="other")
+    _assert_cache_invariants(cache)
+    # D1 was the oldest leaf and was evicted; D2 stays rooted for CH, while
+    # ("root", "dup") is marked incomplete so lookups recheck Drive.
+    assert "D1" not in cache.parents
+    assert {"D2", "CH", "O"} == set(cache.parents)
+    assert ("root", "dup") in cache.incomplete
+    assert (
+        cache.lookup(["root"], "dup", cache.generation, folders_only=True)
+        is None
+    )
+
+
+def test_filesystem_folder_cache_eviction_falls_back_to_drive(
+    mock_drive, monkeypatch
+):
+    monkeypatch.setattr("pydrive2.fs.spec._KNOWN_FOLDERS_LIMIT", 3)
+    drive, requests = mock_drive(
+        listing(*(folder(f"d{i}", f"D{i}") for i in range(5))),
+        listing(folder("d0", "D0")),
+    )
+    fs = filesystem(drive)
+    assert len(fs.ls("root", detail=False)) == 5
+    assert len(fs._dirs.parents) == 3
+    _assert_cache_invariants(fs._dirs)
+
+    # d0 was evicted, and root was dropped from _listed_parents, so checking
+    # root/d0 queries Drive instead of falsely returning False.
+    before = len(requests)
+    assert fs.exists("root/d0")
+    assert len(requests) == before + 1
+    assert len(fs._dirs.parents) == 3
+    _assert_cache_invariants(fs._dirs)

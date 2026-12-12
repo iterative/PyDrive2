@@ -2,7 +2,7 @@
 
 from collections import OrderedDict, defaultdict
 from contextlib import contextmanager
-from itertools import count
+from itertools import count, islice
 from threading import RLock
 from typing import NamedTuple
 
@@ -74,8 +74,9 @@ class DirectoryCache:
     when each listing started, including when an ID appears under a new name.
     """
 
-    def __init__(self, root: str, file_limit: int):
+    def __init__(self, root: str, file_limit: int, folder_limit: int = 50_000):
         self.root = root
+        self.folder_limit = folder_limit
         self.lock = RLock()
         self.known_files = KnownFiles(file_limit, self)
         self.generation = 0
@@ -87,11 +88,53 @@ class DirectoryCache:
         self._listed_parents: dict[str, int] = {}
         # Each child records its parent/name and the revision that placed it.
         self.parents: dict[str, FolderLocation] = {}
+        # Track cached child counts and LRU order of leaf folders for eviction.
+        self._child_counts: dict[str, int] = {}
+        self._leaves: OrderedDict[str, None] = OrderedDict()
         # A mutation can leave the set of matching folders uncertain.
         self.incomplete: set[tuple[str, str]] = set()
 
         # A file with this name matters only when selecting the final item ID.
         self.file_collisions: set[tuple[str, str]] = set()
+
+    def _touch(self, folder_ids):
+        for folder_id in folder_ids:
+            if folder_id in self._leaves:
+                self._leaves.move_to_end(folder_id)
+
+    def _adjust_child_count(
+        self, parent: str, delta: int, *, front: bool = False
+    ):
+        if not delta:
+            return
+        remaining = self._child_counts.get(parent, 0) + delta
+        if remaining > 0:
+            self._child_counts[parent] = remaining
+            self._leaves.pop(parent, None)
+        else:
+            self._child_counts.pop(parent, None)
+            if parent in self.parents:
+                self._leaves[parent] = None
+                if front:
+                    self._leaves.move_to_end(parent, last=False)
+
+    def _evict_excess(self) -> bool:
+        evicted = False
+        while len(self.parents) > self.folder_limit and self._leaves:
+            folder_id, _ = self._leaves.popitem(last=False)
+            old = self.parents.pop(folder_id)
+            self._unlink(old.parent, old.name, (folder_id,), front=True)
+            self._listed_parents.pop(old.parent, None)
+            if self.children.get(old.parent, {}).get(old.name):
+                self.incomplete.add((old.parent, old.name))
+            self.known_files.forget_children(folder_id)
+            self._listed_parents.pop(folder_id, None)
+            self._child_counts.pop(folder_id, None)
+            for name in self.children.pop(folder_id, ()):
+                self.incomplete.discard((folder_id, name))
+                self.file_collisions.discard((folder_id, name))
+            evicted = True
+        return evicted
 
     def _folders(self, parents, name, *, folders_only):
         result: list[str] = []
@@ -107,7 +150,10 @@ class DirectoryCache:
             ):
                 return None
             result.extend(ids)
-        return result or None
+        if not result:
+            return None
+        self._touch(result)
+        return result
 
     def lookup(self, parents, name, generation, *, folders_only):
         with self.lock:
@@ -135,11 +181,25 @@ class DirectoryCache:
     def contains(self, path, generation):
         return not self.prefix(path, generation, folders_only=True)[2]
 
-    def warm_parents(self, roots, maxdepth, generation):
+    def warm_parents(
+        self,
+        roots,
+        maxdepth,
+        generation,
+        limit: int | None = None,
+        *,
+        exclude=(),
+    ):
         """Include only parents whose contents can contribute to this walk."""
         with self.lock:
-            parents = dict.fromkeys(roots)
-            if generation != self.generation:
+            if limit is not None and limit <= 0:
+                return {}
+            parents = dict.fromkeys(
+                islice(roots, limit) if limit is not None else roots
+            )
+            if generation != self.generation or (
+                limit is not None and len(parents) >= limit
+            ):
                 return parents
             frontier = list(parents)
             depth = 1
@@ -148,8 +208,10 @@ class DirectoryCache:
                 for parent in frontier:
                     for ids in self.children.get(parent, {}).values():
                         for child in ids:
-                            if child not in parents:
+                            if child not in parents and child not in exclude:
                                 parents[child] = None
+                                if limit is not None and len(parents) >= limit:
+                                    return parents
                                 following.append(child)
                 frontier = following
                 depth += 1
@@ -164,16 +226,25 @@ class DirectoryCache:
         ids = names.pop(name, ())
         if not names:
             del self.children[parent]
+        if ids:
+            self._adjust_child_count(parent, -len(ids))
         return ids
 
-    def _unlink(self, parent, name, leaving):
+    def _unlink(self, parent, name, leaving, *, front: bool = False):
         ids = self.children[parent][name]
-        if len(ids) == len(leaving):
-            self._remove_name(parent, name)
+        remaining = tuple(i for i in ids if i not in leaving)
+        removed = len(ids) - len(remaining)
+        if not remaining:
+            self.incomplete.discard((parent, name))
+            self.file_collisions.discard((parent, name))
+            names = self.children[parent]
+            del names[name]
+            if not names:
+                del self.children[parent]
         else:
-            self.children[parent][name] = tuple(
-                i for i in ids if i not in leaving
-            )
+            self.children[parent][name] = remaining
+        if removed:
+            self._adjust_child_count(parent, -removed, front=front)
 
     def _drop_subtrees(self, roots):
         pending = list(roots)
@@ -182,6 +253,8 @@ class DirectoryCache:
             self.known_files.forget_children(parent)
             self.parents.pop(parent, None)
             self._listed_parents.pop(parent, None)
+            self._child_counts.pop(parent, None)
+            self._leaves.pop(parent, None)
             for name, ids in self.children.pop(parent, {}).items():
                 self.incomplete.discard((parent, name))
                 self.file_collisions.discard((parent, name))
@@ -223,6 +296,7 @@ class DirectoryCache:
                 # might contain a file even if its folder map lacks this name.
                 folder_revisions: set[int] = set()
                 missing_revisions: set[int | None] = set()
+                found_ids: list[str] = []
                 for parent in parents:
                     edge = (parent, name)
                     if edge in self.file_collisions or edge in self.incomplete:
@@ -231,18 +305,25 @@ class DirectoryCache:
                     if ids is None:
                         missing_revisions.add(self._listed_parents.get(parent))
                     else:
+                        found_ids.extend(ids)
                         folder_revisions.update(
                             self.parents[i].revision for i in ids
                         )
-                return (
+                if (
                     bool(folder_revisions)
                     and missing_revisions <= folder_revisions
-                )
-            return any(
-                (parent, name) not in self.incomplete
-                and self.children.get(parent, {}).get(name)
+                ):
+                    self._touch(found_ids)
+                    return True
+                return False
+            matched = [
+                folder_id
                 for parent in parents
-            )
+                if (parent, name) not in self.incomplete
+                for folder_id in self.children.get(parent, {}).get(name, ())
+            ]
+            self._touch(matched)
+            return bool(matched)
 
     def first_child_folder(self, parents, name):
         """Return the lowest known folder ID for this name across the parents."""
@@ -270,6 +351,8 @@ class DirectoryCache:
                 self.children.clear()
                 self._listed_parents.clear()
                 self.parents.clear()
+                self._child_counts.clear()
+                self._leaves.clear()
                 self.incomplete.clear()
                 self.file_collisions.clear()
                 return
@@ -346,9 +429,11 @@ class DirectoryCache:
             self._unlink(old.parent, old.name, (item_id,))
             names = self.children.setdefault(parent, {})
             names[name] = (*names.get(name, ()), item_id)
+            self._adjust_child_count(parent, 1)
             self.parents[item_id] = FolderLocation(
                 parent, name, next(self._revisions)
             )
+            self._touch((item_id,))
             self.incomplete.add((parent, name))
             self.known_files.move_unplaced(source, destination, unique_source)
             self._discard_empty_siblings(source)
@@ -430,14 +515,18 @@ class DirectoryCache:
                 retired.extend(self._remove_name(parent, name))
 
             for key, matches in names.items():
-                ids = tuple(matches)
-                before = previous.get(key)
+                ids = tuple(dict.fromkeys(matches))
+                before = previous.get(key, ())
                 if before and before != ids:
                     retired.extend(set(before).difference(ids))
                 self.children.setdefault(parent, {})[key] = ids
+                self._adjust_child_count(parent, len(ids) - len(before))
                 location = FolderLocation(parent, key, listing.revision)
                 for item_id in ids:
                     self.parents[item_id] = location
+                    if not self._child_counts.get(item_id):
+                        self._leaves[item_id] = None
+                        self._leaves.move_to_end(item_id)
                 edge = (parent, key)
                 self.incomplete.discard(edge)
                 if edge in listing.files:
@@ -445,12 +534,13 @@ class DirectoryCache:
                 else:
                     self.file_collisions.discard(edge)
         self._drop_subtrees(retired)
-        # Retired IDs have no reverse entry left to check against an older
-        # result. Only reads started before this observation need that barrier.
+        evicted = self._evict_excess()
+        # Retired or evicted IDs have no reverse entry left to check against an
+        # older result. Only reads started before this observation need that barrier.
         for older in self._pending:
             if older is listing:
                 break
-            if retired or older.overlaps(listing.folders, name):
+            if retired or evicted or older.overlaps(listing.folders, name):
                 older.generation = None
 
     def _rooted_moves(self, moves):
