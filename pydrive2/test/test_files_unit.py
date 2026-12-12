@@ -1,4 +1,5 @@
 import gc
+import inspect
 import io
 import json
 import pickle
@@ -9,17 +10,19 @@ from copy import copy, deepcopy
 from urllib.parse import urlsplit
 
 import pytest
-from googleapiclient.http import HttpMockSequence
+from googleapiclient.http import HttpMockSequence, MediaIoBaseUpload
 
 from pydrive2.apiattr import ApiAttribute, ApiResource
 from pydrive2.auth import GoogleAuth
 from pydrive2.drive import GoogleDrive
 from pydrive2.files import (
+    DEFAULT_CHUNK_SIZE,
     DEFAULT_FILE_FIELDS,
     ApiRequestError,
     FileNotDownloadableError,
     FileNotUploadedError,
     GoogleDriveFile,
+    MediaIoReadable,
 )
 from pydrive2.test.http_mock import error_response, query, response
 
@@ -737,6 +740,80 @@ def test_uploading_a_large_local_file_takes_two_requests(
     path = "/upload/drive/v3/files" + ("/file" if existing else "")
     assert urlsplit(start[0]).path == path
     assert body[:2] == ("https://example.test/session", "PUT")
+
+
+def test_resumable_upload_uses_8_mib_default_chunksize(
+    mock_drive, monkeypatch, tmp_path
+):
+    chunk_size = 8 * 1024 * 1024
+    assert DEFAULT_CHUNK_SIZE == chunk_size
+    assert chunk_size % (256 * 1024) == 0
+
+    uploads = []
+
+    def record_upload(*args, **kwargs):
+        media = MediaIoBaseUpload(*args, **kwargs)
+        uploads.append(media)
+        return media
+
+    monkeypatch.setattr("pydrive2.files.MediaIoBaseUpload", record_upload)
+
+    size = chunk_size + 512
+    source = tmp_path / "big"
+    source.write_bytes(b"a" * chunk_size + b"b" * 512)
+    drive, requests = mock_drive(
+        ({"status": "200", "location": "https://example.test/session"}, ""),
+        ({"status": "308", "range": f"bytes=0-{chunk_size - 1}"}, ""),
+        response({"id": "file"}),
+    )
+    file = drive.CreateFile()
+    file.SetContentFile(source)
+    file.Upload()
+
+    assert [(u.resumable(), u.chunksize()) for u in uploads] == [
+        (True, chunk_size)
+    ]
+    start, first_chunk, second_chunk = requests
+    assert start[1] == "POST"
+    assert (
+        first_chunk[3]["Content-Range"] == f"bytes 0-{chunk_size - 1}/{size}"
+    )
+    assert (
+        second_chunk[3]["Content-Range"]
+        == f"bytes {chunk_size}-{size - 1}/{size}"
+    )
+
+
+def test_download_readers_default_to_8_mib_chunksize(mock_drive, tmp_path):
+    chunk_size = 8 * 1024 * 1024
+    drive, _ = mock_drive(
+        ({"status": "200", "content-length": "4"}, b"data"),
+        ({"status": "200", "content-length": "4"}, b"data"),
+    )
+    file = drive.CreateFile({"id": "file"})
+    stream = file.GetContentIOBuffer()
+    assert stream.downloader._chunksize == chunk_size
+
+    request = drive.auth.service.files().get_media(fileId="file")
+    reader = MediaIoReadable(request, pre_buffer=False)
+    assert reader.downloader._chunksize == chunk_size
+
+    assert (
+        inspect.signature(GoogleDriveFile.GetContentFile)
+        .parameters["chunksize"]
+        .default
+        == chunk_size
+    )
+    assert (
+        inspect.signature(GoogleDriveFile.GetContentIOBuffer)
+        .parameters["chunksize"]
+        .default
+        == chunk_size
+    )
+
+    dest = tmp_path / "out"
+    file.GetContentFile(dest)
+    assert dest.read_bytes() == b"data"
 
 
 @pytest.mark.parametrize("fail_on_put", [False, True], ids=["session", "body"])

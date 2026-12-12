@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING
 import httplib2
 from googleapiclient import errors
 from googleapiclient.http import (
-    DEFAULT_CHUNK_SIZE,
     MediaIoBaseDownload,
     MediaIoBaseUpload,
 )
@@ -103,6 +102,9 @@ def _saved_copy(values):
 
 # One request must send its whole body within http_timeout, so keep it small.
 _SINGLE_REQUEST_UPLOAD_SIZE = 1024 * 1024
+# Google Drive requires resumable upload chunks to be multiples of 256 KiB.
+_DEFAULT_UPLOAD_CHUNK_SIZE = 8 * 1024 * 1024
+DEFAULT_CHUNK_SIZE = _DEFAULT_UPLOAD_CHUNK_SIZE
 # The Google client cannot put these in a one-request body as raw bytes.
 _RESUMABLE_ONLY_MAIN_TYPES = {"message", "multipart"}
 
@@ -660,7 +662,7 @@ class GoogleDriveFile(ApiResource):
         :type remove_bom: bool
         :param callback: passed two arguments: (total transferred, file size).
         :type param: callable
-        :param chunksize: chunksize in bytes (standard 100 MB(1024*1024*100))
+        :param chunksize: chunksize in bytes (default 8 MiB (8 * 1024 * 1024))
         :type chunksize: int
         :param acknowledge_abuse: Acknowledging the risk and download file
             identified as abusive.
@@ -908,7 +910,7 @@ class GoogleDriveFile(ApiResource):
         self._Upload(param, media_mime_type)
 
     @LoadAuth
-    def _Upload(self, param, media_mime_type, new_id=None):
+    def _Upload(self, param, media_mime_type, new_id=None, *, execute=None):
         # new_id is an ID from files.generateIds, for a create. Drive answers
         # 409 to a second create with it, so the request is safe to repeat.
         params = dict(param or {}, supportsAllDrives=True)
@@ -925,7 +927,10 @@ class GoogleDriveFile(ApiResource):
                 or "application/octet-stream"
             )
             media = MediaIoBaseUpload(
-                self.content, source_type, resumable=True
+                self.content,
+                source_type,
+                chunksize=_DEFAULT_UPLOAD_CHUNK_SIZE,
+                resumable=True,
             )
             if _fits_one_request(media.size(), source_type):
                 data = _read_from_start(self.content, media.size())
@@ -944,7 +949,10 @@ class GoogleDriveFile(ApiResource):
             if new_id is not None:
                 body["id"] = new_id
             request = files.create(body=body, **params)
-        metadata = self._Execute(request)
+        if execute is None:
+            metadata = self._Execute(request)
+        else:
+            metadata = execute(self._WrapRequest(request))
         if (
             "addParents" in params or "removeParents" in params
         ) and "parents" not in metadata:
