@@ -2585,21 +2585,37 @@ class GDriveFileSystem(AbstractFileSystem):
         if maxdepth is not None or not isinstance(recursive, bool):
             raise NotImplementedError("Max depth move is not supported")
 
-        path1 = posixpath.join(*self._split_mounted_path(path1)).rstrip("/")
-        path2 = posixpath.join(*self._split_mounted_path(path2)).rstrip("/")
+        path1 = self._canonical_path(path1)
+        path2 = self._canonical_path(path2)
+        _, source = self._split_mounted_path(path1)
         _, target = self._split_mounted_path(path2)
-        known_directory = (
-            self._dirs.has_directory(target, self.base)
-            if target
-            else self.exists(path2)
-        )
+        if not source:
+            self._refuse_drive_root(path1, fresh=True, action="move")
+        if path1 == path2:
+            if source and not self.exists(path1):
+                raise FileNotFoundError(
+                    errno.ENOENT, os.strerror(errno.ENOENT), path1
+                )
+            return
+        if path2.startswith(path1 + "/"):
+            raise OSError(
+                errno.EINVAL,
+                "Cannot move a folder into one of its descendants",
+                path2,
+            )
+        if not target:
+            if self.root not in _ROOT_ALIASES:
+                metadata = self._get_root_metadata(path2, fresh=True)
+                if metadata.get("mimeType") != FOLDER_MIME_TYPE:
+                    raise NotADirectoryError(
+                        errno.ENOTDIR, os.strerror(errno.ENOTDIR), path2
+                    )
+            known_directory = True
+        else:
+            known_directory = self._dirs.has_directory(target, self.base)
         if not known_directory:
             with self._moving_to(path2) as move:
-                match, observed = (
-                    self._lookup_replacement(target)
-                    if target
-                    else (_PathMatch([]), None)
-                )
+                match, observed = self._lookup_replacement(target)
                 if not match.folders:
                     self._move(path1, path2, move, match, observed)
                     return
@@ -2617,42 +2633,59 @@ class GDriveFileSystem(AbstractFileSystem):
         _, parent_path = self._split_mounted_path(dst_parent)
         match, generation = self._lookup_path(source)
         file1_id = _select_item_id(path1, match.ids)
+        is_folder = file1_id in match.folders
         if target_match is None:
             if source == destination:
                 return
-            target_match = _PathMatch([])
-            if file1_id not in match.folders:
-                target_match, observed = self._lookup_replacement(destination)
-                if target_match.folders:
-                    raise IsADirectoryError(
-                        errno.EISDIR, os.strerror(errno.EISDIR), dst_path
-                    )
+            target_match, observed = self._lookup_replacement(destination)
+        folder = min(target_match.folders, default=None)
         replaced = min(target_match.files, key=attrgetter("id"), default=None)
-        if replaced is not None:
-            if replaced.id == file1_id:
-                return
-            if file1_id in match.folders:
-                raise NotADirectoryError(dst_path)
-            _check_replaceable(dst_path, replaced.mime_type)
+        folder_wins = folder is not None and (
+            replaced is None or folder < replaced.id
+        )
+        if is_folder:
+            if replaced is not None and not folder_wins:
+                raise NotADirectoryError(
+                    errno.ENOTDIR, os.strerror(errno.ENOTDIR), dst_path
+                )
+            if folder is not None:
+                if folder == file1_id:
+                    return
+                raise FileExistsError(
+                    errno.EEXIST, os.strerror(errno.EEXIST), dst_path
+                )
+        else:
+            if folder_wins:
+                raise IsADirectoryError(
+                    errno.EISDIR, os.strerror(errno.EISDIR), dst_path
+                )
+            if replaced is not None:
+                if replaced.id == file1_id:
+                    return
+                _check_replaceable(dst_path, replaced.mime_type)
         file1 = self.client.CreateFile({"id": file1_id})
 
         destination_parent = None
         if src_parent != dst_parent:
             parent_match, _ = self._lookup_path(parent_path, folders_only=True)
             if parent_match.files and not parent_match.folders:
-                raise NotADirectoryError(dst_parent)
+                raise NotADirectoryError(
+                    errno.ENOTDIR, os.strerror(errno.ENOTDIR), dst_parent
+                )
             destination_parent = _select_item_id(
                 dst_parent, parent_match.folders
             )
             # The move needs the current parents and the root's real ID.
             # Read both here, where a failed read is repeated.
-            _gdrive_retry_repeatable(file1.FetchMetadata)(fields="parents")
+            with _translate_not_found(path1):
+                _gdrive_retry_repeatable(file1.FetchMetadata)(fields="parents")
             file1["parents"] = [self._canonical_id(destination_parent)]
         if src_name != dst_name:
             file1["name"] = dst_name
 
         # Drive accepts the same move or rename a second time.
-        _gdrive_retry_repeatable(file1.Upload)()
+        with _translate_not_found(path1):
+            _gdrive_retry_repeatable(file1.Upload)()
         if (
             file1_id in match.folders
             or file1.get("mimeType") == FOLDER_MIME_TYPE
@@ -3206,7 +3239,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 # Its remaining children and their ancestors stay in place.
                 continue
 
-    def _refuse_drive_root(self, path, *, fresh=False):
+    def _refuse_drive_root(self, path, *, fresh=False, action="remove"):
         """Raise for a Drive root, else return the metadata of a mount root."""
         root, base = self._split_mounted_path(path)
         if base:
@@ -3215,7 +3248,9 @@ class GDriveFileSystem(AbstractFileSystem):
             metadata = self._get_root_metadata(path, fresh=fresh)
             if metadata.get("driveId") != root:
                 return metadata
-        raise PermissionError(errno.EPERM, "Cannot remove a Drive root", path)
+        raise PermissionError(
+            errno.EPERM, f"Cannot {action} a Drive root", path
+        )
 
     def _check_removable_folder(self, item_id, path):
         capability = "canTrash" if self._trash_only else "canDelete"
