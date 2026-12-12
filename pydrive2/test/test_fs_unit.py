@@ -5126,6 +5126,137 @@ def test_readinto_releases_destination_on_download_error():
         assert str(error.value) == "download failed"
 
 
+def test_readline_and_iteration_across_chunks_and_boundaries():
+    yielded = 0
+
+    def chunks():
+        nonlocal yielded
+        for part in [
+            b"hel",
+            b"",
+            b"lo\n\nwo",
+            b"rld",
+            b"\n",
+            b"last-without-newline",
+        ]:
+            yielded += 1
+            yield part
+
+    stream = IterStream(chunks())
+    assert stream.readline() == b"hello\n"
+    # Stopping at the newline does not pull later chunks early.
+    assert yielded == 3
+    assert list(stream) == [b"\n", b"world\n", b"last-without-newline"]
+    assert stream.readline() == b""
+
+
+def test_readline_size_limit_and_none():
+    pulled = 0
+
+    def chunks():
+        nonlocal pulled
+        for part in [b"ab", b"cd\nef\ngh", b"ij"]:
+            pulled += 1
+            yield part
+
+    stream = IterStream(chunks())
+    assert stream.readline(0) == b""
+    assert pulled == 0
+    assert stream.readline(3) == b"abc"
+    assert pulled == 2
+    assert stream.readline(1) == b"d"
+    assert stream.readline(5) == b"\n"
+    assert stream.readline(3) == b"ef\n"
+    assert stream.readline(None) == b"ghij"
+    assert stream.readline(-5) == b""
+
+    stream.close()
+    with pytest.raises(ValueError, match="closed"):
+        stream.readline()
+    with pytest.raises(ValueError, match="closed"):
+        stream.readline(0)
+
+
+def test_readline_preserves_buffer_if_next_chunk_fails():
+    first = bytearray(b"ab")
+    last = bytearray(b"cd")
+
+    def chunks():
+        yield memoryview(first)
+        yield memoryview(last)
+        raise OSError("download failed")
+
+    with IterStream(chunks()) as stream:
+        with pytest.raises(OSError) as error:
+            stream.readline()
+        # The caller can reuse both source buffers while the traceback is alive.
+        first.clear()
+        last.clear()
+        assert str(error.value) == "download failed"
+        assert stream.read1() == b"abcd"
+
+
+def test_read_and_read1_accept_none():
+    stream = IterStream(iter([b"abc", b"def", b"ghi"]))
+    assert stream.read1(None) == b"abc"
+    assert stream.read(None) == b"defghi"
+    assert stream.read(None) == b""
+    assert stream.read1(None) == b""
+
+    stream.close()
+    with pytest.raises(ValueError, match="closed"):
+        stream.read(None)
+    with pytest.raises(ValueError, match="closed"):
+        stream.read1(None)
+
+
+def test_peek_defaults_and_non_positive_sizes():
+    pulled = 0
+
+    def chunks():
+        nonlocal pulled
+        for part in [b"abc", b"def"]:
+            pulled += 1
+            yield part
+
+    stream = IterStream(chunks())
+    assert stream.peek() == b"abc"
+    assert pulled == 1
+    assert stream.peek(-1) == b"abc"
+    assert stream.read1(1) == b"a"
+    assert stream.peek() == b"bc"
+    assert stream.peek(0) == b"bc"
+    assert stream.peek(-1) == b"bc"
+    assert stream.peek(-10) == b"bc"
+    assert pulled == 1
+    assert stream.read() == b"bcdef"
+    assert stream.peek() == b""
+    assert stream.peek(-1) == b""
+
+
+def test_close_marks_stream_closed_when_on_close_fails():
+    calls = 0
+
+    def fail_close():
+        nonlocal calls
+        calls += 1
+        raise OSError("close failed")
+
+    stream = IterStream(iter([b"abcdef"]), on_close=fail_close)
+    assert stream.read1(2) == b"ab"
+    assert bytes(stream.leftover) == b"cdef"
+    with pytest.raises(OSError, match="close failed"):
+        stream.close()
+    assert stream.closed
+    assert bytes(stream.leftover) == b""
+    assert calls == 1
+    # A second close (as during GC) does not invoke on_close again.
+    stream.close()
+    assert calls == 1
+    with pytest.raises(ValueError, match="closed"):
+        stream.read()
+
+
 def test_read_after_open_with_a_block_size_returns_one_block_of_one_response(
     mock_drive,
 ):
