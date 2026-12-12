@@ -228,6 +228,8 @@ class _FileMetadataPages(ApiResourceList):
         params = dict(
             self, supportsAllDrives=True, includeItemsFromAllDrives=True
         )
+        if params.get("pageSize") is None:
+            params["pageSize"] = 1000
         fields = params.get("fields") or f"files({DEFAULT_FILE_FIELDS})"
         # Keep the cursor even when the caller selects only file fields.
         params["fields"] = _ensure_field(fields, "nextPageToken")
@@ -1116,7 +1118,9 @@ class GoogleDriveFile(ApiResource):
     @LoadAuth
     def GetRevisions(self):
         """Return all revisions visible to the authenticated user."""
-        return self._ListChildren(self.auth.service.revisions(), "revisions")
+        return self._ListChildren(
+            self.auth.service.revisions(), "revisions", pageSize=1000
+        )
 
     def _ListChildren(self, resource, key, **params):
         params.update(fileId=self._FileId(), fields=f"nextPageToken,{key}(*)")
