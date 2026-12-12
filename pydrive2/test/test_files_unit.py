@@ -426,21 +426,37 @@ def test_id_only_workspace_update_discards_source_bytes(mock_drive):
     assert query(requests[0])["fields"] == ["mimeType,id"]
 
 
-def test_insert_permission_respects_projection_and_refreshes_cache(mock_drive):
+@pytest.mark.parametrize(
+    "param, expected_fields",
+    [
+        (None, "*"),
+        ({"fields": ""}, "*"),
+        ({"fields": "id,role"}, "id,role"),
+    ],
+    ids=["default", "empty", "custom"],
+)
+def test_insert_permission_respects_projection_and_refreshes_cache(
+    mock_drive, param, expected_fields
+):
     permission = {
         "role": "reader",
         "type": "user",
         "emailAddress": "reader@example.test",
     }
+    created = (
+        {"id": "reader", "role": "reader"}
+        if expected_fields == "id,role"
+        else dict(permission, id="reader")
+    )
     saved = dict(permission, id="reader")
     drive, requests = mock_drive(
-        response(saved), response({"permissions": [saved]})
+        response(created), response({"permissions": [saved]})
     )
     file = drive.CreateFile({"id": "file"})
-    assert file.InsertPermission(permission) == saved
+    assert file.InsertPermission(permission, param=param) == created
     assert file["permissions"] == [saved]
     create, refresh = requests
-    assert query(create)["fields"] == ["*"]
+    assert query(create)["fields"] == [expected_fields]
     assert json.loads(create[2]) == permission
     assert refresh[1] == "GET"
 
