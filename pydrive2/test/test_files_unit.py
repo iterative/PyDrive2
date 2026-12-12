@@ -968,7 +968,10 @@ def test_refused_export_uses_the_source_type_from_drive(
         assert "GetContentString" not in str(error.value)
 
 
-@pytest.mark.parametrize("reason", ["cannotExportFile", "fileNotExportable"])
+@pytest.mark.parametrize(
+    "reason",
+    ["cannotExportFile", "exportSizeLimitExceeded", "fileNotExportable"],
+)
 @pytest.mark.parametrize("known", [True, False])
 def test_refused_workspace_export_preserves_reason(mock_drive, reason, known):
     mime = {"mimeType": "application/vnd.google-apps.document"}
@@ -987,7 +990,38 @@ def test_refused_workspace_export_preserves_reason(mock_drive, reason, known):
     with pytest.raises(FileNotDownloadableError) as exc:
         file.GetContentIOBuffer()
     assert exc.value.__cause__.GetField("reason") == reason
+    assert "Drive cannot export this file as" not in str(exc.value)
     assert len(requests) == len(replies)
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        read_disk,
+        read_stream,
+        read_string,
+        lambda file, _tmp_path: file.FetchContent(),
+    ],
+    ids=["file", "buffer", "string", "fetch"],
+)
+def test_export_size_limit_exceeded_raises_file_not_downloadable(
+    mock_drive, tmp_path, read
+):
+    drive, requests = mock_drive(
+        error_response(403, "exportSizeLimitExceeded")
+    )
+    file = drive.CreateFile(
+        {
+            "id": "doc",
+            "mimeType": "application/vnd.google-apps.document",
+        }
+    )
+    with pytest.raises(FileNotDownloadableError) as exc:
+        read(file, tmp_path)
+    assert exc.value.__cause__.GetField("reason") == "exportSizeLimitExceeded"
+    assert "Drive cannot export this file as" not in str(exc.value)
+    assert not (tmp_path / "document").exists()
+    assert len(requests) == 1
 
 
 @pytest.mark.parametrize("kind", ["folder", "shortcut"])

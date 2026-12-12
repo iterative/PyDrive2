@@ -95,10 +95,7 @@ _LIST_ALL_SCOPES = {
     for suffix in ("", ".readonly", ".metadata", ".metadata.readonly")
 }
 _APP_DATA_SCOPES = {_DRIVE_SCOPE + ".appdata", _DRIVE_SCOPE + ".appfolder"}
-_EXPORT_REFUSALS = _EXPORT_FORMAT_REFUSALS | {
-    "cannotDownloadFile",
-    "exportSizeLimitExceeded",
-}
+_EXPORT_REFUSALS = _EXPORT_FORMAT_REFUSALS | {"cannotDownloadFile"}
 # rclone's default --drive-export-formats: the extension and export type.
 _EXPORT_FORMATS = {
     "application/vnd.google-apps.document": (
