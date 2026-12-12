@@ -533,7 +533,7 @@ class GoogleAuth(ApiAttributeMixin):
     def LoadCredentials(self, backend=None):
         """Load user credentials, setting credentials to None if the cache is empty.
 
-        :param backend: target backend to save credential to.
+        :param backend: target backend to load credential from.
         :type backend: str.
         :raises: InvalidConfigError
         """
@@ -667,7 +667,7 @@ class GoogleAuth(ApiAttributeMixin):
                 "token_uri": info["token_uri"],
                 "redirect_uri": redirect_uris[0],
             }
-        except (OSError, KeyError, IndexError, TypeError, ValueError) as exc:
+        except (OSError, KeyError, TypeError, ValueError) as exc:
             if isinstance(exc, OSError):
                 reason = exc.strerror or str(exc)
             elif isinstance(exc, KeyError):
@@ -888,7 +888,7 @@ class GoogleAuth(ApiAttributeMixin):
         """Create and authorize an httplib2.Http object. Necessary for
         thread-safety.
         :return: The http object to be used in each call.
-        :rtype: httplib2.Http
+        :rtype: AuthorizedHttp
         """
         return _AuthorizedHttp(self.credentials, http=self._build_http())
 

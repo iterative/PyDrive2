@@ -919,7 +919,7 @@ def _gdrive_retry(
                     drive_retries -= 1
                 else:
                     raise
-                logger.debug(f"Retrying GDrive API call, error: {exc}.")
+                logger.debug("Retrying GDrive API call, error: %s.", exc)
                 time.sleep(min(0.5 * 1.618**retries, 20))
                 retries += 1
 
@@ -1169,7 +1169,7 @@ class GDriveFileSystem(AbstractFileSystem):
             and token refreshes when the filesystem signs in itself. None
             waits without a limit. A google_auth passed in keeps its own.
         :type http_timeout: float | None.
-        :raises: GDriveAuthError
+        :raises: GDriveAuthError, ValueError
         """
         super().__init__(**kwargs)
         self.path = path
@@ -1774,8 +1774,8 @@ class GDriveFileSystem(AbstractFileSystem):
             return True
 
     def info(self, path):
-        bucket, base = self._split_mounted_path(path)
-        if not base and bucket not in _ROOT_ALIASES:
+        root, base = self._split_mounted_path(path)
+        if not base and root not in _ROOT_ALIASES:
             gdrive_file = self._get_root_metadata(
                 path,
                 fresh=True,
@@ -1786,38 +1786,35 @@ class GDriveFileSystem(AbstractFileSystem):
             with _translate_not_found(path):
                 match, _ = self._lookup_path(base)
             item_id = _select_item_id(path, match.ids)
-            name = posixpath.join(bucket, base).rstrip("/")
+            name = posixpath.join(root, base).rstrip("/")
             if item_id in match.folders:
                 return _directory_entry(name + "/")
             item = next(item for item in match.files if item.id == item_id)
             return item.entry(name)
         else:
             with _translate_not_found(path):
-                item_id = self._get_item_id(path)
-                gdrive_file = self.client.CreateFile({"id": item_id})
+                gdrive_file = self.client.CreateFile({"id": root})
                 _gdrive_retry_repeatable(gdrive_file.FetchMetadata)(
                     fields=_INFO_FIELDS
                 )
 
-        return _file_entry(
-            posixpath.join(bucket, base).rstrip("/"), gdrive_file
-        )
+        return _file_entry(posixpath.join(root, base).rstrip("/"), gdrive_file)
 
     def ls(self, path, detail=False):
-        bucket, base = self._split_mounted_path(path)
+        root, base = self._split_mounted_path(path)
 
-        root_path = posixpath.join(bucket, base)
-        if not base and bucket not in _ROOT_ALIASES:
+        root_path = posixpath.join(root, base)
+        if not base and root not in _ROOT_ALIASES:
             cached = self._root_metadata
             if not cached or cached.get("mimeType") != FOLDER_MIME_TYPE:
-                root = self._get_root_metadata(
+                metadata = self._get_root_metadata(
                     path,
                     fresh=True,
                     fields=f"driveId,trashed,{_INFO_FIELDS}",
                     missing_error=PermissionError,
                 )
-                if root["mimeType"] != FOLDER_MIME_TYPE:
-                    return [_file_entry(bucket, root, detail)]
+                if metadata["mimeType"] != FOLDER_MIME_TYPE:
+                    return [_file_entry(root, metadata, detail)]
 
         match, generation = self._lookup_path(base, folders_only=True)
         if not match.folders and match.files:
@@ -2050,7 +2047,7 @@ class GDriveFileSystem(AbstractFileSystem):
                         None, dict(metadata, id=root, name=root)
                     )
                     match = _PathMatch([], [item])
-        file = min(match.files, key=lambda item: item.id, default=None)
+        file = min(match.files, key=attrgetter("id"), default=None)
         if not match.folders:
             if file is None:
                 return {} if detail else []
@@ -2265,7 +2262,7 @@ class GDriveFileSystem(AbstractFileSystem):
         if isinstance(lpath, str):
             check_contained(lpath, lpaths)
         callback.set_size(len(lpaths))
-        for dst, src in callback.wrap(zip(lpaths, rpaths)):
+        for dst, src in callback.wrap(zip(lpaths, rpaths, strict=True)):
             with (
                 callback.branched(src, dst) as child,
                 self._using_listed_item(
@@ -2313,7 +2310,7 @@ class GDriveFileSystem(AbstractFileSystem):
         paths2 = self._transfer_destinations(
             path1, paths1, path2, dest_is_dir=dest_is_dir
         )
-        for p1, p2 in zip(paths1, paths2):
+        for p1, p2 in zip(paths1, paths2, strict=True):
             try:
                 with self._using_listed_item(p1, listed.lookup(p1)):
                     self.cp_file(p1, p2, **kwargs)

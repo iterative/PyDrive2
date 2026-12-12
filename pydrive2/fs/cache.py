@@ -458,14 +458,15 @@ class DirectoryCache:
         rooted = {self.root}
         for folder in moves:
             path = set()
-            while folder not in rooted:
-                if folder in path:
+            current = folder
+            while current not in rooted:
+                if current in path:
                     return False
-                path.add(folder)
-                if folder in moves:
-                    folder = moves[folder]
-                elif location := self.parents.get(folder):
-                    folder = location.parent
+                path.add(current)
+                if current in moves:
+                    current = moves[current]
+                elif location := self.parents.get(current):
+                    current = location.parent
                 else:
                     return False
             rooted.update(path)
@@ -685,12 +686,12 @@ class KnownFiles:
                 self._forget(key)
             if aliases_of is not None:
                 # An externally renamed file may still be cached under an old name.
-                for key in [
+                for alias_key in [
                     k
-                    for k, (file_id, _, _) in self._files.items()
-                    if file_id == aliases_of
+                    for k, entry in self._files.items()
+                    if entry.id == aliases_of
                 ]:
-                    self._forget(key)
+                    self._forget(alias_key)
             self.revision += 1
             self._last_removal = self.revision
             return self.removal_state if current else None
