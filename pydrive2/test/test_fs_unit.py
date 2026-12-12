@@ -8050,20 +8050,143 @@ def test_get_explicit_descendant_under_colliding_file_skips_cleanly(
     )
 
 
+def _patch_windows_not_a_directory(monkeypatch):
+    real_lstat = os.lstat
+    real_stat = os.stat
+
+    def windows_lstat(path, *args, **kwargs):
+        try:
+            return real_lstat(path, *args, **kwargs)
+        except NotADirectoryError:
+            raise FileNotFoundError(
+                errno.ENOENT, os.strerror(errno.ENOENT), path
+            ) from None
+
+    def windows_stat(path, *args, **kwargs):
+        try:
+            return real_stat(path, *args, **kwargs)
+        except NotADirectoryError:
+            raise FileNotFoundError(
+                errno.ENOENT, os.strerror(errno.ENOENT), path
+            ) from None
+
+    monkeypatch.setattr(os, "lstat", windows_lstat)
+    monkeypatch.setattr(os, "stat", windows_stat)
+
+
 def test_get_keeps_not_a_directory_error_for_preexisting_local_file(
     mock_drive, tmp_path
 ):
     existing = tmp_path / "blocker"
     existing.write_bytes(b"preexisting")
-    drive, _ = mock_drive(
+    drive, requests = mock_drive(
         listing(NOTE),
         DOWNLOAD,
         listing(folder("dir", "D")),
         listing(dict(TEXT_FILE, id="C", name="child.txt")),
     )
-    with pytest.raises((NotADirectoryError, FileExistsError)):
+    with pytest.raises(NotADirectoryError):
         filesystem(drive).get(
             ["root/note", "root/dir/child.txt"],
             [str(tmp_path / "note"), str(existing / "child.txt")],
         )
+    assert len(requests) == 4
     assert existing.read_bytes() == b"preexisting"
+
+
+@pytest.mark.parametrize("relative", ["child.txt", "sub/child.txt"])
+def test_get_raises_not_a_directory_before_download_when_lstat_reports_missing(
+    mock_drive, tmp_path, monkeypatch, relative
+):
+    _patch_windows_not_a_directory(monkeypatch)
+    existing = tmp_path / "blocker"
+    existing.write_bytes(b"preexisting")
+    drive, requests = mock_drive(
+        listing(NOTE),
+        DOWNLOAD,
+        listing(folder("dir", "D")),
+        listing(dict(TEXT_FILE, id="C", name="child.txt")),
+    )
+    with pytest.raises(NotADirectoryError):
+        filesystem(drive).get(
+            ["root/note", "root/dir/child.txt"],
+            [str(tmp_path / "note"), str(existing / relative)],
+        )
+    assert len(requests) == 4
+    assert existing.read_bytes() == b"preexisting"
+
+    direct_drive, direct_requests = mock_drive(listing(NOTE))
+    with pytest.raises(NotADirectoryError):
+        filesystem(direct_drive).get_file(
+            "root/note", str(existing / relative)
+        )
+    assert len(direct_requests) == 1
+
+
+def test_get_allows_nested_missing_parent_when_lstat_reports_missing(
+    mock_drive, tmp_path, monkeypatch
+):
+    _patch_windows_not_a_directory(monkeypatch)
+    nested = tmp_path / "newdir" / "sub" / "note.txt"
+    drive, _ = mock_drive(listing(NOTE), DOWNLOAD)
+    filesystem(drive).get_file("root/note", str(nested))
+    assert nested.read_bytes() == DOWNLOAD[1]
+
+
+def test_get_validates_symlink_ancestors_before_download(
+    mock_drive, tmp_path, monkeypatch
+):
+    _patch_windows_not_a_directory(monkeypatch)
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    link_dir = tmp_path / "link_dir"
+    try:
+        link_dir.symlink_to(real_dir, target_is_directory=True)
+    except OSError as error:
+        pytest.skip(f"symlinks unavailable: {error}")
+
+    drive, _ = mock_drive(listing(NOTE), DOWNLOAD)
+    filesystem(drive).get_file(
+        "root/note", str(link_dir / "nested" / "note.txt")
+    )
+    assert (real_dir / "nested" / "note.txt").read_bytes() == DOWNLOAD[1]
+
+    blocker = tmp_path / "blocker"
+    blocker.write_bytes(b"preexisting")
+    link_file = tmp_path / "link_file"
+    link_file.symlink_to(blocker)
+    drive, requests = mock_drive(listing(NOTE))
+    with pytest.raises(NotADirectoryError):
+        filesystem(drive).get_file("root/note", str(link_file / "child.txt"))
+    assert len(requests) == 1
+    assert blocker.read_bytes() == b"preexisting"
+
+
+def test_get_skips_case_insensitive_descendant_when_lstat_reports_missing(
+    mock_drive, tmp_path, caplog, monkeypatch
+):
+    _patch_windows_not_a_directory(monkeypatch)
+    _patch_case_insensitive_lstat(monkeypatch)
+    report = dict(GOOGLE_DOC, name="Report")
+    colliding = folder("report.docx", "D")
+    child = dict(TEXT_FILE, id="C", name="child.txt")
+    drive, requests = mock_drive(
+        listing(report),
+        ({"status": "200"}, b"PK"),
+        listing(colliding),
+        listing(child),
+    )
+    out = tmp_path / "out"
+    child_dest = out / "report.docx" / "child.txt"
+    filesystem(drive).get(
+        ["root/Report", "root/report.docx/child.txt"],
+        [str(out / "Report"), str(child_dest)],
+    )
+
+    assert (out / "Report.docx").read_bytes() == b"PK"
+    assert len(requests) == 4
+    (warning,) = caplog.messages
+    assert warning.replace("\\", "/") == (
+        "Skipping root/report.docx/child.txt: "
+        f"another item was saved as {child_dest.as_posix()}"
+    )

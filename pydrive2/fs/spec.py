@@ -958,6 +958,34 @@ def _destination_mode(path):
     return mode
 
 
+def _check_parent_directory(parent, destination):
+    """Fail before downloading when an existing ancestor is not a directory."""
+    candidate = parent
+    while True:
+        try:
+            mode = os.stat(candidate).st_mode
+        except FileNotFoundError:
+            try:
+                os.lstat(candidate)
+            except FileNotFoundError:
+                upper = os.path.dirname(candidate)
+                if upper == candidate:
+                    return
+                candidate = upper
+                continue
+            except NotADirectoryError:
+                mode = 0
+            else:
+                mode = 0
+        except NotADirectoryError:
+            mode = 0
+        if not stat.S_ISDIR(mode):
+            raise NotADirectoryError(
+                errno.ENOTDIR, os.strerror(errno.ENOTDIR), destination
+            ) from None
+        return
+
+
 def _download_path(destination):
     path = os.fsdecode(destination)
     if not path:
@@ -967,7 +995,8 @@ def _download_path(destination):
         raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)
     parent = os.path.realpath(parent or ".")
     destination = os.path.join(parent, name)
-    _destination_mode(destination)
+    if _destination_mode(destination) is None:
+        _check_parent_directory(parent, destination)
     return destination
 
 
@@ -2815,7 +2844,12 @@ class GDriveFileSystem(AbstractFileSystem):
             try:
                 existing = os.lstat(lpath)
             except FileNotFoundError:
-                collision = cls._has_written_file_ancestor(local_key, call)
+                collision = cls._has_written_file_ancestor(
+                    local_key, call
+                ) or (
+                    len(call.written) > len(call.written_dirs)
+                    and cls._colliding_ancestor(lpath, call)
+                )
             except NotADirectoryError:
                 collision = cls._colliding_ancestor(lpath, call)
             else:
