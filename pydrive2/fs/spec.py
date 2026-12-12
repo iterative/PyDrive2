@@ -1756,15 +1756,17 @@ class GDriveFileSystem(AbstractFileSystem):
         if not leaf.folders or (not exist_ok and not created):
             raise FileExistsError(path)
 
-    def exists(self, path):
+    def exists(self, path, refresh=False, **kwargs):
         root, base = self._split_mounted_path(path)
+        if refresh:
+            self.invalidate_cache(path)
         if base and self._dirs.has_directory(
             base, self.base, folders_only=False
         ):
             return True
         try:
             if not base and root not in _ROOT_ALIASES:
-                self.info(path)
+                self.info(path, **kwargs)
             else:
                 with _translate_not_found(path):
                     self._get_item_id(path)
@@ -1773,8 +1775,10 @@ class GDriveFileSystem(AbstractFileSystem):
         else:
             return True
 
-    def info(self, path):
+    def info(self, path, refresh=False, **kwargs):
         bucket, base = self._split_mounted_path(path)
+        if refresh:
+            self.invalidate_cache(path)
         if not base and bucket not in _ROOT_ALIASES:
             gdrive_file = self._get_root_metadata(
                 path,
@@ -1803,8 +1807,10 @@ class GDriveFileSystem(AbstractFileSystem):
             posixpath.join(bucket, base).rstrip("/"), gdrive_file
         )
 
-    def ls(self, path, detail=False):
+    def ls(self, path, detail=False, refresh=False, **kwargs):
         bucket, base = self._split_mounted_path(path)
+        if refresh:
+            self.invalidate_cache(path)
 
         root_path = posixpath.join(bucket, base)
         if not base and bucket not in _ROOT_ALIASES:

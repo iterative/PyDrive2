@@ -32,6 +32,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from fsspec.callbacks import Callback
+from fsspec.implementations.dirfs import DirFileSystem
 from fsspec.spec import AbstractFileSystem
 from google.auth.exceptions import RefreshError as GoogleRefreshError
 from google.auth.exceptions import TransportError
@@ -7866,3 +7867,140 @@ def test_rm_refreshes_a_glob_expanded_mount_before_deleting_children(
     with pytest.raises(FileNotFoundError):
         fs.rm("D/**", recursive=recursive, maxdepth=1 if recursive else None)
     assert all(method == "GET" for _, method, *_ in requests)
+
+
+def test_exists_and_info_refresh_invalidates_cached_child(mock_drive):
+    replaced = {
+        "id": "F",
+        "name": "dir",
+        "mimeType": "text/plain",
+        "size": "4",
+    }
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        listing(folder("keep", "K")),
+        listing(replaced),
+        listing(),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/dir")
+    assert fs.exists("root/keep")
+    before = len(requests)
+    assert fs.exists("root/dir")
+    assert fs.info("root/dir")["type"] == "directory"
+    assert len(requests) == before
+
+    refreshed = fs.info("root/dir", refresh=True)
+    assert refreshed["type"] == "file"
+    assert refreshed["size"] == 4
+    assert not fs.exists("root/dir", refresh=True)
+    assert len(requests) == before + 2
+    # Refreshing a child leaves its sibling cached.
+    after = len(requests)
+    assert fs.exists("root/keep")
+    assert len(requests) == after
+
+
+def test_ls_refresh_rechecks_cached_directory_and_mount_root(mock_drive):
+    old_file = {"id": "O", "name": "old.txt", "mimeType": "text/plain"}
+    new_file = {"id": "N", "name": "new.txt", "mimeType": "text/plain"}
+    drive, requests = mock_drive(
+        listing(folder("dir", "D1")),
+        listing(old_file),
+        listing(folder("dir", "D2")),
+        listing(new_file),
+    )
+    fs = filesystem(drive)
+    assert fs.ls("root/dir") == ["root/dir/old.txt"]
+    before = len(requests)
+    assert fs.ls("root/dir", refresh=True) == ["root/dir/new.txt"]
+    assert len(requests) == before + 2
+    assert "'D2' in parents" in query(requests[-1])["q"][0]
+
+    # Refreshing a folder-ID mount root clears both root metadata and children.
+    mount_drive, mount_requests = mock_drive(
+        response({"driveId": "old-drive", "mimeType": FOLDER_MIME_TYPE}),
+        listing(folder("sub", "S")),
+        response({"driveId": "new-drive", "mimeType": FOLDER_MIME_TYPE}),
+        listing(new_file),
+        response({"trashed": True, "mimeType": FOLDER_MIME_TYPE}),
+    )
+    mount_fs = filesystem(mount_drive, "FolderID")
+    assert mount_fs.ls("FolderID") == ["FolderID/sub/"]
+    assert mount_fs.ls("FolderID", refresh=True) == ["FolderID/new.txt"]
+    assert query(mount_requests[-1])["driveId"] == ["new-drive"]
+    assert not mount_fs.exists("FolderID", refresh=True)
+
+
+def test_walk_accepts_refresh_kwarg(mock_drive):
+    top = {"id": "T", "name": "top.txt", "mimeType": "text/plain"}
+    leaf = {"id": "L", "name": "leaf.txt", "mimeType": "text/plain"}
+    drive, requests = mock_drive(
+        listing(folder("sub", "S1")),
+        listing(folder("sub", "S2"), top),
+        listing(folder("sub", "S2")),
+        listing(leaf),
+    )
+    fs = filesystem(drive)
+    assert fs.ls("root") == ["root/sub/"]
+    walked = list(fs.walk("root", refresh=True))
+    assert walked == [
+        ("root", ["sub"], ["top.txt"]),
+        ("root/sub", [], ["leaf.txt"]),
+    ]
+    assert "'S2' in parents" in query(requests[-1])["q"][0]
+
+
+def test_fsspec_extra_kwargs_accepted_by_exists_info_ls_glob_and_dirfs(
+    mock_drive,
+):
+    drive, _ = mock_drive(
+        listing(NOTE),
+        listing(NOTE),
+        listing(NOTE),
+        listing(NOTE),
+        listing(NOTE),
+        listing(NOTE),
+        listing(folder("sub", "S")),
+        listing(NOTE),
+        listing(NOTE),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/note", custom=1)
+    assert fs.info("root/note", custom=1)["type"] == "file"
+    assert fs.ls("root", custom=1) == ["root/note"]
+    assert fs.glob("root/note", custom=1) == ["root/note"]
+    detailed = fs.glob("root/note", detail=True, custom=1)
+    assert detailed["root/note"]["type"] == "file"
+
+    dirfs = DirFileSystem(path="root/sub", fs=fs)
+    assert dirfs.ls("", detail=False, refresh=True, custom=1) == ["note"]
+    assert dirfs.info("note", refresh=True, custom=1)["type"] == "file"
+
+
+def test_exists_forwards_extra_kwargs_to_mount_root_info_and_rejects_outside(
+    mock_drive,
+):
+    seen = []
+
+    class CustomFS(GDriveFileSystem):
+        def info(self, path, refresh=False, **kwargs):
+            seen.append((path, refresh, kwargs))
+            return super().info(path, refresh=refresh, **kwargs)
+
+    drive, requests = mock_drive(
+        response({"mimeType": FOLDER_MIME_TYPE}),
+        listing(folder("dir", "D")),
+        response({"mimeType": FOLDER_MIME_TYPE}),
+    )
+    fs = CustomFS("FolderID", google_auth=drive.auth, skip_instance_cache=True)
+    assert fs.exists("FolderID/dir")
+    with pytest.raises(ValueError, match="outside Drive root"):
+        fs.exists("", refresh=True)
+    # Invalidating an out-of-mount path must not evict cached entries.
+    before = len(requests)
+    assert fs.exists("FolderID/dir")
+    assert len(requests) == before
+
+    assert fs.exists("FolderID", refresh=True, custom=1)
+    assert seen == [("FolderID", False, {"custom": 1})]
