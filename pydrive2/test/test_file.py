@@ -789,8 +789,11 @@ def test_revisions_match_the_two_uploaded_versions(new_file):
     assert "revisions" not in file
     revisions = pydrive_retry(file.GetRevisions)
     assert file["revisions"] == revisions
-    assert len(revisions) == len(versions) == 2
-    assert {rev["id"]: rev["md5Checksum"] for rev in revisions} == versions
+    # Drive can commit an upload before a lost response triggers a retry.
+    # Check both acknowledged revisions without assuming they are the only two.
+    checksums = {rev["id"]: rev["md5Checksum"] for rev in revisions}
+    assert len(versions) == 2
+    assert versions.items() <= checksums.items()
 
 
 def test_ApiRequestError_HttpError_Propagation(new_file):

@@ -155,7 +155,9 @@ def test_upload_after_editing_a_listed_file_sends_only_the_edited_field(
     created = new_file({"name": name, "description": "before"})
     pydrive_retry(created.Upload)
     ids_once_listed(drive, name, [created["id"]])
-    params = {"q": f"name = '{name}' and trashed = false", "fields": fields}
+    params = {"q": f"name = '{name}' and trashed = false"}
+    if fields is not None:
+        params["fields"] = fields
     (listed,) = pydrive_retry(drive.ListFile(params).GetList)
     listed.update(edit)
     http = service_auth.thread_local.http

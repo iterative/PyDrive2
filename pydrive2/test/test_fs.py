@@ -844,29 +844,37 @@ def test_get_file_from_a_folder_id_creates_an_empty_local_directory(
 
 
 def test_get_file_of_a_listed_folder_creates_it_without_more_requests(
-    fs, service_auth, remote_dir, remote_dir_id, tmp_path, answered_requests
+    fs, service_auth, remote_dir, remote_dir_id, tmp_path, mocker
 ):
     create_on_drive(service_auth, remote_dir_id, "folder")
     assert fs.ls(remote_dir) == [remote_dir + "/folder/"]
-    answered_requests.clear()
+    api = mocker.spy(service_auth.thread_local.http, "request")
+    download = mocker.spy(service_auth._download_session(), "send")
+
     fs.get_file(remote_dir + "/folder", tmp_path / "folder")
+
     assert (tmp_path / "folder").is_dir()
-    assert not answered_requests
+    api.assert_not_called()
+    download.assert_not_called()
 
 
 @pytest.mark.parametrize("content", ["data", None], ids=["file", "folder"])
 def test_get_file_and_ls_treat_a_trashed_id_as_missing(
-    service_auth, remote_dir_id, tmp_path, content
+    service_auth, remote_dir_id, tmp_path, content, drive_calls
 ):
     item = create_on_drive(service_auth, remote_dir_id, "item", content)
     pydrive_retry(item.Trash)
     fs = GDriveFileSystem(item["id"], service_auth)
     target = tmp_path / "target"
+    drive_calls.clear()
     with pytest.raises(FileNotFoundError):
         fs.get_file(item["id"], target)
     assert not target.exists()
+    assert drive_calls == ["drive.files.get"]
+    drive_calls.clear()
     with pytest.raises(FileNotFoundError):
         fs.ls(item["id"])
+    assert drive_calls == ["drive.files.get"]
 
 
 def test_recursive_get_downloads_a_folder_addressed_by_its_id(
@@ -888,12 +896,15 @@ def test_recursive_get_from_a_folder_shortcut_id_and_below_its_name(
     )
 
     by_id = GDriveFileSystem(link["id"], service_auth)
-    by_id.get(link["id"], str(tmp_path / "whole"), recursive=True)
-    assert (tmp_path / "whole" / "nested" / "b.txt").read_bytes() == b"b"
-    fs.get(
-        remote_dir + "/portal/nested", str(tmp_path / "part"), recursive=True
-    )
-    assert (tmp_path / "part" / "b.txt").read_bytes() == b"b"
+    whole = tmp_path / "whole"
+    by_id.get(link["id"], str(whole), recursive=True)
+    assert (whole / "a.txt").read_bytes() == b"a"
+    assert (whole / "nested" / "b.txt").read_bytes() == b"b"
+
+    part = tmp_path / "part"
+    fs.get(remote_dir + "/portal/nested", str(part), recursive=True)
+    assert list(part.iterdir()) == [part / "b.txt"]
+    assert (part / "b.txt").read_bytes() == b"b"
 
 
 def test_get_file_callback(fs, tmpdir, remote_dir):
@@ -1269,14 +1280,17 @@ def test_write_after_a_write_to_the_path_replaces_the_file_in_one_request(
 
 @pytest.mark.parametrize("clear_all", [False, True], ids=["file", "all"])
 def test_write_after_forgetting_a_file_leaves_the_original_untouched(
-    fs, service_auth, remote_dir, remote_dir_id, clear_all
+    fs, service_auth, remote_dir, remote_dir_id, clear_all, drive_calls
 ):
     path = remote_dir + "/file"
     original = fs.upload_fobj(BytesIO(b"old"), path)["id"]
     fs.invalidate_cache(None if clear_all else path)
+    drive_calls.clear()
 
     written = fs.upload_fobj(BytesIO(b"new"), path)["id"]
 
+    if not clear_all:
+        assert "drive.files.list" not in drive_calls
     assert written != original
     assert sorted(ids_in(service_auth, remote_dir_id, "file")) == sorted(
         [written, original]
@@ -1519,7 +1533,9 @@ def test_cp_file_to_an_unknown_target_keeps_both_files_without_an_extra_lookup(
 
     fs.cp_file(remote_dir + "/source", remote_dir + "/target")
 
-    assert drive_calls == ["drive.files.list", "drive.files.copy"]
+    # Only the source needs a lookup, even if Drive has to issue more IDs
+    # or the client verifies a copy after a lost response.
+    assert drive_calls.count("drive.files.list") == 1
     targets = ids_in(service_auth, remote_dir_id, "target")
     targets.remove(old["id"])
     (copy_id,) = targets
@@ -2026,10 +2042,10 @@ def test_get_keeps_the_first_file_when_a_doc_and_a_binary_share_a_local_name(
         assert "word/document.xml" in archive.namelist()
     (download,) = media_requests(answered_requests)
     assert urlsplit(download).path.endswith(f"/{doc['id']}/export")
-    assert (
+    skipped = [m for m in caplog.messages if m.startswith("Skipping ")]
+    assert skipped == [
         f"Skipping {path}.docx: another item was saved as {make_path_posix(str(saved))}"
-        in caplog.messages
-    )
+    ]
 
 
 @pytest.mark.parametrize("name", ["form", "folder-link"])

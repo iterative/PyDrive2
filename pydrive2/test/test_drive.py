@@ -26,7 +26,7 @@ def test_get_about_returns_only_the_requested_fields(service_auth):
     drive = GoogleDrive(service_auth)
     about = pydrive_retry(drive.GetAbout)
     assert about["kind"] == "drive#about"
-    assert pydrive_retry(drive.GetAbout, fields=None)["user"] == about["user"]
+    assert set(pydrive_retry(drive.GetAbout, fields=None)) == set(about)
     projected = pydrive_retry(drive.GetAbout, fields="user/displayName")
     assert projected == {"user": {"displayName": about["user"]["displayName"]}}
 

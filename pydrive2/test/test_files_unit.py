@@ -54,6 +54,19 @@ def test_request_for_a_file_carries_its_resource_key(
     assert request[3].get("X-Goog-Drive-Resource-Keys") == header
 
 
+@pytest.mark.parametrize("kind", ["folder", "shortcut"])
+def test_get_content_of_non_downloadable_file(mock_drive, kind):
+    drive, requests = mock_drive(
+        response(
+            {"id": "file", "mimeType": f"application/vnd.google-apps.{kind}"}
+        )
+    )
+    with pytest.raises(FileNotDownloadableError):
+        drive.CreateFile({"id": "file"}).GetContentString()
+    (metadata,) = requests
+    assert query(metadata)["alt"] == ["json"]
+
+
 def test_cached_workspace_content_uses_export(mock_drive):
     metadata = {
         "id": "doc",
@@ -144,6 +157,25 @@ def test_upload_after_an_in_place_edit_of_content_hints_sends_them(
     assert json.loads(update[2]) == {
         "contentHints": {"indexableText": "final"}
     }
+
+
+def test_move_fetches_current_parent_after_projected_update(mock_drive):
+    drive, requests = mock_drive(
+        response({"parents": ["A"]}),
+        response({"id": "file"}),
+        response({"parents": ["B"]}),
+        response({"parents": ["C"]}),
+    )
+    file = drive.CreateFile({"id": "file"})
+    file.FetchMetadata()
+    file.Upload({"addParents": "B", "removeParents": "A", "fields": "id"})
+    file["parents"] = ["C"]
+    file.Upload()
+    _, _, fetch_parents, move = requests
+    assert query(fetch_parents)["fields"] == ["parents"]
+    assert query(move)["removeParents"] == ["B"]
+    assert query(move)["addParents"] == ["C"]
+    assert "parents" not in json.loads(move[2])
 
 
 @pytest.mark.parametrize("alias", ["root", "appDataFolder"])
@@ -339,6 +371,16 @@ def test_workspace_import_uses_source_media_type(mock_drive):
     assert f'"mimeType": "{target}"'.encode() in create[2]
     assert b"Content-Type: text/csv" in create[2]
     assert file["id"] == "sheet" and file.content is None
+
+
+def test_id_only_workspace_update_discards_source_bytes(mock_drive):
+    target = "application/vnd.google-apps.document"
+    drive, requests = mock_drive(response({"id": "doc", "mimeType": target}))
+    file = drive.CreateFile({"id": "doc"})
+    file.SetContentString("source")
+    file.Upload({"fields": "id"}, media_mime_type="text/plain")
+    assert file.content is None
+    assert query(requests[0])["fields"] == ["mimeType,id"]
 
 
 def test_insert_permission_respects_projection_and_refreshes_cache(mock_drive):
@@ -615,6 +657,20 @@ def test_uploading_a_stream_that_ends_early_raises_and_sends_nothing(
     with pytest.raises(EOFError, match="after 3 of 10 bytes"):
         file.Upload()
     assert not requests
+
+
+@pytest.mark.parametrize("mime_type", ["message/rfc822", "multipart/mixed"])
+def test_small_mime_messages_use_resumable_upload(mock_drive, mime_type):
+    drive, requests = mock_drive(
+        ({"status": "200", "location": "https://example.test/session"}, ""),
+        response({"id": "file"}),
+    )
+    file = drive.CreateFile({"mimeType": mime_type})
+    file.SetContentString("small")
+    file.Upload()
+    start, body = requests
+    assert query(start)["uploadType"] == ["resumable"]
+    assert body[:2] == ("https://example.test/session", "PUT")
 
 
 @pytest.mark.parametrize("existing", [False, True], ids=["create", "update"])

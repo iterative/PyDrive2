@@ -4987,6 +4987,27 @@ def test_wrapped_abstract_transfer_method_does_not_break_fallback(
     assert seen == [fs]
 
 
+def test_recursive_put_uploads_files_and_creates_empty_folders(
+    mock_drive, tmp_path
+):
+    (tmp_path / "source" / "empty").mkdir(parents=True)
+    (tmp_path / "source" / "a.txt").write_bytes(b"data")
+    drive, requests = mock_drive(
+        listing(),
+        listing(),
+        response({"id": "U"}),
+        response({"id": "A"}),
+        listing(),
+        response({"id": "E"}),
+    )
+    filesystem(drive).put(str(tmp_path / "source"), "root/up", recursive=True)
+    up, upload, empty = (r for r in requests if r[1] == "POST")
+    assert json.loads(up[2])["name"] == "up"
+    assert b'{"name": "a.txt", "parents": ["U"], "id": "new-2"}' in upload[2]
+    assert b"data" in upload[2]
+    assert json.loads(empty[2])["parents"] == ["U"]
+
+
 def test_recursive_copy_puts_the_contents_of_a_folder_into_the_root(
     mock_drive,
 ):
@@ -5976,6 +5997,25 @@ def test_ranged_shortcut_reads_the_target(mock_drive, size, bare):
         assert requests[-1][3]["Range"] == "bytes=0-1"
 
 
+def test_mixed_range_on_a_shortcut_uses_the_target_size(mock_drive):
+    shortcut = dict(
+        NOTE,
+        mimeType=SHORTCUT_MIME_TYPE,
+        shortcutDetails={"targetId": "T", "targetMimeType": "text/plain"},
+    )
+    drive, requests = mock_drive(
+        listing(shortcut),
+        response({"size": "10", "md5Checksum": "digest"}),
+        ({"status": "206"}, b"78"),
+    )
+    assert filesystem(drive).cat_file("root/note", -3, 9) == b"78"
+    assert query(requests[1])["fields"] == ["size,md5Checksum"]
+    assert [urlsplit(r[0]).path for r in requests[1:]] == [
+        "/drive/v3/files/T"
+    ] * 2
+    assert requests[-1][3]["Range"] == "bytes=7-8"
+
+
 @pytest.mark.parametrize("bare", [False, True])
 def test_ranged_doc_reads_its_export_once(mock_drive, bare):
     doc = dict(NOTE, mimeType="application/vnd.google-apps.document")
@@ -6547,6 +6587,21 @@ def test_explicit_missing_folder_shortcut_raises(mock_drive, tmp_path):
         filesystem(drive).get("root/portal", str(tmp_path), recursive=True)
 
 
+def test_recursive_get_from_a_bare_folder_shortcut_id(mock_drive, tmp_path):
+    drive, requests = mock_drive(
+        response(folder_link("portal", "A")),
+        response({"mimeType": FOLDER_MIME_TYPE}),
+        listing(NOTE),
+        DOWNLOAD,
+    )
+    out = tmp_path / "out"
+    filesystem(drive, "shortcut-portal").get(
+        "shortcut-portal", str(out), recursive=True
+    )
+    assert "'A' in parents" in query(requests[2])["q"][0]
+    assert (out / "note").read_bytes() == DOWNLOAD[1]
+
+
 def test_recursive_get_omits_a_missing_folder_shortcut_and_finishes(
     mock_drive, tmp_path, caplog
 ):
@@ -6589,6 +6644,26 @@ def test_get_keeps_an_existing_export_extension(mock_drive, tmp_path):
     drive, _ = mock_drive(listing(doc), ({"status": "200"}, b"PK"))
     filesystem(drive).get(["root/report.DOCX"], f"{tmp_path}/")
     assert (tmp_path / "report.DOCX").read_bytes() == b"PK"
+
+
+def test_get_skips_a_doc_export_when_a_binary_already_has_the_local_name(
+    mock_drive, tmp_path, caplog
+):
+    stored = {"id": "file-ID", "name": "doc.docx", "mimeType": "text/plain"}
+    drive, requests = mock_drive(
+        listing(stored), DOWNLOAD, listing(GOOGLE_DOC)
+    )
+    # Giving both lists preserves the input order through fsspec.
+    saved = tmp_path / "doc.docx"
+    filesystem(drive).get(
+        ["root/doc.docx", "root/doc"], [str(saved), str(tmp_path / "doc")]
+    )
+    assert list(tmp_path.iterdir()) == [saved]
+    assert saved.read_bytes() == DOWNLOAD[1]
+    assert len(requests) == 3
+    assert caplog.messages == [
+        f"Skipping root/doc: another item was saved as {saved}"
+    ]
 
 
 def test_recursive_get_after_a_dangling_shortcut_saves_a_file_of_its_name(
@@ -7187,6 +7262,21 @@ def test_move_to_own_folder_skips_update(mock_drive):
     drive, requests = mock_drive(listing(WRITTEN_FILE))
     filesystem(drive).mv("root/item", "root")
     assert [r[1] for r in requests] == ["GET"]
+
+
+def test_move_into_folder_refuses_child_directory(mock_drive):
+    drive, requests = mock_drive(
+        listing(folder("dest", "D")),
+        listing(WRITTEN_FILE),
+        listing(folder("item", "Z")),
+    )
+    with pytest.raises(IsADirectoryError) as exc:
+        filesystem(drive).mv("root/item", "root/dest")
+    assert (exc.value.errno, exc.value.filename) == (
+        errno.EISDIR,
+        "root/dest/item",
+    )
+    assert all(r[1] == "GET" for r in requests)
 
 
 def test_writes_recheck_an_unplaced_parent_only_once(mock_drive):
