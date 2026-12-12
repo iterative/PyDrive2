@@ -41,12 +41,21 @@ from pydrive2.test.test_util import (
 
 pytestmark = pytest.mark.drive
 
-TEST_GDRIVE_REPO_BUCKET = "root"
+
+@pytest.fixture(scope="module")
+def base_folder(service_auth, run_folder):
+    return create_on_drive(service_auth, run_folder["id"], uuid.uuid4().hex)
 
 
 @pytest.fixture(scope="module")
-def base_remote_dir(run_folder):
-    return f"{TEST_GDRIVE_REPO_BUCKET}/{run_folder['name']}/{uuid.uuid4()}"
+def base_remote_dir(base_folder, run_folder):
+    """Mount the same test folder by its Drive ID or by its My Drive path."""
+    mount = os.getenv("PYDRIVE2_TEST_FS_MOUNT", "path")
+    if mount == "id":
+        return base_folder["id"]
+    if mount == "path":
+        return f"root/{run_folder['name']}/{base_folder['name']}"
+    raise ValueError("PYDRIVE2_TEST_FS_MOUNT must be 'path' or 'id'")
 
 
 @pytest.fixture
@@ -55,18 +64,11 @@ def remote_dir(base_remote_dir):
 
 
 @pytest.fixture(scope="module")
-def fs_factory(base_remote_dir, service_auth, run_folder):
-    base_item = None
+def fs_factory(base_remote_dir, service_auth, base_folder):
     GDriveFileSystem.cachable = False
 
     def _create_fs():
-        nonlocal base_item
-        base = posixpath.basename(base_remote_dir)
-        fs = GDriveFileSystem(base_remote_dir, service_auth)
-        if base_item is None:
-            base_item = fs._gdrive_create_dir(run_folder["id"], base)
-
-        return fs, base_item
+        return GDriveFileSystem(base_remote_dir, service_auth), base_folder
 
     yield _create_fs
 
@@ -81,7 +83,7 @@ def fs(fs_factory):
 @pytest.mark.manual
 def test_fs_oauth():
     GDriveFileSystem(
-        TEST_GDRIVE_REPO_BUCKET,
+        "root",
         client_id="47794215776-cd9ssb6a4vv5otkq6n0iadpgc4efgjb1.apps.googleusercontent.com",
         client_secret="i2gerGA7uBjZbR08HqSOSt9Z",
     )
@@ -96,7 +98,7 @@ def test_fs_service_json_file(base_remote_dir, tmp_path):
         use_service_account=True,
         client_json_file_path=creds,
     )
-    assert fs.info("root")["type"] == "directory"
+    assert fs.info(base_remote_dir)["type"] == "directory"
 
 
 def test_fs_service_json(base_remote_dir):
@@ -106,7 +108,7 @@ def test_fs_service_json(base_remote_dir):
         use_service_account=True,
         client_json=creds,
     )
-    assert fs.info("root")["type"] == "directory"
+    assert fs.info(base_remote_dir)["type"] == "directory"
 
 
 def test_info(fs, remote_dir):
@@ -143,6 +145,14 @@ def drive_calls(monkeypatch):
 
     monkeypatch.setattr(HttpRequest, "execute", record)
     return calls
+
+
+def assert_only_path_lookups(fs, calls):
+    # A cold folder-ID mount first checks which Drive to list.
+    if fs.root != "root":
+        assert calls[:1] == ["drive.files.get"]
+        calls = calls[1:]
+    assert set(calls) == {"drive.files.list"}
 
 
 WRITTEN_ITEMS = [
@@ -255,6 +265,24 @@ def test_invalidating_parent_reloads_replaced_mount(fs, remote_dir):
     fs.touch(mount + "/after")
     reader.invalidate_cache(remote_dir)
     assert reader.ls(mount) == [mount + "/after"]
+
+
+def test_folder_id_mount_keeps_the_original_when_its_name_is_reused(
+    fs, fs_factory, remote_dir, remote_dir_id, service_auth
+):
+    by_id = GDriveFileSystem(remote_dir_id, service_auth)
+    path = f"{remote_dir_id}/file"
+    by_id.pipe_file(path, b"original")
+
+    fs.mv(remote_dir, remote_dir + "-moved")
+    fs.pipe_file(remote_dir + "/file", b"replacement")
+    by_id.invalidate_cache()
+
+    assert by_id.cat_file(path) == b"original"
+    by_id.pipe_file(path, b"updated")
+    reader, _ = fs_factory()
+    assert reader.cat_file(remote_dir + "-moved/file") == b"updated"
+    assert reader.cat_file(remote_dir + "/file") == b"replacement"
 
 
 def create_on_drive(service_auth, parent_id, name, content=None, **extra):
@@ -1109,31 +1137,31 @@ def test_delete_after_drive_did_it_and_the_answer_was_lost_removes_the_file(
 
 
 @pytest.fixture
-def workspace_files(new_file, run_folder):
-    """A Doc, its -link shortcut and a -sheet spreadsheet below the run folder."""
+def workspace_files(service_auth, base_folder, base_remote_dir):
+    """A Doc, its -link shortcut and a -sheet spreadsheet inside the mount."""
+    drive = GoogleDrive(service_auth)
+    parent = base_folder["id"]
     name = uuid.uuid4().hex
-    document = new_file(
-        {"name": name, "mimeType": "application/vnd.google-apps.document"}
+    document = drive.CreateFile(
+        {
+            "name": name,
+            "parents": [parent],
+            "mimeType": "application/vnd.google-apps.document",
+        }
     )
     document.SetContentString("text")
     pydrive_retry(document.Upload, media_mime_type="text/plain")
-    shortcut = new_file(
-        {
-            "name": name + "-link",
-            "mimeType": "application/vnd.google-apps.shortcut",
-            "shortcutDetails": {"targetId": document["id"]},
-        }
-    )
-    pydrive_retry(shortcut.Upload)
-    sheet = new_file(
+    create_shortcut(drive, parent, name + "-link", document["id"])
+    sheet = drive.CreateFile(
         {
             "name": name + "-sheet",
+            "parents": [parent],
             "mimeType": "application/vnd.google-apps.spreadsheet",
         }
     )
     sheet.SetContentString("a,b\n1,2\n")
     pydrive_retry(sheet.Upload, media_mime_type="text/csv")
-    return f"{run_folder['name']}/{name}"
+    return f"{base_remote_dir}/{name}"
 
 
 @pytest.mark.parametrize(
@@ -1148,7 +1176,7 @@ def workspace_files(new_file, run_folder):
 def test_named_workspace_read_returns_the_office_format(
     fs, workspace_files, suffix, member
 ):
-    data = fs.cat_file(f"root/{workspace_files}{suffix}")
+    data = fs.cat_file(workspace_files + suffix)
     with ZipFile(BytesIO(data)) as archive:
         assert member in archive.namelist()
 
@@ -1165,7 +1193,7 @@ def test_cat_file_of_a_cold_folder_id_raises_is_a_directory(
 def test_du_counts_a_shortcut_as_empty(fs, remote_dir, workspace_files):
     fs.makedirs(remote_dir + "/sub")
     fs.pipe_file(remote_dir + "/plain.txt", b"plain")
-    fs.cp_file(f"root/{workspace_files}-link", remote_dir + "/link")
+    fs.cp_file(workspace_files + "-link", remote_dir + "/link")
 
     sizes = {remote_dir + "/link": 0, remote_dir + "/plain.txt": 5}
     assert fs.du(remote_dir, total=False) == sizes
@@ -1202,7 +1230,7 @@ def test_cp_file_copies_a_google_doc_which_drive_gives_its_own_id(
     fs, fs_factory, remote_dir, workspace_files
 ):
     fs.makedirs(remote_dir)
-    fs.cp_file(f"root/{workspace_files}", remote_dir + "/copy")
+    fs.cp_file(workspace_files, remote_dir + "/copy")
     assert items_below(fs_factory()[0], remote_dir) == ["copy"]
 
 
@@ -1211,7 +1239,7 @@ def test_cp_file_of_a_shortcut_after_the_answer_was_lost_leaves_one_copy(
 ):
     fs.makedirs(remote_dir)
     lost = lose_answers("POST", "/copy")
-    fs.cp_file(f"root/{workspace_files}-link", remote_dir + "/copy")
+    fs.cp_file(workspace_files + "-link", remote_dir + "/copy")
     assert len(lost) == 1
     assert items_below(fs_factory()[0], remote_dir) == ["copy"]
 
@@ -1483,19 +1511,20 @@ def test_write_after_another_client_moved_a_known_root_file_creates_a_new_one(
     service_auth, fs, remote_dir_id, request, run_folder
 ):
     name = f"{run_folder['name']}-root-file"
+    path = f"{fs.root}/{name}"
     request.addfinalizer(
         lambda: [
-            delete(service_auth, file_id, "root")
-            for file_id in ids_in(service_auth, "root", name)
+            delete(service_auth, file_id, fs.root)
+            for file_id in ids_in(service_auth, fs.root, name)
         ]
     )
-    fs.pipe_file(f"root/{name}", b"old")
-    [old_id] = ids_in(service_auth, "root", name)
+    fs.pipe_file(path, b"old")
+    [old_id] = ids_in(service_auth, fs.root, name)
     move_to_a_subfolder(service_auth, old_id, remote_dir_id)
 
-    fs.pipe_file(f"root/{name}", b"new")
+    fs.pipe_file(path, b"new")
 
-    [new_id] = ids_in(service_auth, "root", name)
+    [new_id] = ids_in(service_auth, fs.root, name)
     assert new_id != old_id
     assert content_on_drive(service_auth, new_id) == b"new"
 
@@ -1639,7 +1668,7 @@ def test_move_into_a_folder_refuses_to_replace_a_child_directory(
 
     assert error.value.errno == errno.EISDIR
     assert error.value.filename == remote_dir + "/dest/item"
-    assert set(drive_calls) == {"drive.files.list"}
+    assert_only_path_lookups(fs, drive_calls)
     assert ids_in(service_auth, remote_dir_id, "item") == [source["id"]]
     assert ids_in(service_auth, destination["id"]) == [child["id"]]
 
@@ -1691,7 +1720,7 @@ def test_write_after_mv_of_a_folder_to_the_path_raises_and_creates_no_file(
 def test_write_copy_and_move_refuse_to_replace_a_doc_or_shortcut(
     fs, workspace_files, suffix, remote_dir, drive_calls
 ):
-    path = f"root/{workspace_files}{suffix}"
+    path = workspace_files + suffix
     source = remote_dir + "/source"
     fs.pipe_file(source, b"data")
     assert fs.exists(path)
@@ -1858,7 +1887,7 @@ def test_recursive_rm_refuses_a_name_shared_by_a_file_and_a_folder(
     with pytest.raises(FileExistsError):
         fs.rm(remote_dir + "/dup", recursive=True)
 
-    assert set(drive_calls) == {"drive.files.list"}
+    assert_only_path_lookups(fs, drive_calls)
     assert set(ids_in(service_auth, remote_dir_id)) == {file_id, folder_id}
     assert ids_in(service_auth, folder_id) == [child_id]
 
@@ -2029,7 +2058,7 @@ def test_recursive_get_after_google_files_writes_office_files_and_skips_the_rest
 def test_google_doc_opens_as_docx_by_path_and_by_id(
     fs, workspace_files, service_auth
 ):
-    path = f"root/{workspace_files}"
+    path = workspace_files
     assert fs.cat_file(path)[:2] == b"PK"
     for name in (path, path + "-link"):
         item_id = fs._get_item_id(name)
@@ -2172,7 +2201,7 @@ def test_cat_file_of_a_range_of_a_compressed_file_returns_uncompressed_bytes(
 def test_cat_file_of_a_range_of_a_google_doc_slices_its_export(
     fs, workspace_files, start, end
 ):
-    path = "root/" + workspace_files
+    path = workspace_files
     assert fs.cat_file(path, start, end) == fs.cat_file(path)[start:end]
 
 
@@ -2336,8 +2365,7 @@ def test_get_file_keeps_previous_local_copy_if_drive_changes_during_resume(
 def test_get_file_of_a_google_doc_writes_its_export_unchecked(
     fs, workspace_files, tmp_path
 ):
-    path = "root/" + workspace_files
-    fs.get_file(path, tmp_path / "doc")
+    fs.get_file(workspace_files, tmp_path / "doc")
     with ZipFile(tmp_path / "doc") as document:
         assert b">text<" in document.read("word/document.xml")
 

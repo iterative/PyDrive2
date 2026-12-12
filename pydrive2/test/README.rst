@@ -35,6 +35,20 @@ When set, the environment key takes precedence over the service key path.
 
     python -m pytest -m "drive and not manual"
 
+Filesystem mounts
+^^^^^^^^^^^^^^^^^
+
+The live filesystem suite in ``test_fs.py`` mounts its test folder by
+path under ``root`` by default. To mount the same kind of folder by its
+Drive ID, as DVC does, run
+
+.. code-block:: sh
+
+    PYDRIVE2_TEST_FS_MOUNT=id python -m pytest -m "drive and not manual" pydrive2/test/test_fs.py
+
+CI uses ``id`` on Linux and ``path`` on macOS and Windows. Tests that
+choose their own roots, including app data and shared drives, keep them.
+
 Big-listing folder
 ^^^^^^^^^^^^^^^^^^
 

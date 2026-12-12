@@ -58,6 +58,23 @@ def ids_in(service_auth, folder_id):
     }
 
 
+def test_same_named_folder_mounts_isolate_reads_and_removal(
+    service_auth, root
+):
+    first = create_folder(service_auth, "dup", root)
+    second = create_folder(service_auth, "dup", root)
+    fs = filesystem(service_auth, first)
+    fs.pipe_file(f"{first}/file", b"first")
+    filesystem(service_auth, second).pipe_file(f"{second}/file", b"second")
+
+    assert fs.cat_file(f"{first}/file") == b"first"
+    fs.rm_file(f"{first}/file")
+
+    assert filesystem(service_auth, first).ls(first) == []
+    other = filesystem(service_auth, second)
+    assert other.cat_file(f"{second}/file") == b"second"
+
+
 def test_names_that_differ_only_in_case_are_two_files(service_auth, root):
     fs = filesystem(service_auth, root)
     fs.pipe_file(f"{root}/Report.txt", b"upper")
