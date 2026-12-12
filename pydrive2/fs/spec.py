@@ -2175,7 +2175,7 @@ class GDriveFileSystem(AbstractFileSystem):
             _TRANSFER_LISTING.reset(token)
 
         listed.finish(None if recursive else paths)
-        if isinstance(source, str) and (not recursive or maxdepth is not None):
+        if isinstance(raw, str) and (not recursive or maxdepth is not None):
             use_listed = self._uses_default("isdir") and self._uses_default(
                 "info"
             )
@@ -2196,20 +2196,20 @@ class GDriveFileSystem(AbstractFileSystem):
 
     @staticmethod
     def _transfer_destinations(source, sources, destination, *, dest_is_dir):
-        source_is_str = isinstance(source, str)
-        exists = source_is_str and (
-            (has_magic(source) and len(sources) == 1)
-            or (
-                not has_magic(source)
-                and dest_is_dir
-                and not trailing_sep(source)
+        raw = os.fspath(source) if isinstance(source, os.PathLike) else source
+        if isinstance(raw, str):
+            exists = (has_magic(raw) and len(sources) == 1) or (
+                not has_magic(raw) and dest_is_dir and not trailing_sep(raw)
             )
-        )
+            flatten = False
+        else:
+            exists = False
+            flatten = True
         return other_paths(
             sources,
             destination,
             exists=exists,
-            flatten=not source_is_str,
+            flatten=flatten,
         )
 
     @contextmanager
@@ -2233,6 +2233,10 @@ class GDriveFileSystem(AbstractFileSystem):
         call,
         **kwargs,
     ):
+        if isinstance(rpath, os.PathLike):
+            raw_rpath = os.fspath(rpath)
+            if isinstance(raw_rpath, str):
+                rpath = raw_rpath
         plan = self._plan_transfer(
             rpath, recursive, maxdepth, download=True, _get_call=call, **kwargs
         )
@@ -2286,8 +2290,15 @@ class GDriveFileSystem(AbstractFileSystem):
         recursive=False,
         maxdepth=None,
         on_error=None,
+        callback=DEFAULT_CALLBACK,
         **kwargs,
     ):
+        if callback is None:
+            callback = DEFAULT_CALLBACK
+        if isinstance(path1, os.PathLike):
+            raw_path1 = os.fspath(path1)
+            if isinstance(raw_path1, str):
+                path1 = raw_path1
         plan = self._plan_transfer(
             path1, recursive, maxdepth, download=False, **kwargs
         )
@@ -2298,6 +2309,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 recursive=recursive,
                 maxdepth=maxdepth,
                 on_error=on_error,
+                callback=callback,
                 **kwargs,
             )
         if on_error is None:
@@ -2313,7 +2325,8 @@ class GDriveFileSystem(AbstractFileSystem):
         paths2 = self._transfer_destinations(
             path1, paths1, path2, dest_is_dir=dest_is_dir
         )
-        for p1, p2 in zip(paths1, paths2):
+        callback.set_size(len(paths2))
+        for p1, p2 in callback.wrap(zip(paths1, paths2, strict=True)):
             try:
                 with self._using_listed_item(p1, listed.lookup(p1)):
                     self.cp_file(p1, p2, **kwargs)

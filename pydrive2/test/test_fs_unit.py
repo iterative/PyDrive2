@@ -4183,9 +4183,7 @@ def test_recursive_transfer_of_one_file_keeps_the_first_id(
     if operation == "get":
         target = tmp_path / "out"
         fs.get(rpath=source, lpath=str(target), recursive=True)
-        # fsspec treats a PathLike source as a collection for local placement.
-        output = target if isinstance(source, str) else target / "a.txt"
-        assert output.read_bytes() == b"data"
+        assert target.read_bytes() == b"data"
         expected = "/drive/v3/files/A"
     else:
         fs.copy(source, ["root/b.txt"], True, None, "raise")
@@ -7219,8 +7217,11 @@ def test_transfer_destinations_match_installed_fsspec(
         "get_file" if operation == "get" else "cp_file",
         lambda a, b, **kwargs: pairs.append((a, b)),
     )
+    fsspec_source = (
+        os.fspath(source) if isinstance(source, os.PathLike) else source
+    )
     getattr(AbstractFileSystem, operation)(
-        fs, source, target, recursive=recursive, maxdepth=depth
+        fs, fsspec_source, target, recursive=recursive, maxdepth=depth
     )
     expected = pairs.copy()
     pairs.clear()
@@ -7688,13 +7689,19 @@ def test_missing_intermediate_shortcut_keeps_the_explicit_file(
     assert urlsplit(requests[-1][0]).path.endswith("/files/0")
 
 
-def test_recursive_pathlike_source_keeps_its_local_filename(
+def test_recursive_pathlike_source_matches_str_local_placement(
     mock_drive, tmp_path
 ):
-    drive, _ = mock_drive(listing(NOTE), DOWNLOAD)
-    out = tmp_path / "out"
-    filesystem(drive).get(PurePosixPath("root/note"), str(out), recursive=True)
-    assert (out / "note").read_bytes() == DOWNLOAD[1]
+    drive, _ = mock_drive(listing(NOTE), DOWNLOAD, listing(NOTE), DOWNLOAD)
+    fs = filesystem(drive)
+    out_file = tmp_path / "out"
+    fs.get(PurePosixPath("root/note"), str(out_file), recursive=True)
+    assert out_file.read_bytes() == DOWNLOAD[1]
+
+    out_dir = tmp_path / "existing"
+    out_dir.mkdir()
+    fs.get(PurePosixPath("root/note"), str(out_dir), recursive=True)
+    assert (out_dir / "note").read_bytes() == DOWNLOAD[1]
 
 
 @pytest.mark.parametrize("name", ["", "directory", "new/", "new/.", "new/.."])
@@ -7866,3 +7873,171 @@ def test_rm_refreshes_a_glob_expanded_mount_before_deleting_children(
     with pytest.raises(FileNotFoundError):
         fs.rm("D/**", recursive=recursive, maxdepth=1 if recursive else None)
     assert all(method == "GET" for _, method, *_ in requests)
+
+
+@pytest.mark.parametrize(
+    ("source", "recursive", "expected_size"),
+    [("root/source", True, 3), ("root/source/*.txt", False, 2)],
+)
+def test_copy_fastpath_updates_callback(
+    mock_drive, source, recursive, expected_size
+):
+    second = dict(TEXT_FILE, name="b.txt", id="B")
+    responses = [
+        listing(folder("source", "S")),
+        listing(TEXT_FILE, second),
+        listing(folder("dest", "D")),
+        *(
+            [
+                listing(),
+                response({"id": "dest-source", "mimeType": FOLDER_MIME_TYPE}),
+            ]
+            if recursive
+            else []
+        ),
+        response({"id": "copy-1"}),
+        response({"id": "copy-2"}),
+    ]
+    drive, requests = mock_drive(*responses)
+    updates = []
+    progress = Callback(
+        hooks={"record": lambda size, value: updates.append((size, value))}
+    )
+    filesystem(drive).copy(
+        source, "root/dest", recursive=recursive, callback=progress
+    )
+    assert (progress.size, progress.value) == (expected_size, expected_size)
+    assert updates == [
+        (expected_size, value) for value in range(expected_size + 1)
+    ]
+    copies = [
+        urlsplit(uri).path
+        for uri, method, *_ in requests
+        if method == "POST" and urlsplit(uri).path.endswith("/copy")
+    ]
+    assert copies == ["/drive/v3/files/A/copy", "/drive/v3/files/B/copy"]
+
+
+def test_copy_fallback_forwards_callback(mock_drive):
+    seen = []
+
+    class RecordingCopyFS(AbstractFileSystem):
+        def copy(self, path1, path2, recursive=False, **kwargs):
+            seen.append(kwargs.get("callback"))
+            return super().copy(path1, path2, recursive=recursive, **kwargs)
+
+    class CombinedFileSystem(GDriveFileSystem, RecordingCopyFS):
+        pass
+
+    drive, _ = mock_drive()
+    fs = CombinedFileSystem(
+        "root", google_auth=drive.auth, skip_instance_cache=True
+    )
+    progress = Callback()
+    fs.copy([], [], callback=progress)
+    assert seen == [progress]
+
+
+def test_pathlike_source_preserves_tree_and_filters_dirs_in_transfers(
+    mock_drive, tmp_path
+):
+    nested = dict(TEXT_FILE, name="nested.txt", id="N", parents=["SUB"])
+    top = dict(TEXT_FILE, name="top.txt", id="T", parents=["S"])
+    # 1) _plan_transfer on a non-recursive PathLike glob skips directories.
+    drive, _ = mock_drive(
+        listing(folder("source", "S")),
+        listing(folder("sub", "SUB"), top),
+    )
+    fs = filesystem(drive)
+    plan = fs._plan_transfer(
+        PurePosixPath("root/source/*"), False, None, download=False
+    )
+    assert plan is not None
+    paths, _ = plan
+    assert paths == ["root/source/top.txt"]
+
+    # 2) _transfer_destinations preserves tree structure for PathLike sources.
+    assert fs._transfer_destinations(
+        PurePosixPath("root/dir"),
+        ["root/dir/sub/x.txt", "root/dir/y.txt"],
+        "root/out",
+        dest_is_dir=False,
+    ) == ["root/out/sub/x.txt", "root/out/y.txt"]
+
+    # 3) Recursive get() with a PathLike source preserves subdirectories.
+    drive, _ = mock_drive(
+        listing(folder("source", "S")),
+        listing(folder("sub", "SUB"), top),
+        listing(nested),
+        DOWNLOAD,
+        DOWNLOAD,
+    )
+    out = tmp_path / "out"
+    filesystem(drive).get(
+        PurePosixPath("root/source"), str(out), recursive=True
+    )
+    assert (out / "sub" / "nested.txt").read_bytes() == b"data"
+    assert (out / "top.txt").read_bytes() == b"data"
+
+    # 4) Recursive copy() with a PathLike source preserves subdirectories.
+    drive, requests = mock_drive(
+        listing(folder("source", "S")),
+        listing(folder("sub", "SUB")),
+        listing(nested),
+        listing(),
+        listing(),
+        response({"id": "D", "mimeType": FOLDER_MIME_TYPE}),
+        listing(),
+        response({"id": "D_SUB", "mimeType": FOLDER_MIME_TYPE}),
+        response({"id": "copy-n"}),
+    )
+    filesystem(drive).copy(
+        PurePosixPath("root/source"), "root/dest", recursive=True
+    )
+    posts = [
+        (urlsplit(uri).path, json.loads(body))
+        for uri, method, body, *_ in requests
+        if method == "POST"
+    ]
+    assert posts[-1][0] == "/drive/v3/files/N/copy"
+    assert (posts[-1][1]["parents"], posts[-1][1]["name"]) == (
+        ["D_SUB"],
+        "nested.txt",
+    )
+
+    # 5) Non-recursive glob copy() with a PathLike source skips directories.
+    drive, requests = mock_drive(
+        listing(folder("source", "S")),
+        listing(folder("sub", "SUB"), top),
+        listing(folder("dest", "D")),
+        response({"id": "copy-top"}),
+    )
+    filesystem(drive).copy(PurePosixPath("root/source/*"), "root/dest")
+    glob_copies = [
+        (urlsplit(uri).path, json.loads(body))
+        for uri, method, body, *_ in requests
+        if method == "POST"
+    ]
+    assert len(glob_copies) == 1
+    assert glob_copies[0][0] == "/drive/v3/files/T/copy"
+    assert (glob_copies[0][1]["parents"], glob_copies[0][1]["name"]) == (
+        ["D"],
+        "top.txt",
+    )
+
+    # 6) Non-recursive literal PathLike fallback behaves like str.
+    drive, requests = mock_drive(
+        listing(TEXT_FILE), listing(TEXT_FILE), DOWNLOAD
+    )
+    target = tmp_path / "single"
+    filesystem(drive).get(PurePosixPath("root/a.txt"), str(target))
+    assert target.read_bytes() == b"data"
+
+    drive, requests = mock_drive(
+        listing(TEXT_FILE),
+        listing(),
+        listing(TEXT_FILE),
+        response({"id": "copy-b"}),
+    )
+    filesystem(drive).copy(PurePosixPath("root/a.txt"), "root/b.txt")
+    assert json.loads(requests[-1][2])["name"] == "b.txt"
