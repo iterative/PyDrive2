@@ -93,6 +93,24 @@ def _refresh_failure(exc):
     return f"Access token refresh failed: ({code}) {description}"
 
 
+def _sanitized_refresh_cause(exc):
+    """Build a GoogleRefreshError without raw token response payloads."""
+    return GoogleRefreshError(
+        _refresh_failure(exc),
+        retryable=bool(getattr(exc, "retryable", False)),
+    )
+
+
+def _service_account_key_error(source, exc):
+    """Describe a service-account key error without quoting key material."""
+    if isinstance(exc, json.JSONDecodeError):
+        return InvalidConfigError(
+            f"Invalid service account key {source}: "
+            f"{exc.msg}: line {exc.lineno} column {exc.colno}"
+        )
+    return InvalidConfigError(f"Invalid service account key {source}")
+
+
 class _DownloadSession(AuthorizedSession):
     """Translate refresh failures on the streaming transport."""
 
@@ -120,7 +138,8 @@ class _DownloadSession(AuthorizedSession):
         try:
             return super().request(*args, **kwargs)
         except GoogleRefreshError as exc:
-            raise RefreshError(_refresh_failure(exc)) from exc
+            cause = _sanitized_refresh_cause(exc)
+        raise RefreshError(str(cause)) from cause
 
 
 class _AuthorizedHttp(AuthorizedHttp):
@@ -132,7 +151,8 @@ class _AuthorizedHttp(AuthorizedHttp):
         try:
             return super().request(*args, **kwargs)
         except GoogleRefreshError as exc:
-            raise RefreshError(_refresh_failure(exc)) from exc
+            cause = _sanitized_refresh_cause(exc)
+        raise RefreshError(str(cause)) from cause
 
 
 _auth_creation_lock = threading.Lock()
@@ -386,17 +406,23 @@ class GoogleAuth(ApiAttributeMixin):
                     f"No sign-in response reached {self.flow.redirect_uri}. "
                     "Check that the browser can open that address."
                 ) from None
-            except AccessDeniedError as exc:
-                raise AuthenticationRejected(
+            except AccessDeniedError:
+                oauth_error: AuthError = AuthenticationRejected(
                     "User rejected authentication"
-                ) from exc
-            except (OAuth2Error, Warning) as exc:
+                )
+            except OAuth2Error:
+                oauth_error = AuthenticationError(
+                    "OAuth2 authorization failed"
+                )
+            except Warning as exc:
                 raise AuthenticationError(
                     "OAuth2 authorization failed"
                 ) from exc
-            self._use_flow_credentials(credentials)
-            self.Authorize()
-            return
+            else:
+                self._use_flow_credentials(credentials)
+                self.Authorize()
+                return
+            raise oauth_error from None
         raise AuthenticationError(
             "Could not bind to any configured OAuth callback port"
         )
@@ -431,6 +457,7 @@ class GoogleAuth(ApiAttributeMixin):
                     **options,
                 )
             else:
+                key_error = None
                 try:
                     if "client_json_dict" in config:
                         source = "in client_json_dict"
@@ -453,9 +480,9 @@ class GoogleAuth(ApiAttributeMixin):
                         )
                     )
                 except (TypeError, ValueError) as exc:
-                    raise InvalidConfigError(
-                        f"Invalid service account key {source}: {exc}"
-                    ) from exc
+                    key_error = _service_account_key_error(source, exc)
+                if key_error is not None:
+                    raise key_error from None
         self._refresh_if_expired()
         if self.service is None:
             self.Authorize()
@@ -805,10 +832,13 @@ class GoogleAuth(ApiAttributeMixin):
                 if isinstance(self.http, AuthorizedHttp)
                 else self.http
             )
+            refresh_cause = None
             try:
                 self.credentials.refresh(Request(http))
             except GoogleRefreshError as exc:
-                raise RefreshError(_refresh_failure(exc)) from exc
+                refresh_cause = _sanitized_refresh_cause(exc)
+            if refresh_cause is not None:
+                raise RefreshError(str(refresh_cause)) from refresh_cause
             if (
                 user
                 and self.settings.get("save_credentials")
@@ -850,10 +880,13 @@ class GoogleAuth(ApiAttributeMixin):
         try:
             self.flow.fetch_token(code=code)
             self._use_flow_credentials(self.flow.credentials)
-        except (OAuth2Error, Warning) as exc:
-            raise AuthenticationError(
-                f"OAuth2 code exchange failed: {exc}"
-            ) from exc
+        except Warning as exc:
+            raise AuthenticationError("OAuth2 code exchange failed") from exc
+        except OAuth2Error:
+            pass
+        else:
+            return
+        raise AuthenticationError("OAuth2 code exchange failed") from None
 
     def _build_http(self):
         bundle = _ca_bundle()
