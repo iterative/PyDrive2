@@ -6259,6 +6259,48 @@ def test_trashed_bare_folder_id_still_raises_file_not_found(mock_drive):
             call()
 
 
+def test_trashed_file_remains_readable_by_id_but_not_by_old_name(mock_drive):
+    trashed = dict(NOTE, trashed=True)
+    drive, requests = mock_drive(
+        listing(NOTE),
+        response(trashed),
+        DOWNLOAD,
+        DOWNLOAD,
+        ({"status": "206"}, b"da"),
+        response(trashed),
+        ({"status": "206"}, b"at"),
+        listing(),
+        listing(),
+        listing(),
+        listing(),
+    )
+    filesystem(drive).rm_file("root/note")
+
+    by_id = filesystem(drive, NOTE["id"])
+    with by_id.open(NOTE["id"], "rb") as stream:
+        assert stream.read() == b"data"
+    assert by_id.cat_file(NOTE["id"]) == b"data"
+    assert by_id.cat_file(NOTE["id"], 0, 2) == b"da"
+    assert by_id.cat_file(NOTE["id"], -3, 3) == b"at"
+
+    by_path = filesystem(drive)
+    for call in (
+        lambda: by_path.open("root/note", "rb"),
+        lambda: by_path.cat_file("root/note"),
+        lambda: by_path.cat_file("root/note", 0, 2),
+        lambda: by_path.cat_file("root/note", -3, 3),
+    ):
+        with pytest.raises(FileNotFoundError):
+            call()
+
+    path_lookups = requests[-4:]
+    assert all(
+        "name='note'" in query(req)["q"][0]
+        and "trashed=false" in query(req)["q"][0]
+        for req in path_lookups
+    )
+
+
 def test_ranged_binary_refusal_is_preserved(mock_drive):
     drive, requests = mock_drive(
         listing(NOTE), error_response(403, "fileNotDownloadable")
