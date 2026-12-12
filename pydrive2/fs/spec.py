@@ -1804,6 +1804,19 @@ class GDriveFileSystem(AbstractFileSystem):
         )
 
     def ls(self, path, detail=False):
+        """List entries at ``path``.
+
+        Calling ``ls()`` on a file returns a single-element list for that
+        file. Directory names end in a slash.
+
+        :param path: Drive path to list.
+        :type path: str
+        :param detail: If ``True``, return entry metadata dictionaries like
+            ``info()``. If ``False`` (default), return path strings.
+        :type detail: bool
+        :returns: List of path strings if ``detail`` is ``False``, or list
+            of entry dicts if ``detail`` is ``True``.
+        """
         bucket, base = self._split_mounted_path(path)
 
         root_path = posixpath.join(bucket, base)
@@ -1959,6 +1972,21 @@ class GDriveFileSystem(AbstractFileSystem):
     def find(
         self, path, maxdepth=None, withdirs=False, detail=False, **kwargs
     ):
+        """List all files below ``path``.
+
+        :param path: Starting Drive path.
+        :type path: str
+        :param maxdepth: Maximum number of directory levels to descend
+            (must be at least ``1`` when given). Pass ``detail`` by keyword.
+        :type maxdepth: int | None
+        :param withdirs: Whether to include directory paths in the output.
+        :type withdirs: bool
+        :param detail: If ``True``, return a dict mapping paths to entry
+            metadata dicts. If ``False`` (default), return a list of paths.
+        :type detail: bool
+        :returns: List of paths if ``detail`` is ``False``, or mapping of
+            path to entry dict if ``detail`` is ``True``.
+        """
         return self._find(
             path,
             maxdepth,
