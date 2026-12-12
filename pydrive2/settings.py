@@ -1,10 +1,5 @@
 import copy
 
-import yaml
-from yaml import YAMLError, load
-
-SafeLoader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
-
 SETTINGS_FILE = "settings.yaml"
 SETTINGS_STRUCT = {
     "client_config_backend": {
@@ -112,12 +107,18 @@ def LoadSettingsFile(filename=SETTINGS_FILE):
     """
     try:
         with open(filename, "rb") as stream:
-            data = load(stream, Loader=SafeLoader)
+            content = stream.read()
     except OSError as exc:
         raise SettingsError(
             f"Cannot read settings file {filename}: {exc.strerror or exc}"
         ) from exc
-    except (YAMLError, ValueError) as exc:
+
+    import yaml
+
+    loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+    try:
+        data = yaml.load(content, Loader=loader)
+    except (yaml.YAMLError, ValueError) as exc:
         # The parser's own message can quote the file, which may hold secrets.
         problem = type(exc).__name__
         mark = getattr(exc, "problem_mark", None)

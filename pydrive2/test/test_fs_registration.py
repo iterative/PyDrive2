@@ -33,6 +33,32 @@ def test_fsspec_discovers_backend_without_eager_import():
     )
 
 
+def test_fs_import_defers_cold_path_dependencies():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys\n"
+                "import pydrive2.fs\n"
+                "from pydrive2.auth import GoogleAuth\n"
+                "assert 'pydrive2.auth' in sys.modules\n"
+                "assert 'pydrive2.settings' in sys.modules\n"
+                "GoogleAuth(settings_file=None)\n"
+                "for module in (\n"
+                "    'cryptography.hazmat.primitives.serialization.pkcs12',\n"
+                "    'google_auth_oauthlib',\n"
+                "    'oauthlib',\n"
+                "    'webbrowser',\n"
+                "    'yaml',\n"
+                "):\n"
+                "    assert module not in sys.modules, module"
+            ),
+        ],
+        check=True,
+    )
+
+
 @pytest.mark.parametrize(
     ("options", "expected"),
     [

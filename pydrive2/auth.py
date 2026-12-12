@@ -3,7 +3,6 @@ import errno
 import json
 import os
 import threading
-import webbrowser
 from contextlib import suppress
 from functools import partial, wraps
 from inspect import signature
@@ -12,17 +11,13 @@ from typing import ClassVar
 
 import httplib2
 import requests
-from cryptography.hazmat.primitives.serialization import pkcs12
-from google.auth.crypt import RSASigner
 from google.auth.exceptions import RefreshError as GoogleRefreshError
 from google.auth.transport.requests import AuthorizedSession
 from google.auth.transport.requests import Request as SessionRequest
 from google.oauth2 import credentials as user_credentials
 from google.oauth2 import service_account
 from google_auth_httplib2 import AuthorizedHttp, Request
-from google_auth_oauthlib.flow import InstalledAppFlow, WSGITimeoutError
 from googleapiclient.discovery import build
-from oauthlib.oauth2 import AccessDeniedError, OAuth2Error
 from requests.adapters import HTTPAdapter
 
 from ._credentials import (
@@ -364,10 +359,15 @@ class GoogleAuth(ApiAttributeMixin):
         if port_numbers is None:
             port_numbers = (8080, 8090)
         if launch_browser:
+            import webbrowser
+
             try:
                 webbrowser.get()
             except webbrowser.Error:
                 launch_browser = False
+        from google_auth_oauthlib.flow import WSGITimeoutError
+        from oauthlib.oauth2 import AccessDeniedError, OAuth2Error
+
         for port in port_numbers:
             try:
                 credentials = self.flow.run_local_server(
@@ -416,6 +416,9 @@ class GoogleAuth(ApiAttributeMixin):
                 "subject": config.get("client_user_email"),
             }
             if "client_pkcs12_file_path" in config:
+                from cryptography.hazmat.primitives.serialization import pkcs12
+                from google.auth.crypt import RSASigner
+
                 with open(config["client_pkcs12_file_path"], "rb") as stream:
                     key, _, _ = pkcs12.load_key_and_certificates(
                         stream.read(), b"notasecret"
@@ -756,6 +759,8 @@ class GoogleAuth(ApiAttributeMixin):
         if not self._oauth_client_loaded():
             self._reject_service_settings()
             self.LoadClientConfig()
+        from google_auth_oauthlib.flow import InstalledAppFlow
+
         redirect_uri = self.client_config["redirect_uri"]
         if redirect_uri == "urn:ietf:wg:oauth:2.0:oob":
             redirect_uri = "http://localhost"
@@ -847,6 +852,8 @@ class GoogleAuth(ApiAttributeMixin):
             self._require_cache_from_creation(saving=True)
         if self.flow is None:
             self.GetFlow()
+        from oauthlib.oauth2 import OAuth2Error
+
         try:
             self.flow.fetch_token(code=code)
             self._use_flow_credentials(self.flow.credentials)
