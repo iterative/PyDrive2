@@ -63,7 +63,8 @@ def test_get_content_of_non_downloadable_file(mock_drive, kind):
     )
     with pytest.raises(FileNotDownloadableError):
         drive.CreateFile({"id": "file"}).GetContentString()
-    assert len(requests) == 1
+    (metadata,) = requests
+    assert query(metadata)["alt"] == ["json"]
 
 
 def test_cached_workspace_content_uses_export(mock_drive):
@@ -142,6 +143,34 @@ def test_upload_rejects_listed_file_without_id(mock_drive):
     assert [request[1] for request in requests] == ["GET"]
 
 
+def test_upload_sends_only_properties_edited_in_place_on_a_listed_file(
+    mock_drive,
+):
+    item = {
+        "id": "existing",
+        "name": "unchanged",
+        "properties": {"stage": "draft"},
+        "appProperties": {"sync": "pending"},
+    }
+    drive, requests = mock_drive(
+        response({"files": [item]}), response({"id": item["id"]})
+    )
+    (file,) = drive.ListFile(
+        {"fields": "files(id,name,properties,appProperties)"}
+    ).GetList()
+    file["properties"]["stage"] = "final"
+    file["appProperties"]["sync"] = "done"
+    file.Upload()
+
+    _, update = requests
+    assert update[1] == "PATCH"
+    assert urlsplit(update[0]).path == "/drive/v3/files/existing"
+    assert json.loads(update[2]) == {
+        "properties": {"stage": "final"},
+        "appProperties": {"sync": "done"},
+    }
+
+
 def test_upload_after_an_in_place_edit_of_content_hints_sends_them(
     mock_drive,
 ):
@@ -156,21 +185,6 @@ def test_upload_after_an_in_place_edit_of_content_hints_sends_them(
     assert json.loads(update[2]) == {
         "contentHints": {"indexableText": "final"}
     }
-
-
-def test_upload_updates_listed_file_with_id(mock_drive):
-    drive, requests = mock_drive(
-        response({"files": [{"id": "existing", "name": "original"}]}),
-        response({"id": "existing", "name": "renamed"}),
-    )
-    (file,) = drive.ListFile({"fields": "files(id,name)"}).GetList()
-    file["name"] = "renamed"
-    file.Upload()
-    listing, update = requests
-    assert listing[1] == "GET"
-    assert update[1] == "PATCH"
-    assert urlsplit(update[0]).path == "/drive/v3/files/existing"
-    assert json.loads(update[2]) == {"name": "renamed"}
 
 
 def test_move_fetches_current_parent_after_projected_update(mock_drive):
@@ -315,20 +329,6 @@ def test_insert_permission_rejects_a_drive_v2_field_before_signing_in(
         drive.CreateFile({"id": "file"}).InsertPermission(permission)
 
 
-def test_upload_sends_drive_v3_parents_and_properties(mock_drive):
-    drive, requests = mock_drive(response({"id": "new"}))
-    metadata = {
-        "name": "new",
-        "parents": ["folder"],
-        "properties": {"k": "v"},
-        "appProperties": {"private": "v"},
-        "modifiedTime": "2001-02-03T04:05:06.000Z",
-    }
-    drive.CreateFile(metadata).Upload()
-    (create,) = requests
-    assert json.loads(create[2]) == metadata
-
-
 @pytest.mark.parametrize(
     ("field", "replacement"),
     [
@@ -389,6 +389,7 @@ def test_copy_sets_name_and_parent(mock_drive):
     assert copy.uploaded and copy["id"] == "copy"
     (request,) = requests
     assert urlsplit(request[0]).path.endswith("/files/source/copy")
+    assert query(request)["fields"] == [DEFAULT_FILE_FIELDS]
     assert json.loads(request[2]) == {
         "name": "second",
         "parents": ["destination"],
@@ -701,32 +702,18 @@ def test_uploading_a_stream_that_ends_early_raises_and_sends_nothing(
     assert not requests
 
 
-def test_uploading_a_small_email_file_sends_its_bytes_unchanged(
-    mock_drive, tmp_path
-):
-    message = (
-        "Subject: caf\u00e9\r\nContent-Transfer-Encoding: 8bit\r\n\r\ncaf\u00e9\r\n"
-    ).encode()
-    source = tmp_path / "mail.eml"
-    source.write_bytes(message)
-    sent = []
-
-    def keep_body(request):
-        body = request[2]
-        if hasattr(body, "read"):
-            sent.append(body.read())
-
+@pytest.mark.parametrize("mime_type", ["message/rfc822", "multipart/mixed"])
+def test_small_mime_messages_use_resumable_upload(mock_drive, mime_type):
     drive, requests = mock_drive(
         ({"status": "200", "location": "https://example.test/session"}, ""),
         response({"id": "file"}),
-        on_request=keep_body,
     )
-    file = drive.CreateFile()
-    file.SetContentFile(source)
-    assert file["mimeType"] == "message/rfc822"
+    file = drive.CreateFile({"mimeType": mime_type})
+    file.SetContentString("small")
     file.Upload()
-    assert query(requests[0])["uploadType"] == ["resumable"]
-    assert sent == [message]
+    start, body = requests
+    assert query(start)["uploadType"] == ["resumable"]
+    assert body[:2] == ("https://example.test/session", "PUT")
 
 
 @pytest.mark.parametrize("existing", [False, True], ids=["create", "update"])

@@ -139,17 +139,27 @@ def test_get_list_returns_a_folder_with_the_files(
         pydrive_retry(folder1.Delete)
 
 
+@pytest.mark.parametrize(
+    "fields,edit",
+    [
+        (None, {"description": "after"}),
+        ("files(id,name)", {"name": "renamed"}),
+    ],
+    ids=["default", "id-name"],
+)
 def test_upload_after_editing_a_listed_file_sends_only_the_edited_field(
-    service_auth, new_file, monkeypatch
+    service_auth, new_file, monkeypatch, fields, edit
 ):
     drive = GoogleDrive(service_auth)
     name = test_util.CreateRandomFileName()
     created = new_file({"name": name, "description": "before"})
     pydrive_retry(created.Upload)
     ids_once_listed(drive, name, [created["id"]])
-    query = f"name = '{name}' and trashed = false"
-    (listed,) = pydrive_retry(drive.ListFile({"q": query}).GetList)
-    listed["description"] = "after"
+    params = {"q": f"name = '{name}' and trashed = false"}
+    if fields is not None:
+        params["fields"] = fields
+    (listed,) = pydrive_retry(drive.ListFile(params).GetList)
+    listed.update(edit)
     http = service_auth.thread_local.http
     send = http.request
     bodies = []
@@ -162,7 +172,8 @@ def test_upload_after_editing_a_listed_file_sends_only_the_edited_field(
     monkeypatch.setattr(http, "request", record)
     pydrive_retry(listed.Upload)
     monkeypatch.undo()
-    assert bodies[-1] == {"description": "after"}
+    assert bodies[-1] == edit
     fetched = drive.CreateFile({"id": created["id"]})
     pydrive_retry(fetched.FetchMetadata)
-    assert (fetched["name"], fetched["description"]) == (name, "after")
+    expected = {"name": name, "description": "before"} | edit
+    assert {key: fetched[key] for key in expected} == expected

@@ -22,11 +22,13 @@ from pydrive2.test.test_util import (
 pytestmark = pytest.mark.drive
 
 
-def test_01_About_Request(service_auth):
+def test_get_about_returns_only_the_requested_fields(service_auth):
     drive = GoogleDrive(service_auth)
-
-    about_object = pydrive_retry(drive.GetAbout)
-    assert about_object is not None
+    about = pydrive_retry(drive.GetAbout)
+    assert about["kind"] == "drive#about"
+    assert set(pydrive_retry(drive.GetAbout, fields=None)) == set(about)
+    projected = pydrive_retry(drive.GetAbout, fields="user/displayName")
+    assert projected == {"user": {"displayName": about["user"]["displayName"]}}
 
 
 def test_get_about_with_a_field_drive_rejects_raises_api_request_error(
