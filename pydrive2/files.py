@@ -874,13 +874,15 @@ class GoogleDriveFile(ApiResource):
         metadata = self._Execute(request)
         # Edits made before this read are still waiting for an upload.
         pending = self.GetChanges()
-        # The ID is not one of them: Drive found the file under it.
+        # The ID and resource key are not edits: Drive found the file under them.
         pending.pop("id", None)
+        resource_key = pending.pop("resourceKey", None)
         self.uploaded = True
         # What Drive is known to hold: earlier answers, then this one.
-        self.metadata = _saved_copy(
-            {**self.metadata, "id": file_id, **metadata}
-        )
+        baseline = {**self.metadata, "id": file_id}
+        if resource_key is not None:
+            baseline["resourceKey"] = resource_key
+        self.metadata = _saved_copy({**baseline, **metadata})
         self.update(metadata)
         self.update(pending)
         self["id"] = self.metadata["id"]
@@ -936,6 +938,7 @@ class GoogleDriveFile(ApiResource):
                 params["fields"] = _ensure_field(params["fields"], "mimeType")
         if file_id:
             body.pop("id", None)
+            body.pop("resourceKey", None)
             if "parents" in body:
                 self._MoveParents(body.pop("parents"), params)
             request = files.update(fileId=file_id, body=body, **params)
