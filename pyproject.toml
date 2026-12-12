@@ -29,10 +29,10 @@ dependencies = [
     "google-auth-oauthlib>=1.5.0",
     "filelock>=3.30.0",
     "httplib2>=0.21.0",
-    "oauthlib>=3.0.0",
+    "oauthlib>=3.2.2",
     "PyYAML>=6.0.1",
-    "requests>=2.20.0",
-    "cryptography>=3.4",
+    "requests>=2.32.4",
+    "cryptography>=42.0.4",
     "pywin32>=305; sys_platform == 'win32'",
 ]
 license = "Apache-2.0"
