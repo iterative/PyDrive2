@@ -10,13 +10,6 @@ from urllib.parse import urlsplit
 import fsspec
 import pytest
 
-import pydrive2.apiattr
-import pydrive2.auth
-import pydrive2.drive
-import pydrive2.files
-import pydrive2.fs
-import pydrive2.fs.spec
-import pydrive2.settings
 from pydrive2.auth import AuthError
 from pydrive2.files import ApiRequestError
 from pydrive2.fs import GDriveAuthError, GDriveFileSystem
@@ -253,26 +246,33 @@ def test_filesystem_login_failure_can_be_caught_as_an_auth_error(tmp_path):
 
 
 def test_public_api_exports():
-    assert GDriveAuthError is pydrive2.fs.spec.GDriveAuthError
-    assert pydrive2.fs.__all__ == ["GDriveAuthError", "GDriveFileSystem"]
-    assert "InvalidCredentialsError" in pydrive2.auth.__all__
-    for module in (
-        pydrive2.apiattr,
-        pydrive2.auth,
-        pydrive2.drive,
-        pydrive2.files,
-        pydrive2.settings,
-        pydrive2.fs,
-        pydrive2.fs.spec,
-    ):
+    modules = {
+        name: importlib.import_module(name)
+        for name in (
+            "pydrive2.apiattr",
+            "pydrive2.auth",
+            "pydrive2.drive",
+            "pydrive2.files",
+            "pydrive2.settings",
+            "pydrive2.fs",
+            "pydrive2.fs.spec",
+        )
+    }
+    assert GDriveAuthError is modules["pydrive2.fs.spec"].GDriveAuthError
+    assert modules["pydrive2.fs"].__all__ == [
+        "GDriveAuthError",
+        "GDriveFileSystem",
+    ]
+    assert "InvalidCredentialsError" in modules["pydrive2.auth"].__all__
+    for module in modules.values():
         assert hasattr(module, "__all__")
         assert module.__all__
         for name in module.__all__:
             assert hasattr(module, name), f"{module.__name__} missing {name}"
-    assert not hasattr(pydrive2.settings, "SafeLoader")
-    assert not hasattr(pydrive2.fs.spec, "COMMON_SETTINGS")
-    assert not hasattr(pydrive2.files, "IoBuffer")
-    assert not hasattr(pydrive2.files, "WORKSPACE_EXPORT_TYPES")
+    assert not hasattr(modules["pydrive2.settings"], "SafeLoader")
+    assert not hasattr(modules["pydrive2.fs.spec"], "COMMON_SETTINGS")
+    assert not hasattr(modules["pydrive2.files"], "IoBuffer")
+    assert not hasattr(modules["pydrive2.files"], "WORKSPACE_EXPORT_TYPES")
     assert importlib.import_module("pydrive2.fs._cache") is not None
     with pytest.raises(ModuleNotFoundError):
         importlib.import_module("pydrive2.fs.cache")
