@@ -51,6 +51,7 @@ WORKSPACE_EXPORT_TYPES = frozenset(
         "application/vnd.google-apps.drawing",
     }
 )
+_ROOT_ALIASES = frozenset({"root", "appDataFolder"})
 
 # Drive v3 ignores fields it does not know, so these would be dropped silently.
 _V2_FILE_FIELDS = {
@@ -964,14 +965,16 @@ class GoogleDriveFile(ApiResource):
     def _MoveParents(self, parents, params):
         """Translate a changed parent list into Drive v3 update parameters."""
         previous = self.metadata.get("parents")
-        if previous is None:
+        if previous is None or any(
+            parent in _ROOT_ALIASES for parent in previous
+        ):
             request = self.auth.service.files().get(
                 fileId=self._FileId(), fields="parents", supportsAllDrives=True
             )
             previous = self._Execute(request).get("parents", [])
         if (
             parents
-            and parents[0] in {"root", "appDataFolder"}
+            and parents[0] in _ROOT_ALIASES
             and parents[0] not in previous
         ):
             root = self.auth.service.files().get(
