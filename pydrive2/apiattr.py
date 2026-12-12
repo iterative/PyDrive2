@@ -9,7 +9,7 @@ class ApiAttribute:
         """
         self.name = name
 
-    def __get__(self, obj, type=None):
+    def __get__(self, obj, objtype=None):
         """Accesses value of this attribute."""
         if obj is None:
             return self
@@ -18,8 +18,6 @@ class ApiAttribute:
     def __set__(self, obj, value):
         """Write value of this attribute."""
         obj.attr[self.name] = value
-        if obj.dirty.get(self.name) is not None:
-            obj.dirty[self.name] = True
 
     def __delete__(self, obj):
         """Delete value of this attribute."""
@@ -31,7 +29,6 @@ class ApiAttributeMixin:
 
     def __init__(self):
         self.attr = {}
-        self.dirty = {}
         self.http = None  # Any element may make requests and will require this
         # field.
 
@@ -45,8 +42,6 @@ class ApiResource(dict):
     """
 
     __slots__ = ("metadata",)
-
-    auth = ApiAttribute("auth")
 
     def __init__(self, *args, **kwargs):
         """Create an instance of ApiResource."""
@@ -76,10 +71,7 @@ class ApiResource(dict):
         """
         dirty = {}
         for key in self:
-            if (
-                self.metadata.get(key) is None
-                or self.metadata[key] != self[key]
-            ):
+            if key not in self.metadata or self.metadata[key] != self[key]:
                 dirty[key] = self[key]
         return dirty
 
@@ -90,7 +82,7 @@ class ApiResourceList(ApiAttributeMixin, ApiResource):
     Inherits ApiResource and builds iterator to list any API resource.
     """
 
-    metadata = ApiAttribute("metadata")
+    auth = ApiAttribute("auth")
 
     def __init__(self, auth=None, metadata=None):
         """Create an instance of ApiResourceList.
@@ -103,7 +95,6 @@ class ApiResourceList(ApiAttributeMixin, ApiResource):
         ApiAttributeMixin.__init__(self)
         ApiResource.__init__(self)
         self.auth = auth
-        self.UpdateMetadata()
         if metadata:
             self.update(metadata)
 
