@@ -95,6 +95,13 @@ _LIST_ALL_SCOPES = {
     for suffix in ("", ".readonly", ".metadata", ".metadata.readonly")
 }
 _APP_DATA_SCOPES = {_DRIVE_SCOPE + ".appdata", _DRIVE_SCOPE + ".appfolder"}
+_APP_DATA_TRASH_ERROR = (
+    "appDataFolder does not support Trash; "
+    "pass trash_only=False to delete permanently"
+)
+_DELETE_PERMISSION_REASONS = frozenset(
+    {"insufficientFilePermissions", "cannotDeleteFile", "forbidden"}
+)
 _EXPORT_REFUSALS = _EXPORT_FORMAT_REFUSALS | {
     "cannotDownloadFile",
     "exportSizeLimitExceeded",
@@ -1294,7 +1301,7 @@ class GDriveFileSystem(AbstractFileSystem):
         if self.root == "appDataFolder":
             params["spaces"] = "appDataFolder"
         elif self.root != "root":
-            metadata = self._get_root_metadata(missing_error=PermissionError)
+            metadata = self._get_root_metadata()
             if "appDataFolder" in metadata.get("spaces", ()):
                 params["spaces"] = "appDataFolder"
             elif metadata.get("driveId"):
@@ -1325,7 +1332,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 return cached
             item = self.client.CreateFile({"id": self.root})
             try:
-                with _translate_not_found(self.root):
+                with _translate_not_found(path or self.root):
                     item.FetchMetadata(f"{fields},spaces")
             except FileNotFoundError as exc:
                 with self._dirs.lock:
@@ -1529,7 +1536,7 @@ class GDriveFileSystem(AbstractFileSystem):
             return _select_item_id(path, match.folders)
         if create and self.root not in _ROOT_ALIASES:
             # Drive accepts new files in a trashed folder.
-            self._get_root_metadata(missing_error=PermissionError)
+            self._get_root_metadata(path)
         match, _ = self._lookup_path(base)
         return _select_item_id(path, match.ids)
 
@@ -2526,8 +2533,9 @@ class GDriveFileSystem(AbstractFileSystem):
         self, path, replaced, replacement_id, match, observed
     ):
         """Best-effort removal after the replacement is already at the path."""
+        full_path = posixpath.join(self.root, path)
         try:
-            self._gdrive_delete_file(replaced.id)
+            self._gdrive_delete_file(replaced.id, path=full_path)
         except (
             OSError,
             HTTPException,
@@ -2536,17 +2544,26 @@ class GDriveFileSystem(AbstractFileSystem):
             AuthError,
         ) as error:
             if not _is_not_found(error):
-                if isinstance(error, ApiRequestError):
-                    reason = error.GetField("reason") or error.error.get(
-                        "message", ""
+                api_error = (
+                    error
+                    if isinstance(error, ApiRequestError)
+                    else error.__cause__
+                    if isinstance(error.__cause__, ApiRequestError)
+                    else None
+                )
+                if api_error is not None:
+                    reason = api_error.GetField(
+                        "reason"
+                    ) or api_error.error.get("message", "")
+                    detail = (
+                        f"HTTP {api_error.error['code']} {reason}".rstrip()
                     )
-                    detail = f"HTTP {error.error['code']} {reason}".rstrip()
                 else:
                     detail = str(error)
                 logger.warning(
                     "Replacement at %r succeeded (replacement ID %s). "
                     "Could not confirm removal of old ID %s: %s",
-                    posixpath.join(self.root, path),
+                    full_path,
                     replacement_id,
                     replaced.id,
                     detail,
@@ -3217,7 +3234,15 @@ class GDriveFileSystem(AbstractFileSystem):
                 return metadata
         raise PermissionError(errno.EPERM, "Cannot remove a Drive root", path)
 
+    def _require_trash_supported(self, path):
+        if (
+            self._trash_only
+            and self._list_params.get("spaces") == "appDataFolder"
+        ):
+            raise PermissionError(errno.EACCES, _APP_DATA_TRASH_ERROR, path)
+
     def _check_removable_folder(self, item_id, path):
+        self._require_trash_supported(path)
         capability = "canTrash" if self._trash_only else "canDelete"
         action = "moved to the trash" if self._trash_only else "deleted"
         self._require_scopes_that_list_everything(path)
@@ -3289,7 +3314,9 @@ class GDriveFileSystem(AbstractFileSystem):
         with self._forget_if_gone(
             item_id, path, is_folder=is_folder, file=file
         ):
-            self._gdrive_delete_file(item_id, empty_directory=empty_directory)
+            self._gdrive_delete_file(
+                item_id, empty_directory=empty_directory, path=path
+            )
         self._forget_removed(item_id, path, is_folder=is_folder, file=file)
 
     @contextmanager
@@ -3302,16 +3329,19 @@ class GDriveFileSystem(AbstractFileSystem):
             self._forget_removed(item_id, path, is_folder=is_folder, file=file)
             raise
 
-    def _gdrive_delete_file(self, item_id, *, empty_directory=None):
+    def _gdrive_delete_file(self, item_id, *, empty_directory=None, path=None):
         attempts = count()
         with _unwrap_not_retried():
             _gdrive_retry(
                 self._gdrive_delete_once,
                 connection_failures=True,
                 delete_conflict_retries=0 if self._trash_only else 2,
-            )(item_id, empty_directory, attempts)
+            )(item_id, empty_directory, attempts, path)
 
-    def _gdrive_delete_once(self, item_id, empty_directory, attempts):
+    def _gdrive_delete_once(
+        self, item_id, empty_directory, attempts, path=None
+    ):
+        self._require_trash_supported(path)
         # it does not create a file on the remote
         item = self.client.CreateFile({"id": item_id})
         # On a repeat, a 404 means that an earlier attempt deleted the file
@@ -3332,27 +3362,36 @@ class GDriveFileSystem(AbstractFileSystem):
             if done_if_gone and _is_not_found(exc):
                 return
             http_error_code = exc.error.get("code", 0)
-            if (
-                http_error_code == 403
-                and self._list_params["corpora"] == "drive"
-                and (
-                    exc.GetField("reason") == "insufficientFilePermissions"
+            if http_error_code == 403:
+                reason = exc.GetField("reason")
+                if reason == "notSupportedForAppDataFolderFiles":
+                    raise PermissionError(
+                        errno.EACCES, _APP_DATA_TRASH_ERROR, path
+                    ) from exc
+                if (
+                    reason in _DELETE_PERMISSION_REASONS
                     or exc.GetField("location") == "file.permissions"
-                )
-            ):
-                raise PermissionError(
-                    "Insufficient permissions to {}. You should have {} "
-                    "access level for the used shared drive. More details "
-                    "at {}.".format(
+                ):
+                    action = (
                         "move the file into Trash"
                         if self._trash_only
-                        else "permanently delete the file",
-                        "Manager or Content Manager"
-                        if self._trash_only
-                        else "Manager",
-                        "https://support.google.com/a/answer/7337554",
+                        else "permanently delete the file"
                     )
-                ) from exc
+                    if self._list_params.get("corpora") == "drive":
+                        role = (
+                            "Manager or Content Manager"
+                            if self._trash_only
+                            else "Manager"
+                        )
+                        message = (
+                            f"Insufficient permissions to {action}. "
+                            f"You should have {role} access level for the "
+                            "used shared drive. More details at "
+                            "https://support.google.com/a/answer/7337554."
+                        )
+                    else:
+                        message = f"Insufficient permissions to {action}"
+                    raise PermissionError(errno.EACCES, message, path) from exc
             raise
 
 

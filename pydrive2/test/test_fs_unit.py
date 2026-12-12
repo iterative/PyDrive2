@@ -7866,3 +7866,235 @@ def test_rm_refreshes_a_glob_expanded_mount_before_deleting_children(
     with pytest.raises(FileNotFoundError):
         fs.rm("D/**", recursive=recursive, maxdepth=1 if recursive else None)
     assert all(method == "GET" for _, method, *_ in requests)
+
+
+@pytest.mark.parametrize(
+    ("root", "root_replies"),
+    [
+        ("appDataFolder", []),
+        (
+            "AppFolderID",
+            [
+                response(
+                    {
+                        "mimeType": FOLDER_MIME_TYPE,
+                        "spaces": ["appDataFolder"],
+                    }
+                )
+            ],
+        ),
+    ],
+    ids=["alias", "folder-id"],
+)
+def test_appdata_rm_file_with_trash_only_raises_clear_permission_error(
+    mock_drive, root, root_replies
+):
+    drive, requests = mock_drive(*root_replies, listing(NOTE))
+    fs = filesystem(drive, root, trash_only=True)
+    path = f"{root}/note"
+    with pytest.raises(
+        PermissionError,
+        match=(
+            "appDataFolder does not support Trash; "
+            "pass trash_only=False to delete permanently"
+        ),
+    ) as error:
+        fs.rm_file(path)
+    assert error.value.errno == errno.EACCES
+    assert error.value.filename == path
+    assert all(method == "GET" for _, method, *_ in requests)
+
+
+@pytest.mark.parametrize(
+    ("root", "root_replies"),
+    [
+        ("appDataFolder", []),
+        (
+            "AppFolderID",
+            [
+                response(
+                    {
+                        "mimeType": FOLDER_MIME_TYPE,
+                        "spaces": ["appDataFolder"],
+                    }
+                )
+            ],
+        ),
+    ],
+    ids=["alias", "folder-id"],
+)
+def test_appdata_recursive_rm_with_trash_only_raises_clear_permission_error(
+    mock_drive, root, root_replies
+):
+    drive, requests = mock_drive(*root_replies, listing(folder("dir", "D")))
+    fs = filesystem(drive, root, trash_only=True)
+    path = f"{root}/dir"
+    with pytest.raises(
+        PermissionError,
+        match=(
+            "appDataFolder does not support Trash; "
+            "pass trash_only=False to delete permanently"
+        ),
+    ) as error:
+        fs.rm(path, recursive=True)
+    assert error.value.errno == errno.EACCES
+    assert error.value.filename == path
+    assert [method for _, method, *_ in requests] == ["GET"] * (
+        len(root_replies) + 1
+    )
+
+
+def test_delete_translates_not_supported_for_appdata_403_to_permission_error(
+    mock_drive,
+):
+    drive, requests = mock_drive(
+        listing(NOTE),
+        error_response(403, "notSupportedForAppDataFolderFiles"),
+    )
+    fs = filesystem(drive, trash_only=True)
+    with pytest.raises(
+        PermissionError,
+        match=(
+            "appDataFolder does not support Trash; "
+            "pass trash_only=False to delete permanently"
+        ),
+    ) as error:
+        fs.rm_file("root/note")
+    assert error.value.errno == errno.EACCES
+    assert error.value.filename == "root/note"
+    assert isinstance(error.value.__cause__, ApiRequestError)
+    assert [method for _, method, *_ in requests] == ["GET", "PATCH"]
+
+
+def test_copy_replace_in_appdata_with_trash_only_warns_clearly(
+    mock_drive, caplog
+):
+    found = {"id": "B", "name": "item", "mimeType": "text/plain"}
+    drive, requests = mock_drive(
+        listing(found),
+        listing(dict(found, id="S", name="source")),
+        listing(found),
+        response(dict(found, id="A")),
+    )
+    fs = filesystem(drive, "appDataFolder", trash_only=True)
+    assert fs.exists("appDataFolder/item")
+    fs.cp_file("appDataFolder/source", "appDataFolder/item")
+
+    (warning,) = [r for r in caplog.records if r.name == "pydrive2.fs.spec"]
+    assert warning.levelno == logging.WARNING
+    assert "appDataFolder/item" in warning.message
+    assert "pass trash_only=False to delete permanently" in warning.message
+    assert not any(method in {"PATCH", "DELETE"} for _, method, *_ in requests)
+
+
+@pytest.mark.parametrize("trash_only", [True, False], ids=["trash", "delete"])
+@pytest.mark.parametrize(
+    "reply",
+    [
+        error_response(403, "insufficientFilePermissions"),
+        error_response(403, "cannotDeleteFile"),
+        error_response(403, "forbidden"),
+        (
+            {"status": "403"},
+            json.dumps(
+                {
+                    "error": {
+                        "code": 403,
+                        "errors": [
+                            {
+                                "reason": "other",
+                                "location": "file.permissions",
+                            }
+                        ],
+                    }
+                }
+            ),
+        ),
+    ],
+    ids=[
+        "insufficientFilePermissions",
+        "cannotDeleteFile",
+        "forbidden",
+        "file.permissions",
+    ],
+)
+def test_my_drive_delete_403_raises_permission_error(
+    mock_drive, trash_only, reply
+):
+    drive, requests = mock_drive(listing(NOTE), reply)
+    fs = filesystem(drive, trash_only=trash_only)
+    with pytest.raises(PermissionError) as error:
+        fs.rm_file("root/note")
+    assert error.value.errno == errno.EACCES
+    assert error.value.filename == "root/note"
+    assert "Manager" not in str(error.value)
+    assert isinstance(error.value.__cause__, ApiRequestError)
+    assert [method for _, method, *_ in requests] == [
+        "GET",
+        "PATCH" if trash_only else "DELETE",
+    ]
+
+
+@pytest.mark.parametrize("trash_only", [True, False], ids=["trash", "delete"])
+@pytest.mark.parametrize(
+    "reason",
+    ["insufficientFilePermissions", "cannotDeleteFile", "forbidden"],
+)
+def test_shared_drive_delete_403_reasons_raise_permission_error_with_role_hint(
+    mock_drive, trash_only, reason
+):
+    drive, requests = mock_drive(
+        response({"driveId": "shared", "mimeType": FOLDER_MIME_TYPE}),
+        listing(NOTE),
+        error_response(403, reason),
+    )
+    fs = filesystem(drive, "shared", trash_only=trash_only)
+    expected_role = (
+        "Manager or Content Manager" if trash_only else "Manager access level"
+    )
+    with pytest.raises(PermissionError, match=expected_role) as error:
+        fs.rm_file("shared/note")
+    assert error.value.errno == errno.EACCES
+    assert error.value.filename == "shared/note"
+    assert isinstance(error.value.__cause__, ApiRequestError)
+    assert [method for _, method, *_ in requests] == [
+        "GET",
+        "GET",
+        "PATCH" if trash_only else "DELETE",
+    ]
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        lambda fs: fs.info("MissingID/a.txt"),
+        lambda fs: fs.ls("MissingID/a.txt"),
+        lambda fs: fs.cat_file("MissingID/a.txt"),
+        lambda fs: fs.pipe_file("MissingID/a.txt", b"data"),
+        lambda fs: fs.rm_file("MissingID/a.txt"),
+        lambda fs: fs.rmdir("MissingID/a.txt"),
+    ],
+    ids=["info", "ls", "cat_file", "pipe_file", "rm_file", "rmdir"],
+)
+def test_path_under_a_deleted_folder_id_root_raises_file_not_found(
+    mock_drive, operation
+):
+    drive, requests = mock_drive(error_response(404, "notFound"))
+    with pytest.raises(FileNotFoundError):
+        operation(filesystem(drive, "MissingID"))
+    assert len(requests) == 1
+
+
+def test_exists_and_find_under_a_deleted_folder_id_root_report_missing(
+    mock_drive,
+):
+    drive, requests = mock_drive(
+        error_response(404, "notFound"),
+        error_response(404, "notFound"),
+        error_response(404, "notFound"),
+    )
+    fs = filesystem(drive, "MissingID")
+    assert not fs.exists("MissingID/a.txt")
+    assert fs.find("MissingID/a.txt") == []
+    assert fs.find("MissingID/a.txt", detail=True) == {}
+    assert len(requests) == 3
