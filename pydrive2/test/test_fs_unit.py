@@ -7866,3 +7866,280 @@ def test_rm_refreshes_a_glob_expanded_mount_before_deleting_children(
     with pytest.raises(FileNotFoundError):
         fs.rm("D/**", recursive=recursive, maxdepth=1 if recursive else None)
     assert all(method == "GET" for _, method, *_ in requests)
+
+
+@pytest.mark.parametrize("concurrent_op", ["mv", "rm_file"])
+def test_concurrent_move_or_remove_during_upload_cannot_poison_known_files(
+    mock_drive, concurrent_op
+):
+    item = dict(WRITTEN_FILE, id="A", parents=["D"])
+    other = dict(item, name="other")
+    replacement = dict(item, id="B")
+    concurrent_replies = (
+        [listing(), listing(item), response(other)]
+        if concurrent_op == "mv"
+        else [listing(item), response(dict(item, trashed=True))]
+    )
+    concurrent, _ = mock_drive(*concurrent_replies)
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        response(item),
+        listing(),
+        response(replacement),
+        *([response(other)] if concurrent_op == "mv" else []),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/dir")
+    threads = drive.auth.thread_local
+    writer_http = threads.http
+
+    def interrupt_upload(request):
+        if request[1] == "POST":
+            writer_http.on_request = None
+            threads.http = concurrent.auth.thread_local.http
+            try:
+                if concurrent_op == "mv":
+                    fs.mv("root/dir/item", "root/dir/other")
+                else:
+                    fs.rm_file("root/dir/item")
+            finally:
+                threads.http = writer_http
+
+    writer_http.on_request = interrupt_upload
+    fs.pipe_file("root/dir/item", b"first")
+    before = len(requests)
+    fs.pipe_file("root/dir/item", b"second")
+    assert sent(requests[before:]) == [("GET", "files"), ("POST", "files")]
+    if concurrent_op == "mv":
+        after = len(requests)
+        fs.pipe_file("root/dir/other", b"update moved")
+        assert sent(requests[after:]) == [("PATCH", "A")]
+
+
+@pytest.mark.parametrize("operation", ["cp_file", "mv"])
+@pytest.mark.parametrize("concurrent_op", ["mv", "rm_file"])
+@pytest.mark.parametrize("replace_existing", [False, True])
+def test_concurrent_move_or_remove_during_transfer_cannot_poison_known_files(
+    mock_drive, operation, concurrent_op, replace_existing
+):
+    old = dict(WRITTEN_FILE, id="O", parents=["D"])
+    item = dict(WRITTEN_FILE, id="A", parents=["D"])
+    source = dict(
+        item, id="S" if operation == "cp_file" else "A", name="source"
+    )
+    other = dict(item, name="other")
+    fresh = dict(item, id="B")
+    concurrent_replies = (
+        [listing(), listing(item), response(other)]
+        if concurrent_op == "mv"
+        else [listing(item), response(dict(item, trashed=True))]
+    )
+    concurrent, _ = mock_drive(*concurrent_replies)
+    transfer_lookups = (
+        [listing(source), *([listing(old)] if replace_existing else [])]
+        if operation == "cp_file"
+        else [listing(old) if replace_existing else listing(), listing(source)]
+    )
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        *([listing(old)] if replace_existing else []),
+        *transfer_lookups,
+        response(item),
+        *([response(dict(old, trashed=True))] if replace_existing else []),
+        listing(),
+        response(fresh),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/dir")
+    if replace_existing:
+        assert fs.exists("root/dir/item")
+    threads = drive.auth.thread_local
+    transfer_http = threads.http
+
+    def interrupt_transfer(request):
+        path = urlsplit(request[0]).path
+        if replace_existing:
+            should_trigger = request[1] == "PATCH" and path.endswith(
+                "/files/O"
+            )
+        elif operation == "cp_file":
+            should_trigger = request[1] == "POST" and path.endswith("/copy")
+        else:
+            should_trigger = request[1] == "PATCH" and path.endswith(
+                "/files/A"
+            )
+        if should_trigger:
+            transfer_http.on_request = None
+            threads.http = concurrent.auth.thread_local.http
+            try:
+                if concurrent_op == "mv":
+                    fs.mv("root/dir/item", "root/dir/other")
+                else:
+                    fs.rm_file("root/dir/item")
+            finally:
+                threads.http = transfer_http
+
+    transfer_http.on_request = interrupt_transfer
+    getattr(fs, operation)("root/dir/source", "root/dir/item")
+    before = len(requests)
+    fs.pipe_file("root/dir/item", b"second")
+    assert sent(requests[before:]) == [("GET", "files"), ("POST", "files")]
+
+
+@pytest.mark.parametrize("operation", ["pipe_file", "cp_file"])
+@pytest.mark.parametrize("when", ["during-post", "during-parent-lookup"])
+def test_concurrent_recursive_rm_during_write_does_not_resurrect_unplaced_entry(
+    mock_drive, operation, when
+):
+    item = dict(WRITTEN_FILE, id="A", parents=["D"])
+    source = dict(WRITTEN_FILE, id="S", name="source", parents=["RealRoot"])
+    remover, _ = mock_drive(
+        *(
+            [listing(folder("dir", "D"))]
+            if when == "during-parent-lookup"
+            else []
+        ),
+        response({"capabilities": {"canTrash": True}}),
+        listing(),
+        response({"trashed": True}),
+    )
+    drive, _ = mock_drive(
+        *([listing(folder("dir", "D"))] if when == "during-post" else []),
+        *([listing(source)] if operation == "cp_file" else []),
+        *(
+            [listing(folder("dir", "D"))]
+            if when == "during-parent-lookup"
+            else []
+        ),
+        response(item),
+    )
+    fs = filesystem(drive)
+    if when == "during-post":
+        assert fs.exists("root/dir")
+    threads = drive.auth.thread_local
+    writer_http = threads.http
+
+    def remove_dir_during_write(request):
+        if when == "during-post":
+            should_trigger = request[1] == "POST"
+        else:
+            should_trigger = "name='dir'" in query(request).get("q", [""])[0]
+        if should_trigger:
+            writer_http.on_request = None
+            threads.http = remover.auth.thread_local.http
+            try:
+                fs.rm("root/dir", recursive=True)
+            finally:
+                threads.http = writer_http
+
+    writer_http.on_request = remove_dir_during_write
+    if operation == "pipe_file":
+        fs.pipe_file("root/dir/item", b"first")
+    else:
+        fs.cp_file("root/source", "root/dir/item")
+    known = fs._dirs.known_files
+    assert known.get(["D"], "item") is None
+    assert not known._unplaced
+    assert "D" not in known._by_parent
+
+
+@pytest.mark.parametrize(
+    "operation", ["rm_file", "rm_recursive", "rm_bounded", "mv"]
+)
+def test_write_after_removing_or_moving_lower_duplicate_replaces_survivor(
+    mock_drive, operation
+):
+    a = dict(WRITTEN_FILE, id="A", parents=["D"])
+    b = dict(a, id="B")
+    moved = dict(a, name="moved")
+    if operation in ("rm_file", "rm_recursive"):
+        op_replies = [listing(a, b), response(dict(a, trashed=True))]
+    elif operation == "rm_bounded":
+        op_replies = [
+            listing(a, b),
+            listing(a, b),
+            response(dict(a, trashed=True)),
+        ]
+    else:
+        op_replies = [listing(), listing(a, b), response(moved)]
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        *op_replies,
+        response(b),
+        *([response(moved)] if operation == "mv" else []),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/dir")
+    if operation == "rm_file":
+        fs.rm_file("root/dir/item")
+    elif operation == "rm_recursive":
+        fs.rm("root/dir/item", recursive=True)
+    elif operation == "rm_bounded":
+        fs.rm("root/dir/item", recursive=True, maxdepth=1)
+    else:
+        fs.mv("root/dir/item", "root/dir/moved")
+
+    before = len(requests)
+    fs.pipe_file("root/dir/item", b"new")
+    assert sent(requests[before:]) == [("PATCH", "B")]
+    if operation == "mv":
+        after = len(requests)
+        fs.pipe_file("root/dir/moved", b"moved")
+        assert sent(requests[after:]) == [("PATCH", "A")]
+
+
+def test_write_after_removing_duplicate_with_hidden_parent_rechecks_survivor(
+    mock_drive,
+):
+    a = dict(WRITTEN_FILE, id="A", parents=["P"])
+    b_hidden = dict(WRITTEN_FILE, id="B")
+    b_placed = dict(b_hidden, parents=["Q"])
+    drive, requests = mock_drive(
+        listing(folder("dup", "P"), folder("dup", "Q")),
+        listing(a, b_hidden),
+        response(dict(a, trashed=True)),
+        listing(b_placed),
+        response(b_placed),
+    )
+    fs = filesystem(drive)
+    fs.rm_file("root/dup/item")
+    before = len(requests)
+    fs.pipe_file("root/dup/item", b"new")
+    assert sent(requests[before:]) == [("GET", "files"), ("PATCH", "B")]
+
+
+def test_concurrent_remove_of_duplicate_during_rm_file_does_not_restore_it(
+    mock_drive,
+):
+    a = dict(WRITTEN_FILE, id="A", parents=["D"])
+    b = dict(a, id="B")
+    c = dict(a, id="C")
+    concurrent, _ = mock_drive(listing(b), response(dict(b, trashed=True)))
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        listing(a, b),
+        response(dict(a, trashed=True)),
+        listing(),
+        response(c),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/dir")
+    threads = drive.auth.thread_local
+    first_http = threads.http
+
+    def remove_b_during_a_delete(request):
+        if request[1] == "PATCH" and urlsplit(request[0]).path.endswith(
+            "/files/A"
+        ):
+            first_http.on_request = None
+            threads.http = concurrent.auth.thread_local.http
+            try:
+                fs.rm_file("root/dir/item")
+            finally:
+                threads.http = first_http
+
+    first_http.on_request = remove_b_during_a_delete
+    fs.rm_file("root/dir/item")
+    before = len(requests)
+    fs.pipe_file("root/dir/item", b"new")
+    assert sent(requests[before:]) == [("GET", "files"), ("POST", "files")]

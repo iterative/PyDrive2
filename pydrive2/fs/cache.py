@@ -538,15 +538,11 @@ class KnownFiles:
     def add_replacement(
         self, parent, path, file_id, mime_type, parents, observed
     ):
-        """Remember a replacement unless an overtaken lookup left a lower ID cached."""
+        """Remember a replacement unless a concurrent mutation overtook it."""
         with self._dirs.lock:
-            if parents and observed != self.removal_state:
-                cached = self.get(parents, path.rpartition("/")[2])
-                if cached is not None and (
-                    cached.needs_lookup or cached.id < file_id
-                ):
-                    self.require_lookup(parents, path)
-                    return
+            if observed != self.removal_state:
+                self.recheck(dict.fromkeys((*parents, parent)), path, observed)
+                return
             self.add(parent, path, file_id, mime_type)
 
     def require_lookup(self, parents, path):
@@ -555,6 +551,22 @@ class KnownFiles:
         with self._dirs.lock:
             for parent in parents:
                 self._add((parent, name), path, None, None)
+
+    def recheck(self, parents, path, observed):
+        """Request a fresh lookup on parents that have not been detached."""
+        with self._dirs.lock:
+            targets = self._attached_parents(parents, observed)
+            if targets:
+                self.require_lookup(targets, path)
+
+    def _attached_parents(self, parents, observed):
+        if observed is None or observed[0] != self._dirs.generation:
+            return tuple(
+                p
+                for p in parents
+                if p == self._dirs.root or p in self._dirs.parents
+            )
+        return tuple(parents)
 
     def found(self, path, match, generation, revision):
         """Publish a lookup unless a folder change or file removal overtook it."""
@@ -655,6 +667,35 @@ class KnownFiles:
         """Identify the last invalidation and removal seen by a replacement."""
         return self._dirs.generation, self._last_removal
 
+    def _is_current_removal(self, parent, name, file_id, observed):
+        if observed is None or observed != self.removal_state:
+            return False
+        known = self._files.get((parent, name))
+        return file_id is None or known is None or known.id == file_id
+
+    def discard_from_match(
+        self, item, path, match, *, match_observed, observed=None
+    ):
+        """Forget a removed or moved file and preserve surviving duplicates."""
+        with self._dirs.lock:
+            match_current = self._is_current_removal(
+                item.parent, item.name, item.id, match_observed
+            )
+            result = self.discard_item(item, observed=observed)
+            if match is None:
+                return result
+            survivors = [other for other in match.files if other.id != item.id]
+            if not survivors:
+                return result
+            if match_current and all(
+                other.parent is not None for other in survivors
+            ):
+                for other in survivors:
+                    self.add(other.parent, path, other.id, other.mime_type)
+            else:
+                self.recheck(match.searched, path, match_observed)
+            return result
+
     def discard_item(self, item, *, observed=None):
         return self.discard(
             item.parent,
@@ -671,24 +712,17 @@ class KnownFiles:
     ):
         """Forget a target and advance a current observation past our own removal."""
         with self._dirs.lock:
-            current = observed is not None and observed == self.removal_state
+            current = self._is_current_removal(parent, name, file_id, observed)
             key = (parent, name)
             known = self._files.get(key)
-            if (
-                file_id is not None
-                and known is not None
-                and known.id != file_id
-            ):
-                # A later lookup learned a different file or requested a recheck.
-                current = False
-            else:
+            if file_id is None or known is None or known.id == file_id:
                 self._forget(key)
             if aliases_of is not None:
                 # An externally renamed file may still be cached under an old name.
                 for key in [
                     k
-                    for k, (file_id, _, _) in self._files.items()
-                    if file_id == aliases_of
+                    for k, (cached_id, _, _) in self._files.items()
+                    if cached_id == aliases_of
                 ]:
                     self._forget(key)
             self.revision += 1

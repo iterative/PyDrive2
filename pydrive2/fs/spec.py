@@ -551,6 +551,15 @@ class _PathMatch:
         return self.folders + [item.id for item in self.files]
 
 
+@dataclass(slots=True)
+class _RemovalTarget:
+    id: str
+    is_folder: bool
+    file: _ListedChild | None = None
+    match: _PathMatch | None = None
+    observed: tuple[int, int] | None = None
+
+
 class _PathResolver:
     """Resolve paths for one operation. A superseded lookup finishes uncached."""
 
@@ -1277,15 +1286,26 @@ class GDriveFileSystem(AbstractFileSystem):
                 self._root_metadata = {}
             self._dirs.invalidate(base)
 
-    def _forget_removed(self, item_id, path, *, is_folder, file=None):
+    def _forget_removed(
+        self,
+        item_id,
+        path,
+        *,
+        is_folder,
+        file=None,
+        match=None,
+        observed=None,
+    ):
+        _, base = self._split_mounted_path(path)
         with self._dirs.lock:
             if file is not None:
-                self._dirs.known_files.discard_item(file)
+                self._dirs.known_files.discard_from_match(
+                    file, base, match, match_observed=observed
+                )
             if item_id == self.root:
                 self.invalidate_cache(self.root)
             elif is_folder or item_id in self._dirs.parents:
                 super().invalidate_cache(path)
-                _, base = self._split_mounted_path(path)
                 self._dirs.removed(item_id, base)
 
     @property
@@ -2352,11 +2372,13 @@ class GDriveFileSystem(AbstractFileSystem):
         """Write a file, replacing one this filesystem knows at the path."""
         parent, name = self._split_file_path(rpath)
         _, parent_base = self._split_mounted_path(parent)
-        parents = (
-            self._resolver().directory(parent_base, create=True).folders
-            if parent_base
-            else [self._get_item_id(parent, create=True)]
-        )
+        if parent_base:
+            resolver = self._resolver()
+            parents = resolver.directory(parent_base, create=True).folders
+            dir_generation = resolver.generation
+        else:
+            dir_generation = self._dirs.generation
+            parents = [self._get_item_id(parent, create=True)]
         parent_id = min(parents)
         if callback:
             stream = _ReadProgress(stream, callback.relative_update)
@@ -2383,15 +2405,23 @@ class GDriveFileSystem(AbstractFileSystem):
                     if item is not None:
                         return item
                     candidates.remove(known.parent)
+                with self._dirs.lock:
+                    observed = (
+                        self._dirs.known_files.removal_state
+                        if dir_generation == self._dirs.generation
+                        else None
+                    )
                 item = self._gdrive_upload_fobj(name, parent_id, stream)
             self._dirs.file_added(parent_id, name, parent_path=parent_base)
             if parent_id in _ROOT_ALIASES and item.get("parents"):
                 self._alias_ids.setdefault(parent_id, item["parents"][0])
-            self._dirs.known_files.add(
+            self._dirs.known_files.add_replacement(
                 parent_id,
                 base,
                 item["id"],
                 item.get("mimeType"),
+                parents,
+                observed,
             )
             return item
 
@@ -2473,19 +2503,28 @@ class GDriveFileSystem(AbstractFileSystem):
             return
         parent, name = self._split_file_path(rpath)
         _, parent_base = self._split_mounted_path(parent)
-        parents = (
-            self._resolver().directory(parent_base, create=True).folders
-            if parent_base
-            else [self._get_item_id(parent, create=True)]
-        )
+        if parent_base:
+            resolver = self._resolver()
+            parents = resolver.directory(parent_base, create=True).folders
+            dir_generation = resolver.generation
+        else:
+            dir_generation = self._dirs.generation
+            parents = [self._get_item_id(parent, create=True)]
         parent_id = min(parents)
         with self._writing_to(parent_id, base):
             replaced = None
             match = _PathMatch([])
-            observed = self._dirs.known_files.removal_state
+            with self._dirs.lock:
+                observed = (
+                    self._dirs.known_files.removal_state
+                    if dir_generation == self._dirs.generation
+                    else None
+                )
             if self._dirs.known_files.get(parents, name) is not None:
                 # Look again, so only a file still at the path is removed.
                 match, observed = self._lookup_replacement(base)
+                if dir_generation != self._dirs.generation:
+                    observed = None
                 if not match.folders:
                     replaced = min(
                         match.files, key=attrgetter("id"), default=None
@@ -2552,25 +2591,17 @@ class GDriveFileSystem(AbstractFileSystem):
                     detail,
                 )
                 if replaced.id < replacement_id:
-                    self._dirs.known_files.require_lookup(match.searched, path)
+                    self._dirs.known_files.recheck(
+                        match.searched, path, observed
+                    )
                 return observed
-        with self._dirs.lock:
-            known = self._dirs.known_files
-            current = known.discard_item(replaced, observed=observed)
-            survivors = [
-                item for item in match.files if item.id != replaced.id
-            ]
-            # An interrupted lookup cannot tell us which lower IDs survived.
-            if any(
-                item.parent is None
-                or (current is None and item.id < replacement_id)
-                for item in survivors
-            ):
-                known.require_lookup(match.searched, path)
-            elif current is not None:
-                for item in survivors:
-                    known.add(item.parent, path, item.id, item.mime_type)
-            return current
+        return self._dirs.known_files.discard_from_match(
+            replaced,
+            path,
+            match,
+            match_observed=observed,
+            observed=observed,
+        )
 
     def _gdrive_copy_file(self, source_id, parent_id, name):
         source = self.client.CreateFile({"id": source_id})
@@ -2615,7 +2646,10 @@ class GDriveFileSystem(AbstractFileSystem):
         _, source = self._split_mounted_path(path1)
         _, destination = self._split_mounted_path(dst_path)
         _, parent_path = self._split_mounted_path(dst_parent)
+        source_observed = self._dirs.known_files.removal_state
         match, generation = self._lookup_path(source)
+        if not match.searched or generation != source_observed[0]:
+            source_observed = None
         file1_id = _select_item_id(path1, match.ids)
         if target_match is None:
             if source == destination:
@@ -2677,8 +2711,12 @@ class GDriveFileSystem(AbstractFileSystem):
             self._dirs.file_added(
                 destination_parent, dst_name, parent_path=parent_path
             )
-            observed = self._dirs.known_files.discard_item(
-                moved, observed=observed
+            observed = self._dirs.known_files.discard_from_match(
+                moved,
+                source,
+                match,
+                match_observed=source_observed,
+                observed=observed,
             )
             try:
                 # The old target goes only after the move has succeeded.
@@ -3082,7 +3120,7 @@ class GDriveFileSystem(AbstractFileSystem):
             )
 
     def _lookup_removal_target(self, path, *, recursive=False):
-        """Return the ID, folder flag and any file entry needed for eviction."""
+        """Return the ID, folder flag and any file context needed for eviction."""
         root, base = self._split_mounted_path(path)
         if not base:
             is_folder = (
@@ -3090,8 +3128,8 @@ class GDriveFileSystem(AbstractFileSystem):
                 or self._get_root_metadata(path).get("mimeType")
                 == FOLDER_MIME_TYPE
             )
-            return root, is_folder, None
-        match, _ = self._lookup_path(base)
+            return _RemovalTarget(root, is_folder)
+        match, observed = self._lookup_replacement(base)
         item_id = _select_item_id(path, match.ids)
         is_folder = item_id in match.folders
         if len(match.ids) > 1 and match.folders and (is_folder or recursive):
@@ -3099,7 +3137,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 errno.EEXIST, "Ambiguous Drive path; use the folder ID", path
             )
         file = next((item for item in match.files if item.id == item_id), None)
-        return item_id, is_folder, file
+        return _RemovalTarget(item_id, is_folder, file, match, observed)
 
     def rm(self, path, recursive=False, maxdepth=None):
         """Remove files, and with recursive=True whole folders.
@@ -3141,28 +3179,33 @@ class GDriveFileSystem(AbstractFileSystem):
         if bounded:
             self._rm_bounded(items)
             return
-        targets: dict[str, tuple[str, bool, _ListedChild | None]] = {}
+        targets: dict[str, tuple[str, _RemovalTarget]] = {}
         folders: set[str] = set()
         # A folder sorts before what is in it, which goes with the folder.
         for item in items:
             if not folders.isdisjoint(_ancestors(item)):
                 continue
             # Like rmdir, refuse a path that two folders share.
-            item_id, is_folder, file = self._lookup_removal_target(
-                item, recursive=True
-            )
-            targets.setdefault(item_id, (item, is_folder, file))
-            if is_folder:
+            target = self._lookup_removal_target(item, recursive=True)
+            targets.setdefault(target.id, (item, target))
+            if target.is_folder:
                 folders.add(item)
-        for item_id, (item, is_folder, _) in targets.items():
-            if is_folder:
+        for item_id, (item, target) in targets.items():
+            if target.is_folder:
                 self._check_removable_folder(item_id, item)
-        for item_id, (item, is_folder, file) in targets.items():
-            self._remove(item_id, item, is_folder=is_folder, file=file)
+        for item_id, (item, target) in targets.items():
+            self._remove(
+                item_id,
+                item,
+                is_folder=target.is_folder,
+                file=target.file,
+                match=target.match,
+                observed=target.observed,
+            )
 
     def _rm_bounded(self, paths):
         folders = set()
-        targets: dict[str, tuple[str, bool, _ListedChild | None]] = {}
+        targets: dict[str, tuple[str, _RemovalTarget]] = {}
         for path in paths:  # expand_path sorts parents before their children.
             if posixpath.dirname(path) in folders:
                 # expand_path collapses duplicate names. Inside a selected
@@ -3180,27 +3223,30 @@ class GDriveFileSystem(AbstractFileSystem):
                         path,
                     )
                 for entry in match.files:
-                    targets[entry.id] = (path, False, entry)
+                    targets[entry.id] = (
+                        path,
+                        _RemovalTarget(entry.id, False, entry),
+                    )
                 if not match.folders:
                     continue
-                item_id, is_folder, file = match.folders[0], True, None
+                target = _RemovalTarget(match.folders[0], True)
             else:
-                item_id, is_folder, file = self._lookup_removal_target(
-                    path, recursive=True
-                )
-            if is_folder:
+                target = self._lookup_removal_target(path, recursive=True)
+            if target.is_folder:
                 self._require_scopes_that_list_everything(path)
                 folders.add(path)
-            targets[item_id] = (path, is_folder, file)
+            targets[target.id] = (path, target)
 
-        for item_id, (path, is_folder, file) in reversed(targets.items()):
+        for item_id, (path, target) in reversed(targets.items()):
             try:
                 self._remove(
                     item_id,
                     path,
-                    is_folder=is_folder,
-                    file=file,
-                    empty_directory=path if is_folder else None,
+                    is_folder=target.is_folder,
+                    file=target.file,
+                    match=target.match,
+                    observed=target.observed,
+                    empty_directory=path if target.is_folder else None,
                 )
             except _DirectoryNotEmpty:
                 # Its remaining children and their ancestors stay in place.
@@ -3273,33 +3319,71 @@ class GDriveFileSystem(AbstractFileSystem):
 
     def rm_file(self, path):
         self._refuse_drive_root(path, fresh=True)
-        item_id, is_folder, file = self._lookup_removal_target(path)
+        target = self._lookup_removal_target(path)
         # Like rmdir, a folder is removed only when it is empty.
         self._remove(
+            target.id,
+            path,
+            is_folder=target.is_folder,
+            file=target.file,
+            match=target.match,
+            observed=target.observed,
+            empty_directory=path if target.is_folder else None,
+        )
+
+    def _remove(
+        self,
+        item_id,
+        path,
+        *,
+        is_folder,
+        file=None,
+        match=None,
+        observed=None,
+        empty_directory=None,
+    ):
+        with self._forget_if_gone(
             item_id,
             path,
             is_folder=is_folder,
             file=file,
-            empty_directory=path if is_folder else None,
-        )
-
-    def _remove(
-        self, item_id, path, *, is_folder, file=None, empty_directory=None
-    ):
-        with self._forget_if_gone(
-            item_id, path, is_folder=is_folder, file=file
+            match=match,
+            observed=observed,
         ):
             self._gdrive_delete_file(item_id, empty_directory=empty_directory)
-        self._forget_removed(item_id, path, is_folder=is_folder, file=file)
+        self._forget_removed(
+            item_id,
+            path,
+            is_folder=is_folder,
+            file=file,
+            match=match,
+            observed=observed,
+        )
 
     @contextmanager
-    def _forget_if_gone(self, item_id, path, *, is_folder, file=None):
+    def _forget_if_gone(
+        self,
+        item_id,
+        path,
+        *,
+        is_folder,
+        file=None,
+        match=None,
+        observed=None,
+    ):
         """Raise FileNotFoundError for an item another client removed."""
         try:
             with _translate_not_found(path):
                 yield
         except FileNotFoundError:
-            self._forget_removed(item_id, path, is_folder=is_folder, file=file)
+            self._forget_removed(
+                item_id,
+                path,
+                is_folder=is_folder,
+                file=file,
+                match=match,
+                observed=observed,
+            )
             raise
 
     def _gdrive_delete_file(self, item_id, *, empty_directory=None):
