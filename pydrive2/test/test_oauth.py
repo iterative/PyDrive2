@@ -1,6 +1,9 @@
 import json
 import os
 import re
+from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 from cryptography.hazmat.primitives import serialization
@@ -17,15 +20,29 @@ from pydrive2.test.test_util import (
 
 
 @pytest.mark.manual
-def test_01_LocalWebserverAuthWithClientConfigFromFile(tmp_path):
-    # Test if authentication works with config read from file
-    ga = GoogleAuth(
-        settings=auth_test_settings("test_oauth_test_01.yaml", tmp_path)
-    )
-    ga.LocalWebserverAuth()
-    assert not ga.access_token_expired
-    # Test if correct credentials file is created
-    CheckCredentialsFile(ga.settings["save_credentials_file"])
+def test_01_LocalWebserverAuthWithClientConfigFromFile(tmp_path, monkeypatch):
+    # Remove the refresh token even when pytest retains its temporary files.
+    with TemporaryDirectory(dir=tmp_path) as directory:
+        settings = auth_test_settings(
+            "test_oauth_test_01.yaml", Path(directory)
+        )
+        settings["get_refresh_token"] = True
+        auth = GoogleAuth(settings=settings)
+        auth.LocalWebserverAuth()
+        assert not auth.access_token_expired
+        cache = settings["save_credentials_file"]
+        CheckCredentialsFile(cache)
+
+        # Simulate returning after the saved access token expired.
+        auth.credentials.expiry = datetime(2000, 1, 1)
+        auth.SaveCredentials()
+        monkeypatch.setenv("GDRIVE_NON_INTERACTIVE", "1")
+        resumed = GoogleAuth(settings_file=None)
+        resumed.LoadCredentialsFile(cache)
+        assert resumed.access_token_expired
+        about = pydrive_retry(GoogleDrive(resumed).GetAbout, fields="kind")
+        assert about == {"kind": "drive#about"}
+        CheckCredentialsFile(cache)
 
 
 @pytest.mark.manual

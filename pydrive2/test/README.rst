@@ -67,5 +67,10 @@ settings. Run the desired test by node ID, for example:
 
     python -m pytest -m manual pydrive2/test/test_oauth.py -k test_01
 
+The first test asks for read-only Drive metadata access and offline access.
+It expires the saved access token, reloads the login with browser sign-in
+disabled and reads the Drive account resource. It verifies that the refreshed
+login was saved, then removes its temporary credential directory.
+
 Keep local credentials and changes to the example client configuration out
 of commits.
