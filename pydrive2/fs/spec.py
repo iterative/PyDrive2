@@ -211,7 +211,9 @@ class _GetCall:
     explicit_sources: set[str]
     refused_exports: list[str] | None
     written: set[str] = field(default_factory=set)
+    written_dirs: set[str] = field(default_factory=set)
     file_ids: set[tuple[int, int]] = field(default_factory=set)
+    skipped_dirs: set[str] = field(default_factory=set)
     # Aliases belong to this download. Never publish them in the directory
     # cache used to resolve uploads, moves and deletes.
     linked_dirs: dict[str, dict[str, _LinkedDirectory]] = field(
@@ -2766,9 +2768,98 @@ class GDriveFileSystem(AbstractFileSystem):
                 rpath, os.fspath(lpath), callback, block_size, call
             )
 
+    @staticmethod
+    def _has_written_file_ancestor(local_key, call):
+        if len(call.written) == len(call.written_dirs):
+            return False
+        parent = os.path.dirname(local_key)
+        while parent != local_key:
+            if parent in call.written and parent not in call.written_dirs:
+                return True
+            local_key = parent
+            parent = os.path.dirname(local_key)
+        return False
+
+    @staticmethod
+    def _colliding_ancestor(lpath, call):
+        candidate = os.path.abspath(lpath)
+        while True:
+            try:
+                existing = os.lstat(candidate)
+            except (FileNotFoundError, NotADirectoryError):
+                parent = os.path.dirname(candidate)
+                if parent == candidate:
+                    return False
+                candidate = parent
+                continue
+            if stat.S_ISDIR(existing.st_mode):
+                return False
+            candidate_key = os.path.normcase(candidate)
+            return candidate_key in call.written or (
+                bool(existing.st_ino)
+                and (existing.st_dev, existing.st_ino) in call.file_ids
+            )
+
+    @classmethod
+    def _has_local_collision(cls, lpath, call, *, for_dir=False):
+        local_key = os.path.normcase(os.path.abspath(lpath))
+        # The volume may ignore case even when normcase preserves it.
+        if for_dir:
+            collision = (
+                local_key in call.written
+                and local_key not in call.written_dirs
+            )
+        else:
+            collision = local_key in call.written
+        if not collision and (call.written or call.file_ids):
+            try:
+                existing = os.lstat(lpath)
+            except FileNotFoundError:
+                collision = cls._has_written_file_ancestor(local_key, call)
+            except NotADirectoryError:
+                collision = cls._colliding_ancestor(lpath, call)
+            else:
+                if for_dir and stat.S_ISDIR(existing.st_mode):
+                    collision = False
+                elif existing.st_ino:
+                    collision = (
+                        existing.st_dev,
+                        existing.st_ino,
+                    ) in call.file_ids
+        return local_key, collision
+
+    @staticmethod
+    def _record_local(lpath, local_key, call, *, is_dir=False):
+        call.written.add(local_key)
+        if is_dir:
+            call.written_dirs.add(local_key)
+        saved = os.lstat(lpath)
+        if saved.st_ino:
+            call.file_ids.add((saved.st_dev, saved.st_ino))
+
+    def _make_local_dir(self, rpath, lpath, call):
+        if call is None:
+            os.makedirs(lpath, exist_ok=True)
+            return
+        local_key, collision = self._has_local_collision(
+            lpath, call, for_dir=True
+        )
+        if collision:
+            logger.warning(
+                "Skipping %s: another item was saved as %s", rpath, lpath
+            )
+            call.skipped_dirs.add(rpath)
+            return
+        os.makedirs(lpath, exist_ok=True)
+        self._record_local(lpath, local_key, call, is_dir=True)
+
     def _get_readable_file(self, rpath, lpath, callback, block_size, call):
         if call:
             rpath = self._canonical_path(rpath)
+            if call.skipped_dirs and not call.skipped_dirs.isdisjoint(
+                _ancestors(rpath)
+            ):
+                return
         discovered = (
             call
             if call and call.recursive and rpath not in call.explicit_sources
@@ -2776,7 +2867,7 @@ class GDriveFileSystem(AbstractFileSystem):
         )
         try:
             if call and (rpath in call.real_dirs or rpath in call.linked_dirs):
-                os.makedirs(lpath, exist_ok=True)
+                self._make_local_dir(rpath, lpath, call)
                 return
             item = call.linked_files.get(rpath) if call else None
             download = self._readable(rpath, listed=item)
@@ -2786,7 +2877,7 @@ class GDriveFileSystem(AbstractFileSystem):
             logger.warning("Skipping %s: %s", rpath, exc)
             return
         except IsADirectoryError:
-            os.makedirs(lpath, exist_ok=True)
+            self._make_local_dir(rpath, lpath, call)
             return
         if call is not None:
             remote_name = posixpath.basename(rpath.rstrip("/"))
@@ -2797,16 +2888,7 @@ class GDriveFileSystem(AbstractFileSystem):
             ):
                 lpath += download.extension
             # A Doc named "a" and a file named "a.docx" share a local name.
-            local_key = os.path.normcase(os.path.abspath(lpath))
-            # The volume may ignore case even when normcase preserves it.
-            collision = local_key in call.written
-            if not collision and call.file_ids:
-                with suppress(FileNotFoundError):
-                    existing = os.lstat(lpath)
-                    collision = (
-                        existing.st_dev,
-                        existing.st_ino,
-                    ) in call.file_ids
+            local_key, collision = self._has_local_collision(lpath, call)
             if collision:
                 logger.warning(
                     "Skipping %s: another item was saved as %s", rpath, lpath
@@ -2835,10 +2917,7 @@ class GDriveFileSystem(AbstractFileSystem):
                     rpath,
                 )
         if call is not None:
-            call.written.add(local_key)
-            saved = os.lstat(lpath)
-            if saved.st_ino:
-                call.file_ids.add((saved.st_dev, saved.st_ino))
+            self._record_local(lpath, local_key, call)
 
     @staticmethod
     def _write_download(stream, lpath, callback, hash_content):

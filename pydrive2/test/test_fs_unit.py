@@ -7866,3 +7866,204 @@ def test_rm_refreshes_a_glob_expanded_mount_before_deleting_children(
     with pytest.raises(FileNotFoundError):
         fs.rm("D/**", recursive=recursive, maxdepth=1 if recursive else None)
     assert all(method == "GET" for _, method, *_ in requests)
+
+
+def _patch_case_insensitive_lstat(monkeypatch):
+    real_lstat = os.lstat
+
+    def case_insensitive_lstat(path, *args, **kwargs):
+        try:
+            return real_lstat(path, *args, **kwargs)
+        except FileNotFoundError:
+            parent, name = os.path.split(os.fspath(path))
+            if parent and os.path.isdir(parent):
+                for entry in os.listdir(parent):
+                    if entry.casefold() == name.casefold():
+                        return real_lstat(
+                            os.path.join(parent, entry), *args, **kwargs
+                        )
+            raise
+
+    monkeypatch.setattr(os.path, "normcase", lambda p: p)
+    monkeypatch.setattr(os, "lstat", case_insensitive_lstat)
+
+
+def test_recursive_get_skips_folder_and_descendants_colliding_with_doc_export(
+    mock_drive, tmp_path, caplog
+):
+    report = dict(GOOGLE_DOC, name="report", parents=["root"])
+    colliding = dict(folder("report.docx", "D"), parents=["root"])
+    nested = dict(folder("nested", "N"), parents=["D"])
+    child = dict(TEXT_FILE, id="C", name="child.txt", parents=["D"])
+    leaf = dict(TEXT_FILE, id="L", name="leaf.txt", parents=["N"])
+    drive, requests = mock_drive(
+        listing(report, colliding),
+        listing(child, nested),
+        listing(leaf),
+        ({"status": "200"}, b"PK"),
+    )
+    out = tmp_path / "out"
+    filesystem(drive).get("root", str(out), recursive=True)
+
+    saved = out / "report.docx"
+    assert list(out.iterdir()) == [saved]
+    assert saved.is_file()
+    assert saved.read_bytes() == b"PK"
+    assert [urlsplit(r[0]).path for r in requests[-1:]] == [
+        "/drive/v3/files/doc-ID/export"
+    ]
+    (warning,) = caplog.messages
+    assert warning.replace("\\", "/") == (
+        f"Skipping root/report.docx: another item was saved as {saved.as_posix()}"
+    )
+
+
+def test_get_skips_doc_export_colliding_with_explicit_folder(
+    mock_drive, tmp_path, caplog
+):
+    report = dict(GOOGLE_DOC, name="report")
+    colliding = folder("report.docx", "D")
+    drive, requests = mock_drive(listing(colliding), listing(report))
+    out = tmp_path / "out"
+    saved = out / "report.docx"
+    filesystem(drive).get(
+        ["root/report.docx", "root/report"],
+        [str(saved), str(out / "report")],
+    )
+
+    assert saved.is_dir()
+    assert len(requests) == 2
+    (warning,) = caplog.messages
+    assert warning.replace("\\", "/") == (
+        f"Skipping root/report: another item was saved as {saved.as_posix()}"
+    )
+
+
+def test_recursive_get_skips_doc_export_colliding_with_folder_case_insensitively(
+    mock_drive, tmp_path, caplog, monkeypatch
+):
+    _patch_case_insensitive_lstat(monkeypatch)
+    colliding = dict(folder("Report.docx", "D"), parents=["root"])
+    child = dict(TEXT_FILE, id="C", name="child.txt", parents=["D"])
+    report = dict(GOOGLE_DOC, name="report", parents=["root"])
+    drive, requests = mock_drive(
+        listing(colliding, report),
+        listing(child),
+        DOWNLOAD,
+    )
+    out = tmp_path / "out"
+    filesystem(drive).get("root", str(out), recursive=True)
+
+    assert (out / "Report.docx").is_dir()
+    assert (out / "Report.docx" / "child.txt").read_bytes() == DOWNLOAD[1]
+    assert len(requests) == 3
+    (warning,) = caplog.messages
+    expected = (out / "report.docx").as_posix()
+    assert warning.replace("\\", "/") == (
+        f"Skipping root/report: another item was saved as {expected}"
+    )
+
+
+@pytest.mark.parametrize("mode", ["inode", "normcase"])
+def test_recursive_get_skips_case_insensitive_file_colliding_with_folder(
+    mock_drive, tmp_path, caplog, monkeypatch, mode
+):
+    if mode == "inode":
+        _patch_case_insensitive_lstat(monkeypatch)
+    else:
+        monkeypatch.setattr(os.path, "normcase", str.lower)
+    upper_dir = dict(folder("Note", "D"), parents=["root"])
+    inside = dict(TEXT_FILE, id="I", name="inside.txt", parents=["D"])
+    lower_file = dict(NOTE, name="note", parents=["root"])
+    drive, requests = mock_drive(
+        listing(upper_dir, lower_file),
+        listing(inside),
+        DOWNLOAD,
+    )
+    out = tmp_path / "out"
+    filesystem(drive).get("root", str(out), recursive=True)
+
+    assert (out / "Note").is_dir()
+    assert (out / "Note" / "inside.txt").read_bytes() == DOWNLOAD[1]
+    assert len(requests) == 3
+    (warning,) = caplog.messages
+    expected = (out / "note").as_posix()
+    assert warning.replace("\\", "/") == (
+        f"Skipping root/note: another item was saved as {expected}"
+    )
+
+
+@pytest.mark.parametrize("mode", ["inode", "normcase"])
+def test_recursive_get_skips_case_insensitive_folder_colliding_with_file(
+    mock_drive, tmp_path, caplog, monkeypatch, mode
+):
+    if mode == "inode":
+        _patch_case_insensitive_lstat(monkeypatch)
+    else:
+        monkeypatch.setattr(os.path, "normcase", str.lower)
+    upper_file = dict(NOTE, name="Note", parents=["root"])
+    lower_dir = dict(folder("note", "D"), parents=["root"])
+    child = dict(TEXT_FILE, id="C", name="child.txt", parents=["D"])
+    drive, requests = mock_drive(
+        listing(upper_file, lower_dir),
+        listing(child),
+        DOWNLOAD,
+    )
+    out = tmp_path / "out"
+    filesystem(drive).get("root", str(out), recursive=True)
+
+    assert (out / "Note").is_file()
+    assert (out / "Note").read_bytes() == DOWNLOAD[1]
+    assert len(requests) == 3
+    (warning,) = caplog.messages
+    expected = (out / "note").as_posix()
+    assert warning.replace("\\", "/") == (
+        f"Skipping root/note: another item was saved as {expected}"
+    )
+
+
+def test_get_explicit_descendant_under_colliding_file_skips_cleanly(
+    mock_drive, tmp_path, caplog
+):
+    report = dict(GOOGLE_DOC, name="report")
+    colliding = folder("report.docx", "D")
+    child = dict(TEXT_FILE, id="C", name="child.txt")
+    drive, requests = mock_drive(
+        listing(report),
+        ({"status": "200"}, b"PK"),
+        listing(colliding),
+        listing(child),
+    )
+    out = tmp_path / "out"
+    child_dest = out / "report.docx" / "child.txt"
+    filesystem(drive).get(
+        ["root/report", "root/report.docx/child.txt"],
+        [str(out / "report"), str(child_dest)],
+    )
+
+    assert (out / "report.docx").read_bytes() == b"PK"
+    assert len(requests) == 4
+    (warning,) = caplog.messages
+    assert warning.replace("\\", "/") == (
+        "Skipping root/report.docx/child.txt: "
+        f"another item was saved as {child_dest.as_posix()}"
+    )
+
+
+def test_get_keeps_not_a_directory_error_for_preexisting_local_file(
+    mock_drive, tmp_path
+):
+    existing = tmp_path / "blocker"
+    existing.write_bytes(b"preexisting")
+    drive, _ = mock_drive(
+        listing(NOTE),
+        DOWNLOAD,
+        listing(folder("dir", "D")),
+        listing(dict(TEXT_FILE, id="C", name="child.txt")),
+    )
+    with pytest.raises((NotADirectoryError, FileExistsError)):
+        filesystem(drive).get(
+            ["root/note", "root/dir/child.txt"],
+            [str(tmp_path / "note"), str(existing / "child.txt")],
+        )
+    assert existing.read_bytes() == b"preexisting"
