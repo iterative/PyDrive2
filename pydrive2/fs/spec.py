@@ -95,10 +95,6 @@ _LIST_ALL_SCOPES = {
     for suffix in ("", ".readonly", ".metadata", ".metadata.readonly")
 }
 _APP_DATA_SCOPES = {_DRIVE_SCOPE + ".appdata", _DRIVE_SCOPE + ".appfolder"}
-_APP_DATA_TRASH_ERROR = (
-    "appDataFolder does not support Trash; "
-    "pass trash_only=False to delete permanently"
-)
 _DELETE_PERMISSION_REASONS = frozenset(
     {"insufficientFilePermissions", "cannotDeleteFile", "forbidden"}
 )
@@ -3234,15 +3230,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 return metadata
         raise PermissionError(errno.EPERM, "Cannot remove a Drive root", path)
 
-    def _require_trash_supported(self, path):
-        if (
-            self._trash_only
-            and self._list_params.get("spaces") == "appDataFolder"
-        ):
-            raise PermissionError(errno.EACCES, _APP_DATA_TRASH_ERROR, path)
-
     def _check_removable_folder(self, item_id, path):
-        self._require_trash_supported(path)
         capability = "canTrash" if self._trash_only else "canDelete"
         action = "moved to the trash" if self._trash_only else "deleted"
         self._require_scopes_that_list_everything(path)
@@ -3341,7 +3329,6 @@ class GDriveFileSystem(AbstractFileSystem):
     def _gdrive_delete_once(
         self, item_id, empty_directory, attempts, path=None
     ):
-        self._require_trash_supported(path)
         # it does not create a file on the remote
         item = self.client.CreateFile({"id": item_id})
         # On a repeat, a 404 means that an earlier attempt deleted the file
@@ -3364,19 +3351,21 @@ class GDriveFileSystem(AbstractFileSystem):
             http_error_code = exc.error.get("code", 0)
             if http_error_code == 403:
                 reason = exc.GetField("reason")
+                action = (
+                    "move the file into Trash"
+                    if self._trash_only
+                    else "permanently delete the file"
+                )
                 if reason == "notSupportedForAppDataFolderFiles":
                     raise PermissionError(
-                        errno.EACCES, _APP_DATA_TRASH_ERROR, path
+                        errno.EACCES,
+                        f"Drive refused to {action} in appDataFolder",
+                        path,
                     ) from exc
                 if (
                     reason in _DELETE_PERMISSION_REASONS
                     or exc.GetField("location") == "file.permissions"
                 ):
-                    action = (
-                        "move the file into Trash"
-                        if self._trash_only
-                        else "permanently delete the file"
-                    )
                     if self._list_params.get("corpora") == "drive":
                         role = (
                             "Manager or Content Manager"

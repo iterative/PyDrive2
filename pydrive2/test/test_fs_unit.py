@@ -7886,23 +7886,22 @@ def test_rm_refreshes_a_glob_expanded_mount_before_deleting_children(
     ],
     ids=["alias", "folder-id"],
 )
-def test_appdata_rm_file_with_trash_only_raises_clear_permission_error(
+def test_appdata_rm_file_with_trash_only_sends_trash_patch(
     mock_drive, root, root_replies
 ):
-    drive, requests = mock_drive(*root_replies, listing(NOTE))
+    drive, requests = mock_drive(
+        *root_replies,
+        listing(NOTE),
+        response(dict(NOTE, trashed=True)),
+    )
     fs = filesystem(drive, root, trash_only=True)
     path = f"{root}/note"
-    with pytest.raises(
-        PermissionError,
-        match=(
-            "appDataFolder does not support Trash; "
-            "pass trash_only=False to delete permanently"
-        ),
-    ) as error:
-        fs.rm_file(path)
-    assert error.value.errno == errno.EACCES
-    assert error.value.filename == path
-    assert all(method == "GET" for _, method, *_ in requests)
+    fs.rm_file(path)
+    assert [method for _, method, *_ in requests] == [
+        *(["GET"] * (len(root_replies) + 1)),
+        "PATCH",
+    ]
+    assert json.loads(requests[-1][2]) == {"trashed": True}
 
 
 @pytest.mark.parametrize(
@@ -7923,47 +7922,72 @@ def test_appdata_rm_file_with_trash_only_raises_clear_permission_error(
     ],
     ids=["alias", "folder-id"],
 )
-def test_appdata_recursive_rm_with_trash_only_raises_clear_permission_error(
+def test_appdata_recursive_rm_with_trash_only_sends_trash_patch(
     mock_drive, root, root_replies
 ):
-    drive, requests = mock_drive(*root_replies, listing(folder("dir", "D")))
+    drive, requests = mock_drive(
+        *root_replies,
+        listing(folder("dir", "D")),
+        response({"trashed": False, "capabilities": {"canTrash": True}}),
+        listing(),
+        response(dict(folder("dir", "D"), trashed=True)),
+        credentials=Credentials(
+            "token",
+            granted_scopes=["https://www.googleapis.com/auth/drive.appdata"],
+        ),
+    )
     fs = filesystem(drive, root, trash_only=True)
     path = f"{root}/dir"
-    with pytest.raises(
-        PermissionError,
-        match=(
-            "appDataFolder does not support Trash; "
-            "pass trash_only=False to delete permanently"
+    fs.rm(path, recursive=True)
+    assert [method for _, method, *_ in requests] == [
+        *(["GET"] * (len(root_replies) + 3)),
+        "PATCH",
+    ]
+    assert json.loads(requests[-1][2]) == {"trashed": True}
+
+
+@pytest.mark.parametrize(
+    ("root", "root_replies"),
+    [
+        ("appDataFolder", []),
+        (
+            "AppFolderID",
+            [
+                response(
+                    {
+                        "mimeType": FOLDER_MIME_TYPE,
+                        "spaces": ["appDataFolder"],
+                    }
+                )
+            ],
         ),
-    ) as error:
-        fs.rm(path, recursive=True)
-    assert error.value.errno == errno.EACCES
-    assert error.value.filename == path
-    assert [method for _, method, *_ in requests] == ["GET"] * (
-        len(root_replies) + 1
-    )
-
-
+    ],
+    ids=["alias", "folder-id"],
+)
 def test_delete_translates_not_supported_for_appdata_403_to_permission_error(
-    mock_drive,
+    mock_drive, root, root_replies
 ):
     drive, requests = mock_drive(
+        *root_replies,
         listing(NOTE),
         error_response(403, "notSupportedForAppDataFolderFiles"),
     )
-    fs = filesystem(drive, trash_only=True)
+    fs = filesystem(drive, root, trash_only=True)
+    path = f"{root}/note"
     with pytest.raises(
         PermissionError,
-        match=(
-            "appDataFolder does not support Trash; "
-            "pass trash_only=False to delete permanently"
-        ),
+        match="Drive refused to move the file into Trash in appDataFolder",
     ) as error:
-        fs.rm_file("root/note")
+        fs.rm_file(path)
     assert error.value.errno == errno.EACCES
-    assert error.value.filename == "root/note"
+    assert error.value.filename == path
+    assert "trash_only=False" not in str(error.value)
+    assert "permanently delete" not in str(error.value).lower()
     assert isinstance(error.value.__cause__, ApiRequestError)
-    assert [method for _, method, *_ in requests] == ["GET", "PATCH"]
+    assert [method for _, method, *_ in requests] == [
+        *(["GET"] * (len(root_replies) + 1)),
+        "PATCH",
+    ]
 
 
 def test_copy_replace_in_appdata_with_trash_only_warns_clearly(
@@ -7975,6 +7999,7 @@ def test_copy_replace_in_appdata_with_trash_only_warns_clearly(
         listing(dict(found, id="S", name="source")),
         listing(found),
         response(dict(found, id="A")),
+        error_response(403, "notSupportedForAppDataFolderFiles"),
     )
     fs = filesystem(drive, "appDataFolder", trash_only=True)
     assert fs.exists("appDataFolder/item")
@@ -7983,8 +8008,9 @@ def test_copy_replace_in_appdata_with_trash_only_warns_clearly(
     (warning,) = [r for r in caplog.records if r.name == "pydrive2.fs.spec"]
     assert warning.levelno == logging.WARNING
     assert "appDataFolder/item" in warning.message
-    assert "pass trash_only=False to delete permanently" in warning.message
-    assert not any(method in {"PATCH", "DELETE"} for _, method, *_ in requests)
+    assert "HTTP 403 notSupportedForAppDataFolderFiles" in warning.message
+    assert "trash_only=False" not in warning.message
+    assert [method for _, method, *_ in requests][-1] == "PATCH"
 
 
 @pytest.mark.parametrize("trash_only", [True, False], ids=["trash", "delete"])
