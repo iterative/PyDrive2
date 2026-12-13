@@ -7878,18 +7878,12 @@ def test_mkdir_refreshes_warm_folder_id_mount_before_creating(mock_drive):
     )
     fs = filesystem(drive, "D")
     fs.makedirs("D", exist_ok=True)
-    assert len(requests) == 1
-    assert urlsplit(requests[0][0]).path.endswith("/files/D")
+    assert sent(requests) == [("GET", "D")]
 
     with pytest.raises(FileNotFoundError):
         fs.mkdir("D/new")
 
-    assert len(requests) == 2
-    assert all(
-        req[1] == "GET" and urlsplit(req[0]).path.endswith("/files/D")
-        for req in requests
-    )
-    assert not any(req[1] == "POST" for req in requests)
+    assert sent(requests) == [("GET", "D"), ("GET", "D")]
 
 
 @pytest.mark.parametrize("alias", ["root", "appDataFolder"])
@@ -7897,10 +7891,7 @@ def test_mkdir_skips_root_metadata_get_for_alias_roots(mock_drive, alias):
     drive, requests = mock_drive(listing(), response({"id": "new"}))
     fs = filesystem(drive, alias)
     fs.mkdir(f"{alias}/new")
-    assert not any(
-        urlsplit(req[0]).path.endswith(f"/files/{alias}") for req in requests
-    )
-    assert [req[1] for req in requests] == ["GET", "POST"]
+    assert sent(requests) == [("GET", "files"), ("POST", "files")]
 
 
 def test_mkdir_checks_mount_once_per_call_and_skips_cached_dirs(mock_drive):
@@ -7918,19 +7909,12 @@ def test_mkdir_checks_mount_once_per_call_and_skips_cached_dirs(mock_drive):
     after_warm = len(requests)
 
     fs.makedirs("FolderID/a/b")
-    mkdir_requests = requests[after_warm:]
-    root_gets = [
-        req
-        for req in mkdir_requests
-        if urlsplit(req[0]).path.endswith("/files/FolderID")
-    ]
-    assert len(root_gets) == 1
-    assert [req[1] for req in mkdir_requests] == [
-        "GET",
-        "GET",
-        "POST",
-        "GET",
-        "POST",
+    assert sent(requests[after_warm:]) == [
+        ("GET", "FolderID"),
+        ("GET", "files"),
+        ("POST", "files"),
+        ("GET", "files"),
+        ("POST", "files"),
     ]
 
     after_create = len(requests)
@@ -7979,23 +7963,27 @@ def test_concurrent_fresh_root_checks_do_not_serialize_on_root_lock(
             first_in_flight.set()
             second_in_flight.set()
 
-    assert len(reqs_1) == 1
-    assert len(reqs_2) == 1
+    assert sent(reqs_1) == [("GET", "FolderID")]
+    assert sent(reqs_2) == [("GET", "FolderID")]
 
 
 def test_cold_root_metadata_fetch_coalesces_concurrent_readers(mock_drive):
     root = {"driveId": "shared", "mimeType": FOLDER_MIME_TYPE}
     started, release = Event(), Event()
+    second_started, second_requested = Event(), Event()
 
     def pause_root_get(request):
         if urlsplit(request[0]).path.endswith("/files/FolderID"):
             started.set()
             assert release.wait(5)
 
+    def mark_second(request):
+        second_requested.set()
+
     drive_1, reqs_1 = mock_drive(
         response(root), listing(), on_request=pause_root_get
     )
-    drive_2, reqs_2 = mock_drive(listing())
+    drive_2, reqs_2 = mock_drive(listing(), on_request=mark_second)
     http_1 = drive_1.auth.thread_local.http
     http_2 = drive_2.auth.thread_local.http
     fs = filesystem(drive_1, "FolderID")
@@ -8006,6 +7994,7 @@ def test_cold_root_metadata_fetch_coalesces_concurrent_readers(mock_drive):
 
     def run_second():
         drive_1.auth.thread_local.http = http_2
+        second_started.set()
         return fs.exists("FolderID/b")
 
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -8013,77 +8002,158 @@ def test_cold_root_metadata_fetch_coalesces_concurrent_readers(mock_drive):
         try:
             assert started.wait(5)
             f2 = pool.submit(run_second)
-            time.sleep(0.1)
+            assert second_started.wait(5)
+            assert not second_requested.wait(0.05)
         finally:
             release.set()
         assert not f1.result(timeout=5)
         assert not f2.result(timeout=5)
 
-    root_gets = [
-        req
-        for req in [*reqs_1, *reqs_2]
-        if urlsplit(req[0]).path.endswith("/files/FolderID")
-    ]
-    assert len(root_gets) == 1
+    assert sent(reqs_1) == [("GET", "FolderID"), ("GET", "files")]
+    assert sent(reqs_2) == [("GET", "files")]
+    assert query(reqs_2[0])["driveId"] == ["shared"]
 
 
+@pytest.mark.parametrize(
+    "initial_root, valid_op",
+    [
+        (None, "info"),
+        (None, "exists"),
+        ({"mimeType": FOLDER_MIME_TYPE, "driveId": "shared"}, "info"),
+        ({"mimeType": FOLDER_MIME_TYPE, "driveId": "old"}, "info"),
+    ],
+    ids=["cold-fresh", "cold-reader", "warm-unchanged", "warm-updated"],
+)
+@pytest.mark.parametrize(
+    "failure",
+    [
+        response({"mimeType": FOLDER_MIME_TYPE, "trashed": True}),
+        error_response(404, "notFound"),
+    ],
+    ids=["trashed", "not-found"],
+)
+@pytest.mark.parametrize("valid_finishes_first", [True, False])
 def test_concurrent_fresh_root_check_still_invalidates_trashed_mount(
-    mock_drive,
+    mock_drive, initial_root, valid_op, failure, valid_finishes_first
 ):
-    root = {"mimeType": FOLDER_MIME_TYPE}
-    both_in_flight = Event()
-    first_ready = Event()
+    root = {"mimeType": FOLDER_MIME_TYPE, "driveId": "shared"}
+    first_in_flight = Event()
+    second_in_flight = Event()
     first_done = Event()
 
-    def on_first(request):
+    def pause(request, finishes_first):
         if urlsplit(request[0]).path.endswith("/files/FolderID"):
-            first_ready.set()
-            assert both_in_flight.wait(5)
+            if finishes_first:
+                first_in_flight.set()
+                assert second_in_flight.wait(5)
+            else:
+                second_in_flight.set()
+                assert first_done.wait(5)
 
-    def on_second(request):
-        if urlsplit(request[0]).path.endswith("/files/FolderID"):
-            both_in_flight.set()
-            assert first_done.wait(5)
+    responses = []
+    if initial_root is not None:
+        responses.extend([response(initial_root), listing(folder("sub", "S"))])
+    responses.append(response(root))
+    if valid_op == "exists":
+        responses.append(listing(folder("sub", "S")))
+    responses.append(failure)
 
-    drive_1, _ = mock_drive(
-        response(root),
-        response(root),
-        response(dict(root, trashed=True)),
-    )
+    drive_1, _ = mock_drive(*responses)
     drive_2, _ = mock_drive(
-        response(dict(root, trashed=True)), on_request=on_second
+        failure, on_request=lambda req: pause(req, not valid_finishes_first)
     )
     http_1 = drive_1.auth.thread_local.http
     http_2 = drive_2.auth.thread_local.http
     fs = filesystem(drive_1, "FolderID")
-    fs.makedirs("FolderID", exist_ok=True)
-    http_1.on_request = on_first
+    if initial_root is not None:
+        assert fs.exists("FolderID/sub")
+    http_1.on_request = lambda req: pause(req, valid_finishes_first)
 
-    def run_first():
+    def run_valid():
+        if not valid_finishes_first:
+            assert first_in_flight.wait(5)
         drive_1.auth.thread_local.http = http_1
         try:
-            assert fs.info("FolderID")["type"] == "directory"
+            if valid_op == "exists":
+                assert fs.exists("FolderID/sub")
+            else:
+                assert fs.info("FolderID")["type"] == "directory"
         finally:
-            first_done.set()
+            if valid_finishes_first:
+                first_done.set()
 
-    def run_second():
-        assert first_ready.wait(5)
+    def run_failure():
+        if valid_finishes_first:
+            assert first_in_flight.wait(5)
         drive_1.auth.thread_local.http = http_2
-        with pytest.raises(FileNotFoundError):
-            fs.info("FolderID")
+        try:
+            with pytest.raises(FileNotFoundError):
+                fs.info("FolderID")
+        finally:
+            if not valid_finishes_first:
+                first_done.set()
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        f1 = pool.submit(run_first)
-        f2 = pool.submit(run_second)
+        f1 = pool.submit(run_valid)
+        f2 = pool.submit(run_failure)
         try:
             f1.result(timeout=5)
             f2.result(timeout=5)
         finally:
-            first_ready.set()
-            both_in_flight.set()
+            first_in_flight.set()
+            second_in_flight.set()
             first_done.set()
 
     http_1.on_request = None
     assert not fs._root_metadata
     with pytest.raises(FileNotFoundError):
         fs.makedirs("FolderID/sub")
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        response({"mimeType": FOLDER_MIME_TYPE, "trashed": True}),
+        error_response(404, "notFound"),
+    ],
+    ids=["trashed", "not-found"],
+)
+def test_stale_root_failure_after_invalidate_cache_keeps_restored_mount(
+    mock_drive, failure
+):
+    root = {"mimeType": FOLDER_MIME_TYPE, "driveId": "shared"}
+    stale_in_flight, release = Event(), Event()
+
+    def pause_stale(request):
+        if urlsplit(request[0]).path.endswith("/files/FolderID"):
+            stale_in_flight.set()
+            assert release.wait(5)
+
+    drive_main, reqs_main = mock_drive(
+        response(root),
+        listing(),
+        response({"id": "S"}),
+    )
+    drive_stale, _ = mock_drive(failure, on_request=pause_stale)
+    http_stale = drive_stale.auth.thread_local.http
+    fs = filesystem(drive_main, "FolderID")
+
+    def run_stale():
+        drive_main.auth.thread_local.http = http_stale
+        with pytest.raises(FileNotFoundError):
+            fs.info("FolderID")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(run_stale)
+        try:
+            assert stale_in_flight.wait(5)
+            fs.invalidate_cache()
+            fs.makedirs("FolderID/sub")
+        finally:
+            release.set()
+        pending.result(timeout=5)
+
+    assert fs._root_metadata["driveId"] == "shared"
+    before = len(reqs_main)
+    fs.makedirs("FolderID/sub", exist_ok=True)
+    assert len(reqs_main) == before

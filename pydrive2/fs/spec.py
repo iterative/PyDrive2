@@ -1178,6 +1178,7 @@ class GDriveFileSystem(AbstractFileSystem):
         self._mount_lock = threading.RLock()
         self._root_lock = threading.RLock()
         self._root_metadata: dict = {}
+        self._root_generation = 0
         self._creation_locks: WeakValueDictionary = WeakValueDictionary()
         self._move_targets: dict[str, _MoveTarget] = {}
         self._alias_ids: dict[str, str] = {}
@@ -1275,6 +1276,7 @@ class GDriveFileSystem(AbstractFileSystem):
         with self._dirs.lock:
             if not base:
                 self._root_metadata = {}
+                self._root_generation += 1
             self._dirs.invalidate(base)
 
     def _forget_removed(self, item_id, path, *, is_folder, file=None):
@@ -1316,38 +1318,36 @@ class GDriveFileSystem(AbstractFileSystem):
         Drive answers 404 for a root that is gone or not shared, which raises
         missing_error.
         """
-        cached = self._root_metadata
-        if cached and not fresh:
+        if not fresh and (cached := self._root_metadata):
             return cached
         # Only serialize cold cache fills; explicit refreshes run concurrently
         # and commit under self._dirs.lock.
         with nullcontext() if fresh else self._root_lock:
-            cached = self._root_metadata
-            if cached and not fresh:
-                return cached
+            with self._dirs.lock:
+                if not fresh and (cached := self._root_metadata):
+                    return cached
+                generation = self._root_generation
             item = self.client.CreateFile({"id": self.root})
             try:
                 with _translate_not_found(self.root):
                     item.FetchMetadata(f"{fields},spaces")
             except FileNotFoundError as exc:
                 with self._dirs.lock:
-                    if self._root_metadata is cached:
+                    if self._root_generation == generation:
                         self.invalidate_cache(self.root)
                 if missing_error is FileNotFoundError:
                     raise
                 raise missing_error from exc
             with self._dirs.lock:
-                if self._root_metadata is cached:
+                if self._root_generation == generation:
                     if item.get("trashed"):
                         self.invalidate_cache(self.root)
                     else:
-                        updated = {
+                        self._root_metadata = {
                             "spaces": item.get("spaces", ()),
                             "driveId": item.get("driveId"),
                             "mimeType": item.get("mimeType"),
                         }
-                        if updated != cached:
-                            self._root_metadata = updated
             # A trashed folder still lists its children for a while.
             if item.get("trashed") and (
                 not allow_trashed or item.get("mimeType") == FOLDER_MIME_TYPE
