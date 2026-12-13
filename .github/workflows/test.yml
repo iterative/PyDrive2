@@ -51,8 +51,9 @@ jobs:
         from pydrive2.files import GoogleDriveFile
 
         try:
-            import pydrive2.fs  # noqa: F401
+            import pydrive2.fs
         except ImportError as exc:
+            assert type(exc) is ImportError
             assert "PyDrive2[fsspec]" in str(exc)
         else:
             raise AssertionError("Expected ImportError without [fsspec]")

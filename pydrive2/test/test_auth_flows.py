@@ -37,7 +37,6 @@ from google.oauth2.credentials import Credentials
 from google_auth_httplib2 import AuthorizedHttp, Request
 from oauthlib.oauth2 import AccessDeniedError
 
-from pydrive2 import _credentials
 from pydrive2._credentials import CredentialStore
 from pydrive2.auth import (
     AuthenticationError,
@@ -2088,42 +2087,27 @@ def test_lock_acquire_reraises_unexpected_os_error(tmp_path, mocker):
 
 
 @pytest.mark.parametrize(
-    ("second_check", "samestat_result", "expected"),
+    ("scenario", "expected"),
     [
+        pytest.param("replaced", "changed while opening", id="replaced-file"),
         pytest.param(
-            "same",
-            False,
-            "changed while opening",
-            id="replaced-file",
+            "missing", "changed while opening", id="unlinked-after-open"
         ),
         pytest.param(
-            "missing",
-            True,
-            "changed while opening",
-            id="unlinked-after-open",
+            "surrogate", "symbolic link", id="swapped-for-reparse-point"
         ),
-        pytest.param(
-            "surrogate",
-            True,
-            "symbolic link",
-            id="swapped-for-reparse-point",
-        ),
-        pytest.param(
-            "same",
-            True,
-            None,
-            id="unchanged-file",
-        ),
+        pytest.param("unchanged", None, id="unchanged-file"),
     ],
 )
 def test_windows_toctou_check_on_all_platforms(
-    tmp_path, monkeypatch, second_check, samestat_result, expected
+    tmp_path, monkeypatch, scenario, expected
 ):
     path = tmp_path / "user.json"
     path.write_text(Credentials("secret").to_json())
     store = CredentialStore(path)
     real_lstat = Path.lstat
     real_fstat = os.fstat
+    real_samestat = os.path.samestat
     lstat_calls = 0
     fstat_calls = []
     samestat_calls = []
@@ -2133,16 +2117,15 @@ def test_windows_toctou_check_on_all_platforms(
         if self != path:
             return real_lstat(self)
         lstat_calls += 1
-        info = real_lstat(self)
         if lstat_calls == 2:
-            if second_check == "missing":
+            if scenario == "missing":
                 raise FileNotFoundError(path)
-            if second_check == "surrogate":
+            if scenario == "surrogate":
                 return SimpleNamespace(
                     st_mode=stat.S_IFREG | 0o600,
                     st_reparse_tag=0xA0000003,
                 )
-        return info
+        return real_lstat(self)
 
     def fake_fstat(fd):
         result = real_fstat(fd)
@@ -2151,9 +2134,13 @@ def test_windows_toctou_check_on_all_platforms(
 
     def fake_samestat(s1, s2):
         samestat_calls.append((s1, s2))
-        return samestat_result
+        if scenario == "replaced":
+            return False
+        return real_samestat(s1, s2)
 
-    monkeypatch.setattr(_credentials, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(
+        "pydrive2._credentials.sys", SimpleNamespace(platform="win32")
+    )
     monkeypatch.setattr(Path, "lstat", fake_lstat)
     monkeypatch.setattr(os, "fstat", fake_fstat)
     monkeypatch.setattr(os.path, "samestat", fake_samestat)
@@ -2162,11 +2149,12 @@ def test_windows_toctou_check_on_all_platforms(
         assert store.load().token == "secret"
         assert len(samestat_calls) == 1
         assert samestat_calls[0][1] == fstat_calls[-1]
-        assert samestat_calls[0][0].st_ino == samestat_calls[0][1].st_ino
+        assert real_samestat(*samestat_calls[0])
     else:
         with pytest.raises(InvalidCredentialsError, match=expected):
             store.load()
-        assert lstat_calls == 2
+        assert len(samestat_calls) == (1 if scenario == "replaced" else 0)
+    assert lstat_calls == 2
 
 
 def test_command_line_auth_delegates_with_launch_browser_false(mocker):
