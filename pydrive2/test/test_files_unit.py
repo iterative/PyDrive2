@@ -9,6 +9,7 @@ from copy import copy, deepcopy
 from urllib.parse import urlsplit
 
 import pytest
+from googleapiclient.errors import HttpError
 from googleapiclient.http import HttpMockSequence
 
 from pydrive2.apiattr import ApiAttribute, ApiResource
@@ -1025,6 +1026,9 @@ def test_refused_binary_preserves_the_original_download_error(
     with pytest.raises(ApiRequestError) as exc:
         file.GetContentIOBuffer()
     assert exc.value.GetField("reason") == "fileNotDownloadable"
+    assert isinstance(exc.value.__cause__, HttpError)
+    assert exc.value.__cause__ is exc.value.args[0]
+    assert exc.value.__suppress_context__
     assert len(requests) == len(responses)
 
 

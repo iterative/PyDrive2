@@ -7727,7 +7727,20 @@ def test_exists_learns_file_beside_a_listed_folder(mock_drive):
     assert urlsplit(requests[-1][0]).path.endswith("/files/A")
 
 
-def test_copy_refuses_a_bare_mount_trashed_after_source_lookup(mock_drive):
+@pytest.mark.parametrize(
+    ("mount_response", "error"),
+    [
+        (
+            response(dict(folder("dir", "D"), trashed=True)),
+            FileNotFoundError,
+        ),
+        (error_response(404, "notFound"), PermissionError),
+    ],
+    ids=["trashed", "missing"],
+)
+def test_cp_file_checks_non_alias_mount_before_copying(
+    mock_drive, mount_response, error
+):
     def invalidate_mount(request):
         if "q" in query(request):
             fs.invalidate_cache("D")
@@ -7735,11 +7748,11 @@ def test_copy_refuses_a_bare_mount_trashed_after_source_lookup(mock_drive):
     drive, requests = mock_drive(
         response(folder("dir", "D")),
         listing(NOTE),
-        response(dict(folder("dir", "D"), trashed=True)),
+        mount_response,
         on_request=invalidate_mount,
     )
     fs = filesystem(drive, "D")
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(error):
         fs.cp_file("D/note", "D/copy")
     assert sent(requests) == [("GET", "D"), ("GET", "files"), ("GET", "D")]
 
@@ -7889,51 +7902,17 @@ def test_upload_fobj_checks_non_alias_mount_before_writing(
     assert sent(requests) == [("GET", "D")]
 
 
-@pytest.mark.parametrize(
-    ("mount_response", "error"),
-    [
-        (
-            response(dict(folder("dir", "D"), trashed=True)),
-            FileNotFoundError,
-        ),
-        (error_response(404, "notFound"), PermissionError),
-    ],
-    ids=["trashed", "missing"],
-)
-def test_cp_file_checks_non_alias_mount_before_copying(
-    mock_drive, mount_response, error
-):
-    def invalidate_mount(request):
-        if "q" in query(request):
-            fs.invalidate_cache("D")
-
-    drive, requests = mock_drive(
-        response(folder("dir", "D")),
-        listing(NOTE),
-        mount_response,
-        on_request=invalidate_mount,
-    )
-    fs = filesystem(drive, "D")
-    with pytest.raises(error):
-        fs.cp_file("D/note", "D/copy")
-    assert sent(requests) == [("GET", "D"), ("GET", "files"), ("GET", "D")]
-
-
-def test_resolve_write_parents_shares_mount_check_and_generation(mock_drive):
+def test_resolve_write_parents_checks_non_alias_mount_once(mock_drive):
     drive, requests = mock_drive(
         response(folder("dir", "D")),
         listing(folder("sub", "S")),
     )
     fs = filesystem(drive, "D")
-    expected_generation = fs._dirs.generation
-    assert fs._resolve_write_parents("") == (["D"], expected_generation)
-    assert fs._resolve_write_parents("sub") == (["S"], expected_generation)
+    assert fs._resolve_write_parents("") == ["D"]
+    assert fs._resolve_write_parents("sub") == ["S"]
     assert sent(requests) == [("GET", "D"), ("GET", "files")]
 
     alias_drive, alias_requests = mock_drive()
     alias_fs = filesystem(alias_drive, "root")
-    assert alias_fs._resolve_write_parents("") == (
-        ["root"],
-        alias_fs._dirs.generation,
-    )
+    assert alias_fs._resolve_write_parents("") == ["root"]
     assert not alias_requests

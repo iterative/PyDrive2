@@ -763,7 +763,7 @@ class GoogleDriveFile(ApiResource):
             if download_error is not None and _is_binary_mime_type(
                 source_type
             ):
-                raise download_error from None
+                raise download_error from download_error.__cause__
             if reason in _EXPORT_FILE_REFUSALS:
                 raise FileNotDownloadableError(str(error)) from error
             message = f"Drive cannot export this file as {export_type}."
