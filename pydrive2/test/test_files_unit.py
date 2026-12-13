@@ -892,12 +892,18 @@ def test_get_content_string_refetches_after_uploaded_stream_is_closed(
     assert query(download)["alt"] == ["media"]
 
 
-def test_get_content_string_does_not_refetch_closed_pending_string_edit(
-    mock_drive,
+@pytest.mark.parametrize("kind", ["string", "file"])
+def test_get_content_string_does_not_refetch_closed_pending_edit(
+    mock_drive, tmp_path, kind
 ):
     drive, requests = mock_drive(({"status": "200"}, b"old-remote"))
     file = drive.CreateFile({"id": "file", "mimeType": "text/plain"})
-    file.SetContentString("new")
+    if kind == "string":
+        file.SetContentString("new")
+    else:
+        source = tmp_path / "pending.txt"
+        source.write_text("new-from-file", encoding="utf-8")
+        file.SetContentFile(source)
     pending = file.content
     pending.close()
     with pytest.raises(ValueError, match="closed file"):
@@ -915,33 +921,18 @@ def test_get_content_string_preserves_pending_file_edit(mock_drive, tmp_path):
     )
     file = drive.CreateFile({"id": "file", "mimeType": "text/plain"})
     file.SetContentFile(source)
+    file.content.seek(4)
     assert file.GetContentString() == "new-from-file"
     assert requests == []
     assert file._content_changed is True
-    assert file.content.tell() == 0
+    assert file.content.tell() == 4
     file.Upload()
     (update,) = requests
     assert update[1] == "PATCH"
     assert b"new-from-file" in update[2]
 
 
-def test_get_content_string_does_not_refetch_closed_pending_file_edit(
-    mock_drive, tmp_path
-):
-    source = tmp_path / "pending.txt"
-    source.write_text("new-from-file", encoding="utf-8")
-    drive, requests = mock_drive(({"status": "200"}, b"old-remote"))
-    file = drive.CreateFile({"id": "file", "mimeType": "text/plain"})
-    file.SetContentFile(source)
-    pending = file.content
-    pending.close()
-    with pytest.raises(ValueError, match="closed file"):
-        file.GetContentString()
-    assert requests == []
-    assert file._content_changed is True
-    assert file.content is pending
-
-
+@pytest.mark.parametrize("via_copy", [False, True], ids=["direct", "copy"])
 @pytest.mark.parametrize(
     ("kwargs", "initial", "uploaded", "refetched", "expected"),
     [
@@ -963,7 +954,7 @@ def test_get_content_string_does_not_refetch_closed_pending_file_edit(
     ids=["remove-bom", "export-mimetype"],
 )
 def test_assigning_content_resets_cached_bom_and_export_flags(
-    mock_drive, kwargs, initial, uploaded, refetched, expected
+    mock_drive, via_copy, kwargs, initial, uploaded, refetched, expected
 ):
     drive, requests = mock_drive(
         ({"status": "200"}, initial),
@@ -971,8 +962,11 @@ def test_assigning_content_resets_cached_bom_and_export_flags(
         ({"status": "200"}, refetched),
     )
     file = drive.CreateFile({"id": "file", "mimeType": "text/plain"})
-    file.GetContentString(**kwargs)
-    file.content = io.BytesIO(uploaded)
+    target = copy(file) if via_copy else file
+    target.GetContentString(**kwargs)
+    assert file.has_bom is (not kwargs.get("remove_bom", False))
+    assert file._export_mimetype == kwargs.get("mimetype")
+    target.content = io.BytesIO(uploaded)
     assert file.has_bom is True
     assert file._export_mimetype is None
     file.Upload()

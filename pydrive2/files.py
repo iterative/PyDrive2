@@ -460,6 +460,8 @@ class _FileState:
         "auth",
         "content",
         "content_changed",
+        "export_mimetype",
+        "has_bom",
         "metadata",
         "owns_content",
         "uploaded",
@@ -494,15 +496,15 @@ class GoogleDriveFile(ApiResource):
     # Listings keep many of these, so they have slots instead of dictionaries.
     __slots__ = (
         "__weakref__",
-        "_export_mimetype",
         "_state",
-        "has_bom",
         "http",
     )
 
     auth = _SharedAttribute("auth")
     metadata = _SharedAttribute("metadata")
     uploaded = _SharedAttribute("uploaded")
+    has_bom = _SharedAttribute("has_bom")
+    _export_mimetype = _SharedAttribute("export_mimetype")
     _content = _SharedAttribute("content")
     _owns_content = _SharedAttribute("owns_content")
     _content_changed = _SharedAttribute("content_changed")
@@ -638,16 +640,17 @@ class GoogleDriveFile(ApiResource):
             or self._export_mimetype != mimetype
         ):
             self.FetchContent(mimetype, remove_bom)
-        if isinstance(self.content, io.BytesIO):
-            data = self.content.getvalue()
+        stream = self.content
+        if isinstance(stream, io.BytesIO):
+            data = stream.getvalue()
         else:
-            pos = self.content.tell()
+            pos = stream.tell()
             try:
-                self.content.seek(0)
-                data = self.content.read()
+                stream.seek(0)
+                data = stream.read()
             finally:
                 with contextlib.suppress(OSError, ValueError):
-                    self.content.seek(pos)
+                    stream.seek(pos)
         return data.decode(encoding)
 
     def GetContentFile(
