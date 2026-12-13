@@ -478,6 +478,45 @@ def test_find_deduplicates_names_to_match_detailed_keys(
     assert paths == list(detailed)
 
 
+@pytest.mark.parametrize("trash_only", [True, False], ids=["trash", "delete"])
+def test_bounded_rm_removes_all_same_name_siblings_despite_find_deduplication(
+    mock_drive, trash_only
+):
+    first = {
+        "name": "dup.txt",
+        "id": "A",
+        "mimeType": "text/plain",
+        "parents": ["D"],
+        "size": "5",
+    }
+    second = dict(first, id="B", size="7")
+    mutation = (
+        response({"id": "ok", "trashed": True}) if trash_only else response({})
+    )
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        listing(first, second),
+        listing(first, second),  # _rm_bounded resolves both IDs for dup.txt
+        mutation,  # remove B
+        mutation,  # remove A
+        listing(),  # verify D is now empty
+        mutation,  # remove D
+    )
+    fs = filesystem(drive, trash_only=trash_only)
+    fs.rm("root/dir", recursive=True, maxdepth=1)
+    expected_method = "PATCH" if trash_only else "DELETE"
+    removed = [
+        (method, urlsplit(uri).path)
+        for uri, method, *_ in requests
+        if method != "GET"
+    ]
+    assert removed == [
+        (expected_method, "/drive/v3/files/B"),
+        (expected_method, "/drive/v3/files/A"),
+        (expected_method, "/drive/v3/files/D"),
+    ]
+
+
 @pytest.fixture
 def live_heap_bytes():
     def measure():
