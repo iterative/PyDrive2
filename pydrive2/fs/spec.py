@@ -632,15 +632,20 @@ def _drain(items):
         yield items.pop()
 
 
-def _preferred_ids(children, withdirs):
+def _preferred_ids(children, withdirs, *, prefer_dirs=False):
     """Only same-name siblings need a tie-breaker, as in info()."""
     items = (item for item in children if withdirs or not item.is_folder)
+    ordered = (
+        sorted(
+            items, key=lambda item: (item.name, not item.is_folder, item.id)
+        )
+        if prefer_dirs
+        else sorted(items, key=attrgetter("name", "id"))
+    )
     preferred: dict[str, str] = {}
-    for left, right in pairwise(sorted(items, key=attrgetter("name"))):
+    for left, right in pairwise(ordered):
         if left.name == right.name:
-            preferred[left.name] = min(
-                preferred.get(left.name, left.id), right.id
-            )
+            preferred.setdefault(left.name, left.id)
     return preferred
 
 
@@ -651,53 +656,33 @@ def _select_item_id(path, ids):
 
 
 class _ListedItems:
-    """Drive IDs and folder reachability gathered during one transfer listing."""
+    """Drive IDs and real folders gathered during one transfer listing."""
 
-    def __init__(self, *, download, recursive=False):
+    def __init__(self, *, download, recursive=False, complete=True):
         self.download = download
         self.recursive = recursive
         self.ids: dict[str, _ListedChild] = {}
         self.real_dirs: set[str] = set()
-        # A folder's Drive ID identifies it even when display paths collide.
-        self._unreachable: set[str] = set()
-        self.complete = True
+        self.complete = complete
 
     def record_dir(self, path: str) -> None:
         if self.recursive:
             self.real_dirs.add(path)
+            self.ids.pop(path, None)
 
     def record(self, path: str, item: _ListedChild) -> None:
-        reachable = (
-            bool(item.name)
-            and "/" not in item.name
-            and item.parent not in self._unreachable
-        )
-        if not reachable:
-            if item.is_folder:
-                self._unreachable.add(item.id)
-            return
         if self.recursive and item.is_folder:
-            self.real_dirs.add(path)
-        if not self.complete:
+            self.record_dir(path)
+            return
+        if not self.complete or path in self.real_dirs:
             return
         known = self.ids.get(path)
-        if self.recursive and path in self.real_dirs:
-            if not item.is_folder:
-                return
-            if known is None or not known.is_folder or item.id < known.id:
-                self.ids[path] = item
-            return
         if known is None or item.id < known.id:
             self.ids[path] = item
 
     def invalidate(self) -> None:
         self.complete = False
         self.ids.clear()
-
-    def finish(self, paths=None) -> None:
-        self._unreachable.clear()
-        if paths is not None:
-            self.ids = {p: self.ids[p] for p in paths if p in self.ids}
 
     def lookup(self, path: str) -> _ListedChild | None:
         return self.ids.get(path)
@@ -2091,12 +2076,13 @@ class GDriveFileSystem(AbstractFileSystem):
         )
         file_type = {"type": "file"}
         dir_type = {"type": "directory"}
+        prefer_dirs = bool(call) or (listed is not None and listed.recursive)
         contents = []
         if withdirs:
             name = start + directory_suffix
             entry = _directory_entry(name) if detail else name
             if (
-                not call
+                not prefer_dirs
                 and not directory_suffix
                 and detail
                 and file is not None
@@ -2123,14 +2109,22 @@ class GDriveFileSystem(AbstractFileSystem):
                 start, match.folders, generation, maxdepth, fields
             )
         )
+        # A folder's Drive ID identifies it even when display paths collide.
+        unreachable: set[str] = set()
         for parent, children, complete in walk:
             if listed is not None and listed.complete and not complete:
                 # The cache distrusts this listing, so lookups decide.
                 listed.invalidate()
+                if not listed.recursive:
+                    listed = None
             if children:
                 check_empty_root = False
             preferred = (
-                _preferred_ids(children, withdirs and not directory_suffix)
+                _preferred_ids(
+                    children,
+                    withdirs and not directory_suffix,
+                    prefer_dirs=prefer_dirs,
+                )
                 if detail
                 else {}
             )
@@ -2139,7 +2133,14 @@ class GDriveFileSystem(AbstractFileSystem):
                     continue
                 name = posixpath.join(parent, item.name)
                 if listed is not None:
-                    listed.record(name, item)
+                    if (
+                        bool(item.name)
+                        and "/" not in item.name
+                        and item.parent not in unreachable
+                    ):
+                        listed.record(name, item)
+                    elif item.is_folder:
+                        unreachable.add(item.id)
                     if item.is_folder and not withdirs:
                         continue
                 key = item.name
@@ -2170,18 +2171,32 @@ class GDriveFileSystem(AbstractFileSystem):
         return contents
 
     def _plan_transfer(
-        self, source, recursive, maxdepth, *, download, **kwargs
+        self,
+        source,
+        recursive,
+        maxdepth,
+        *,
+        download,
+        track_dirs=False,
+        **kwargs,
     ):
         raw = os.fspath(source) if isinstance(source, os.PathLike) else source
         # Only a recursive literal or a non-recursive glob uses one listing.
-        if not isinstance(raw, str) or bool(recursive) == has_magic(raw):
+        single_listing = isinstance(raw, str) and bool(recursive) != has_magic(
+            raw
+        )
+        if not single_listing and not track_dirs:
             return None
         target = (
             posixpath.join(*self._split_mounted_path(raw)).rstrip("/")
-            if recursive
+            if single_listing and recursive
             else raw
         )
-        listed = _ListedItems(download=download, recursive=bool(recursive))
+        listed = _ListedItems(
+            download=download,
+            recursive=bool(recursive),
+            complete=single_listing,
+        )
         token = _TRANSFER_LISTING.set((self, listed))
         try:
             paths = self.expand_path(
@@ -2190,26 +2205,30 @@ class GDriveFileSystem(AbstractFileSystem):
         finally:
             _TRANSFER_LISTING.reset(token)
 
-        listed.finish(None if recursive else paths)
+        if not recursive:
+            listed.ids = {p: listed.ids[p] for p in paths if p in listed.ids}
         if isinstance(source, str) and (not recursive or maxdepth is not None):
             use_listed = self._uses_default("isdir") and self._uses_default(
                 "info"
             )
+            call = kwargs.get("_get_call")
 
             def isdir(path):
-                known = listed.lookup(path) if use_listed else None
-                call = kwargs.get("_get_call")
-                if use_listed and (
-                    path in listed.real_dirs
-                    or (
+                if use_listed:
+                    if (
+                        listed.real_dirs
+                        and self._canonical_path(path) in listed.real_dirs
+                    ) or (
                         call
                         and (
                             path in call.real_dirs or path in call.linked_dirs
                         )
-                    )
-                ):
-                    return True
-                return self.isdir(path) if known is None else known.is_folder
+                    ):
+                        return True
+                    known = listed.lookup(path)
+                    if known is not None:
+                        return known.is_folder
+                return self.isdir(path)
 
             paths = [p for p in paths if not trailing_sep(p) and not isdir(p)]
         return paths, listed
@@ -2233,10 +2252,18 @@ class GDriveFileSystem(AbstractFileSystem):
         )
 
     @contextmanager
-    def _using_listed_item(self, path, item, *, is_dir=False):
-        if item is None and not is_dir:
+    def _using_listed_item(self, path, listed):
+        if listed is None:
             yield
             return
+        item: _ListedChild | None
+        if listed.real_dirs and self._canonical_path(path) in listed.real_dirs:
+            item = None
+        else:
+            item = listed.lookup(path)
+            if item is None:
+                yield
+                return
         token = _TRANSFER_ITEM.set((self, path, item))
         try:
             yield
@@ -2289,8 +2316,7 @@ class GDriveFileSystem(AbstractFileSystem):
             with (
                 callback.branched(src, dst) as child,
                 self._using_listed_item(
-                    src,
-                    None if src in call.linked_files else listed.lookup(src),
+                    src, None if src in call.linked_files else listed
                 ),
             ):
                 self.get_file(
@@ -2309,7 +2335,13 @@ class GDriveFileSystem(AbstractFileSystem):
         **kwargs,
     ):
         plan = self._plan_transfer(
-            path1, recursive, maxdepth, download=False, **kwargs
+            path1,
+            recursive,
+            maxdepth,
+            download=False,
+            track_dirs=bool(recursive)
+            and not (isinstance(path1, list) and isinstance(path2, list)),
+            **kwargs,
         )
         if plan is None:
             return super().copy(
@@ -2335,10 +2367,7 @@ class GDriveFileSystem(AbstractFileSystem):
         )
         for p1, p2 in zip(paths1, paths2):
             try:
-                is_dir = p1 in listed.real_dirs
-                with self._using_listed_item(
-                    p1, None if is_dir else listed.lookup(p1), is_dir=is_dir
-                ):
+                with self._using_listed_item(p1, listed):
                     self.cp_file(p1, p2, **kwargs)
             except FileNotFoundError:
                 if on_error == "raise":
