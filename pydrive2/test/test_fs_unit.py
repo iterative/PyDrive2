@@ -7993,8 +7993,13 @@ def test_bounded_recursive_copy_filters_start_and_child_folders_beside_lower_id_
     ]
 
 
+@pytest.mark.parametrize(
+    "note_parents",
+    [["P", "OUTSIDE"], ["OUTSIDE", "P"]],
+    ids=["tree-parent-first", "external-parent-first"],
+)
 def test_recursive_copy_keeps_real_dirs_even_after_listing_invalidation(
-    mock_drive,
+    mock_drive, note_parents
 ):
     shadow = {"id": "A", "name": "src", "mimeType": "text/plain"}
     src = folder("src", "Z")
@@ -8005,11 +8010,26 @@ def test_recursive_copy_keeps_real_dirs_even_after_listing_invalidation(
         "parents": ["P"],
     }
     sub = dict(folder("sub", "Z2"), parents=["P"])
-    shared = {
+    deep_shadow = {
+        "id": "A3",
+        "name": "deep",
+        "mimeType": "text/plain",
+        "parents": ["Z2"],
+    }
+    deep = dict(folder("deep", "Z3"), parents=["Z2"])
+    # Second parent outside the copied tree makes the multi-parent batch
+    # listing incomplete without introducing a second path under root/src.
+    note = {
         "id": "N",
         "name": "note",
         "mimeType": "text/plain",
-        "parents": ["P", "Q"],
+        "parents": note_parents,
+    }
+    other = {
+        "id": "O",
+        "name": "other",
+        "mimeType": "text/plain",
+        "parents": ["Q"],
     }
     drive, requests = mock_drive(
         listing(shadow, src),
@@ -8017,22 +8037,27 @@ def test_recursive_copy_keeps_real_dirs_even_after_listing_invalidation(
             dict(folder("p", "P"), parents=["Z"]),
             dict(folder("q", "Q"), parents=["Z"]),
         ),
-        # Multi-parent item across P and Q invalidates listed.ids.
-        listing(sub_shadow, sub, shared),
-        listing(),  # children of Z2 (empty)
+        # Multi-parent item with an external parent invalidates listed.ids.
+        listing(sub_shadow, sub, note, other),
+        listing(deep_shadow, deep),  # children of Z2 after invalidation
+        listing(),  # children of Z3 (empty)
         listing(),  # isdir("root/dst")
         listing(),  # makedirs("root/dst")
         response({"id": "D"}),
         listing(),  # makedirs("root/dst/p")
         response({"id": "DP"}),
-        listing(
-            shared
-        ),  # fresh lookup for "root/src/p/note" after invalidation
+        listing(note),  # fresh lookup for "root/src/p/note" after invalidation
         response({"id": "CNP"}),
         listing(),  # makedirs("root/dst/p/sub")
         response({"id": "DPS"}),
+        listing(),  # makedirs("root/dst/p/sub/deep")
+        response({"id": "DPSD"}),
         listing(),  # makedirs("root/dst/q")
         response({"id": "DQ"}),
+        listing(
+            other
+        ),  # fresh lookup for "root/src/q/other" after invalidation
+        response({"id": "CQO"}),
     )
     filesystem(drive).copy("root/src", "root/dst", recursive=True)
 
@@ -8048,5 +8073,7 @@ def test_recursive_copy_keeps_real_dirs_even_after_listing_invalidation(
         ("/drive/v3/files", "p", ["D"], FOLDER_MIME_TYPE),
         ("/drive/v3/files/N/copy", "note", ["DP"], None),
         ("/drive/v3/files", "sub", ["DP"], FOLDER_MIME_TYPE),
+        ("/drive/v3/files", "deep", ["DPS"], FOLDER_MIME_TYPE),
         ("/drive/v3/files", "q", ["D"], FOLDER_MIME_TYPE),
+        ("/drive/v3/files/O/copy", "other", ["DQ"], None),
     ]
