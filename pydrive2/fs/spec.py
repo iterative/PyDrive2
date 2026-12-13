@@ -696,10 +696,10 @@ class _ListedItems:
         return self.ids.get(path)
 
     def unique_file(self, path: str) -> _ListedChild | None:
-        if path in self.duplicates:
+        if not self.complete or path in self.duplicates:
             return None
         item = self.ids.get(path)
-        if item is None or item.is_folder:
+        if item is None or item.is_folder or item.ambiguous:
             return None
         return item
 
@@ -1961,6 +1961,75 @@ class GDriveFileSystem(AbstractFileSystem):
             method, "__func__", None
         ) is getattr(GDriveFileSystem, name)
 
+    def expand_path(
+        self,
+        path,
+        recursive=False,
+        maxdepth=None,
+        assume_literal=False,
+        **kwargs,
+    ):
+        if maxdepth is not None and maxdepth < 1:
+            raise ValueError("maxdepth must be at least 1")
+        operands = (
+            [path] if isinstance(path, (str, os.PathLike)) else list(path)
+        )
+        has_dir_glob = not assume_literal and any(
+            trailing_sep(os.fspath(p))
+            and has_magic(self._strip_protocol(os.fspath(p)))
+            for p in operands
+        )
+        if not has_dir_glob:
+            return super().expand_path(
+                operands,
+                recursive=recursive,
+                maxdepth=maxdepth,
+                assume_literal=assume_literal,
+                **kwargs,
+            )
+        out: set[str] = set()
+        for operand in operands:
+            raw = os.fspath(operand)
+            trailing = "/" if trailing_sep(raw) else ""
+            stripped = self._strip_protocol(raw)
+            if has_magic(stripped):
+                pattern = (
+                    posixpath.join(*self._split_mounted_path(raw)).rstrip("/")
+                    + trailing
+                )
+                bit = set(self.glob(pattern, maxdepth=maxdepth, **kwargs))
+                out |= bit
+                if recursive and bit and (maxdepth is None or maxdepth > 1):
+                    out |= set(
+                        self.expand_path(
+                            list(bit),
+                            recursive=True,
+                            maxdepth=(
+                                maxdepth - 1 if maxdepth is not None else None
+                            ),
+                            assume_literal=True,
+                            **kwargs,
+                        )
+                    )
+                continue
+            if recursive:
+                out |= set(
+                    self.find(
+                        stripped,
+                        maxdepth=maxdepth,
+                        withdirs=True,
+                        detail=False,
+                        **kwargs,
+                    )
+                )
+            if stripped not in out and (
+                not recursive or self.exists(stripped)
+            ):
+                out.add(stripped)
+        if not out:
+            raise FileNotFoundError(operands)
+        return sorted(out)
+
     def glob(self, path, maxdepth=None, **kwargs):
         active = _TRANSFER_LISTING.get()
         if (
@@ -3110,6 +3179,48 @@ class GDriveFileSystem(AbstractFileSystem):
         finally:
             _REMOVAL_ITEM.reset(token)
 
+    def _lookup_path_fresh(self, base, *, folders_only=False):
+        resolver = _PathResolver(self, fresh=True)
+        if (
+            self.base
+            and base != self.base
+            and not base.startswith(self.base + "/")
+        ):
+            last_mount, mount = resolver._walk(self.base, folders_only=False)
+            if not mount.folders:
+                self._dirs.invalidate(
+                    last_mount, folders_only=bool(mount.files)
+                )
+            if not mount or last_mount != self.base:
+                raise FileNotFoundError(
+                    errno.ENOENT,
+                    os.strerror(errno.ENOENT),
+                    f"Confirm {self.path} exists and you can access it",
+                )
+        if not base:
+            return _PathMatch([self.root])
+        parents = [self.root]
+        prefix = ""
+        parts = base.split("/")
+        match = _PathMatch(parents)
+        for index, name in enumerate(parts):
+            prefix = f"{prefix}/{name}" if prefix else name
+            match, _ = resolver.child(
+                parents,
+                prefix,
+                name,
+                folders_only=folders_only or index < len(parts) - 1,
+            )
+            if not match.folders:
+                self._dirs.invalidate(prefix, folders_only=bool(match.files))
+                return match if prefix == base else _PathMatch([])
+            with self._dirs.lock:
+                cached = self._dirs._known_folder_ids(prefix)
+                if cached and set(cached) != set(match.folders):
+                    self._dirs.invalidate(prefix)
+            parents = match.folders
+        return match
+
     def _lookup_literal_files(self, items):
         """Batch-resolve explicit literal siblings under a single parent."""
         by_parent: dict[str, list[tuple[str, str]]] = {}
@@ -3122,21 +3233,32 @@ class GDriveFileSystem(AbstractFileSystem):
             parent_base, name = posixpath.split(base)
             by_parent.setdefault(parent_base, []).append((item, name))
         resolved: dict[str, _ListedChild] = {}
-        resolver: _PathResolver | None = None
         for parent_base, children in by_parent.items():
             if len(children) < 2:
                 continue
-            if resolver is None:
-                resolver = self._resolver()
             if not parent_base:
-                if (
-                    self.root not in _ROOT_ALIASES
-                    and self._root_metadata.get("mimeType") != FOLDER_MIME_TYPE
-                ):
-                    continue
+                if self.base:
+                    try:
+                        self._lookup_path_fresh("")
+                    except FileNotFoundError:
+                        continue
+                if self.root not in _ROOT_ALIASES:
+                    try:
+                        metadata = self._get_root_metadata(
+                            self.root, fresh=True
+                        )
+                    except FileNotFoundError:
+                        continue
+                    if metadata.get("mimeType") != FOLDER_MIME_TYPE:
+                        continue
                 parent_ids = [self.root]
             else:
-                match = resolver.resolve(parent_base, folders_only=True)
+                try:
+                    match = self._lookup_path_fresh(
+                        parent_base, folders_only=True
+                    )
+                except FileNotFoundError:
+                    continue
                 if len(match.folders) != 1:
                     continue
                 parent_ids = match.folders
@@ -3203,7 +3325,11 @@ class GDriveFileSystem(AbstractFileSystem):
         checked_root = False
         stripped = []
         for operand in operands:
-            raw = self._strip_protocol(os.fspath(operand))
+            raw_operand = os.fspath(operand)
+            trailing = "/" if trailing_sep(raw_operand) else ""
+            raw = self._strip_protocol(raw_operand)
+            if trailing and has_magic(raw):
+                raw = raw.rstrip("/") + trailing
             stripped.append(raw)
             if (
                 self._refuse_drive_root(raw, fresh=not checked_root)
@@ -3226,7 +3352,13 @@ class GDriveFileSystem(AbstractFileSystem):
                 canonical_operands = []
                 for raw in stripped:
                     if has_magic(raw):
-                        canonical_operands.append(raw)
+                        trailing = "/" if trailing_sep(raw) else ""
+                        canonical_operands.append(
+                            posixpath.join(
+                                *self._split_mounted_path(raw)
+                            ).rstrip("/")
+                            + trailing
+                        )
                     else:
                         canonical = self._canonical_path(raw)
                         if canonical not in seen_literals:

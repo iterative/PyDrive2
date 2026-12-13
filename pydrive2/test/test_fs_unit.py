@@ -7906,10 +7906,18 @@ def test_rm_literal_files_sharing_cached_parent_batch_lookup(
         "mimeType": "text/plain",
         "parents": ["D"],
     }
+    f3 = {
+        "id": "F3",
+        "name": "f3.txt",
+        "mimeType": "text/plain",
+        "parents": ["D"],
+    }
     drive, requests = mock_drive(
         listing(folder("dir", "D")),
-        listing(f1, f2),
-        listing(f1, f2),
+        listing(f1, f2, f3),
+        listing(folder("dir", "D")),  # fresh verification of shared parent
+        listing(f1, f2, f3),  # single batched lookup for all siblings
+        response({}),
         response({}),
         response({}),
     )
@@ -7917,13 +7925,17 @@ def test_rm_literal_files_sharing_cached_parent_batch_lookup(
     fs.ls("root/dir")
     before = len(requests)
     exists = mocker.spy(fs, "exists")
-    fs.rm(["root/dir/f1.txt", "root/dir/f2.txt"])
+    fs.rm(["root/dir/f1.txt", "root/dir/f2.txt", "root/dir/f3.txt"])
     assert exists.call_count == 0
     assert sent(requests[before:]) == [
         ("GET", "files"),
+        ("GET", "files"),
+        ("PATCH", "F3"),
         ("PATCH", "F2"),
         ("PATCH", "F1"),
     ]
+    assert "name='dir'" in query(requests[before])["q"][0]
+    assert "'D' in parents" in query(requests[before + 1])["q"][0]
 
 
 def test_rm_glob_reuses_listed_file_ids_without_per_file_lookups(mock_drive):
@@ -8110,3 +8122,145 @@ def test_rm_unbounded_recursive_glob_reuses_listed_file_ids(mock_drive):
         ("PATCH", "F1"),
         ("PATCH", "S"),
     ]
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["root/dir/*/", ["root/dir/*/"], "gdrive://root/dir/*/"],
+    ids=["string", "list", "url"],
+)
+@pytest.mark.parametrize(
+    ("recursive", "maxdepth"),
+    [(False, None), (True, None), (True, 1)],
+    ids=["non-recursive", "recursive", "bounded"],
+)
+def test_rm_trailing_slash_glob_with_only_regular_files_sends_no_mutations(
+    mock_drive, target, recursive, maxdepth
+):
+    regular_file = {
+        "id": "F1",
+        "name": "only.txt",
+        "mimeType": "text/plain",
+        "parents": ["D"],
+    }
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        listing(regular_file),
+    )
+    with pytest.raises(FileNotFoundError):
+        filesystem(drive).rm(target, recursive=recursive, maxdepth=maxdepth)
+    assert all(method == "GET" for _, method, *_ in requests)
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["root/dir/*/", ["root/dir/*/"]],
+    ids=["string", "list"],
+)
+@pytest.mark.parametrize(
+    ("recursive", "maxdepth"),
+    [(False, None), (True, None), (True, 1)],
+    ids=["non-recursive", "recursive", "bounded"],
+)
+def test_rm_trailing_slash_glob_with_mixed_files_and_dirs_only_removes_dirs(
+    mock_drive, target, recursive, maxdepth
+):
+    keep_file = {
+        "id": "F1",
+        "name": "keep.txt",
+        "mimeType": "text/plain",
+        "parents": ["D"],
+    }
+    sub1 = dict(folder("sub1", "S1"), parents=["D"])
+    sub2 = dict(folder("sub2", "S2"), parents=["D"])
+    if recursive and maxdepth is None:
+        removal_replies = [
+            response({"capabilities": {"canTrash": True}}),
+            listing(),
+            response({"capabilities": {"canTrash": True}}),
+            listing(),
+            response({}),
+            response({}),
+        ]
+        expected_patches = [("PATCH", "S1"), ("PATCH", "S2")]
+    else:
+        removal_replies = [
+            listing(),
+            response({}),
+            listing(),
+            response({}),
+        ]
+        expected_patches = [("PATCH", "S2"), ("PATCH", "S1")]
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        listing(keep_file, sub1, sub2),
+        *removal_replies,
+    )
+    filesystem(drive).rm(target, recursive=recursive, maxdepth=maxdepth)
+    patches = [(m, p) for m, p in sent(requests) if m in {"PATCH", "DELETE"}]
+    assert patches == expected_patches
+
+
+def test_rm_sibling_batch_does_not_mutate_externally_renamed_cached_parent(
+    mock_drive,
+):
+    old1 = {
+        "id": "OLD1",
+        "name": "f1.txt",
+        "mimeType": "text/plain",
+        "parents": ["D1"],
+    }
+    old2 = {
+        "id": "OLD2",
+        "name": "f2.txt",
+        "mimeType": "text/plain",
+        "parents": ["D1"],
+    }
+    # Case 1: cached parent D1 renamed away with no replacement.
+    drive, requests = mock_drive(
+        listing(folder("dir", "D1")),
+        listing(old1, old2),
+        listing(),  # fresh parent lookup sees dir is gone
+        listing(),  # fallback rm_file lookup sees dir is gone
+        listing(),  # follow-up exists check
+    )
+    fs = filesystem(drive)
+    fs.ls("root/dir")
+    before = len(requests)
+    with pytest.raises(FileNotFoundError):
+        fs.rm(["root/dir/f1.txt", "root/dir/f2.txt"])
+    assert all(method == "GET" for _, method, *_ in requests[before:])
+    assert all("'D1'" not in query(req)["q"][0] for req in requests[before:])
+    assert not fs.exists("root/dir")
+
+    # Case 2: cached parent D1 renamed away and replaced by D2 with only f2.txt.
+    new2 = {
+        "id": "NEW2",
+        "name": "f2.txt",
+        "mimeType": "text/plain",
+        "parents": ["D2"],
+    }
+    drive2, reqs2 = mock_drive(
+        listing(folder("dir", "D1")),
+        listing(old1, old2),
+        listing(folder("dir", "D2")),  # fresh parent lookup selects D2
+        listing(new2),  # batched lookup under D2 finds only f2.txt
+        response({}),  # PATCH NEW2
+        listing(folder("dir", "D2")),  # fallback lookup for missing f1.txt
+        listing(),  # f1.txt absent under D2
+    )
+    fs2 = filesystem(drive2)
+    fs2.ls("root/dir")
+    before2 = len(reqs2)
+    with pytest.raises(FileNotFoundError):
+        fs2.rm(["root/dir/f1.txt", "root/dir/f2.txt"])
+    assert sent(reqs2[before2:]) == [
+        ("GET", "files"),
+        ("GET", "files"),
+        ("PATCH", "NEW2"),
+        ("GET", "files"),
+        ("GET", "files"),
+    ]
+    assert all(
+        "'D1'" not in query(req).get("q", [""])[0] for req in reqs2[before2:]
+    )
