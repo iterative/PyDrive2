@@ -153,9 +153,6 @@ def ValidateSettings(data):
     _ValidateSettingsStruct(data, SETTINGS_STRUCT)
 
 
-_MISSING = object()
-
-
 def _ValidateSettingsStruct(data, struct):
     """Validates if provided data fits provided structure.
 
@@ -172,17 +169,11 @@ def _ValidateSettingsStruct(data, struct):
             continue
         if struct[key]["required"]:
             _ValidateSettingsElement(data, struct, key, validated)
-        elif key in data:
-            value = data[key]
-            if value is not None:
-                _ValidateSettingsElement(
-                    data, struct, key, validated, value=value
-                )
+        elif (value := data.get(key)) is not None:
+            _ValidateSettingsElement(data, struct, key, validated, value)
 
 
-def _ValidateSettingsElement(
-    data, struct, key, validated=None, value=_MISSING
-):
+def _ValidateSettingsElement(data, struct, key, validated=None, value=None):
     """Validates if provided element of settings data fits provided structure.
 
     :param data: dictionary containing settings.
@@ -193,7 +184,7 @@ def _ValidateSettingsElement(
     :type key: str.
     :param validated: keys already validated for this mapping.
     :type validated: set[str] | None.
-    :param value: pre-fetched value for key when already read from data.
+    :param value: pre-fetched non-None value for key when already read.
     :raises: InvalidConfigError
     """
     if validated is not None:
@@ -201,7 +192,7 @@ def _ValidateSettingsElement(
             return
         validated.add(key)
     # Check if data exists. If not, check if default value exists.
-    if value is _MISSING:
+    if value is None:
         value = data.get(key)
     data_type = struct[key]["type"]
     if value is None:
