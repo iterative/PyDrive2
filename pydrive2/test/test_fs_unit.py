@@ -53,6 +53,7 @@ from pydrive2.fs import GDriveFileSystem
 from pydrive2.fs.spec import FOLDER_MIME_TYPE
 from pydrive2.fs.utils import IterStream
 from pydrive2.test.http_mock import error_response, query, response
+from pydrive2.test.test_util import upload_in_parts
 
 
 def filesystem(drive, root="root", **kwargs):
@@ -4129,12 +4130,12 @@ class ProgressSteps(Callback):
 
 
 @pytest.mark.parametrize(
-    ("connection_lost_at", "attempts"),
-    [(None, 1), (1024 * 1024, 2)],
+    ("connection_lost_at", "extra_responses"),
+    [(None, []), (1024 * 1024, [({"status": "308"}, "")])],
     ids=["one-attempt", "connection-lost-half-way"],
 )
 def test_upload_progress_goes_up_to_the_file_size(
-    mock_drive, mocker, tmp_path, connection_lost_at, attempts
+    mock_drive, mocker, tmp_path, connection_lost_at, extra_responses
 ):
     mocker.patch("time.sleep")
     size = 2 * 1024 * 1024
@@ -4156,13 +4157,266 @@ def test_upload_progress_goes_up_to_the_file_size(
         {"status": "200", "location": "https://example.test/upload"},
         "",
     )
-    drive, _ = mock_drive(
-        *[session] * attempts, response({"id": "file"}), on_request=send
+    drive, requests = mock_drive(
+        session, *extra_responses, response({"id": "file"}), on_request=send
     )
     progress = ProgressSteps()
     filesystem(drive).put_file(str(source), "root/source", callback=progress)
     assert progress.values == sorted(progress.values)
     assert (progress.size, progress.value) == (size, size)
+    assert [r[1] for r in requests].count("POST") == 1
+
+
+PART = 1024 * 1024
+SESSION = ({"status": "200", "location": "https://example.test/session"}, "")
+ACK = ({"status": "308", "range": f"bytes=0-{PART - 1}"}, "")
+UPLOADED = response({"id": "new-1", "name": "large", "parents": ["root"]})
+
+
+@pytest.fixture
+def upload_stream(monkeypatch):
+    upload_in_parts(monkeypatch, PART)
+    return io.BytesIO(b"A" * PART + b"tail")
+
+
+@pytest.mark.parametrize(
+    ("code", "reason"), [(429, "rateLimitExceeded"), (503, "backendError")]
+)
+@pytest.mark.parametrize("replace", [False, True])
+def test_upload_resumes_at_the_offset_drive_reports(
+    mock_drive, mocker, upload_stream, code, reason, replace
+):
+    sleep = mocker.patch("time.sleep")
+    data = []
+
+    def read(request):
+        if hasattr(request[2], "read"):
+            data.append(request[2].read())
+
+    saved = dict(TEXT_FILE, parents=["RealRoot"])
+    drive, requests = mock_drive(
+        *([listing(TEXT_FILE)] if replace else []),
+        SESSION,
+        ACK,
+        error_response(code, reason),
+        ({"status": "308", "range": f"bytes=0-{PART + 1}"}, ""),
+        *(
+            [response(saved), response({"id": "RealRoot"})]
+            if replace
+            else [UPLOADED]
+        ),
+        on_request=read,
+    )
+    fs = filesystem(drive)
+    if replace:
+        assert fs.exists("root/a.txt")
+    progress = ProgressSteps()
+    fs.upload_fobj(
+        upload_stream,
+        "root/a.txt" if replace else "root/large",
+        callback=progress,
+    )
+    assert [m for _, m, *_ in requests if m != "GET"] == [
+        "PATCH" if replace else "POST",
+        "PUT",
+        "PUT",
+        "PUT",
+        "PUT",
+    ]
+    size = PART + 4
+    assert [h["Content-Range"] for _, m, _, h in requests if m == "PUT"] == [
+        f"bytes 0-{PART - 1}/{size}",
+        f"bytes {PART}-{size - 1}/{size}",
+        f"bytes */{size}",
+        f"bytes {PART + 2}-{size - 1}/{size}",
+    ]
+    assert data == [b"A" * PART, b"tail", b"il"]
+    assert progress.values == sorted(progress.values)
+    assert progress.value == size
+    sleep.assert_called_once()
+
+
+def test_upload_checks_for_completion_after_losing_the_final_response(
+    mock_drive, mocker, upload_stream
+):
+    mocker.patch("time.sleep")
+
+    def drop_final(request):
+        if request[3].get("Content-Range", "").startswith(f"bytes {PART}-"):
+            raise ConnectionResetError
+
+    drive, requests = mock_drive(SESSION, ACK, UPLOADED, on_request=drop_final)
+    filesystem(drive).upload_fobj(upload_stream, "root/large")
+    assert [r[1] for r in requests] == ["POST", "PUT", "PUT"]
+    assert requests[-1][3]["Content-Range"] == f"bytes */{PART + 4}"
+
+
+@pytest.mark.parametrize("code", [404, 410])
+def test_expired_upload_restarts_only_with_the_same_file_id(
+    mock_drive, mocker, upload_stream, code
+):
+    mocker.patch("time.sleep")
+    fresh = ({"status": "200", "location": "https://example.test/fresh"}, "")
+    drive, requests = mock_drive(
+        SESSION,
+        ACK,
+        error_response(code, "gone"),
+        fresh,
+        ACK,
+        UPLOADED,
+    )
+    filesystem(drive).upload_fobj(upload_stream, "root/large")
+    assert [
+        json.loads(body)["id"] for _, m, body, _ in requests if m == "POST"
+    ] == ["new-1", "new-1"]
+    assert [path for m, path in sent(requests) if m == "PUT"] == [
+        "session",
+        "session",
+        "fresh",
+        "fresh",
+    ]
+
+
+@pytest.mark.parametrize("advance", [False, True])
+def test_expired_upload_stops_after_three_restarts(
+    mock_drive, mocker, upload_stream, advance
+):
+    sleep = mocker.patch("time.sleep")
+    responses = []
+    for attempt in range(4):
+        responses += [SESSION, ACK]
+        if advance:
+            for n in range(2, attempt + 2):
+                responses.append(
+                    ({"status": "308", "range": f"bytes=0-{n * PART - 1}"}, "")
+                )
+        responses.append(error_response(410, "gone"))
+    drive, requests = mock_drive(*responses)
+    stream = io.BytesIO(bytes(5 * PART)) if advance else upload_stream
+    with pytest.raises(ApiRequestError) as caught:
+        filesystem(drive).upload_fobj(stream, "root/large")
+    assert caught.value.error["code"] == 410
+    assert [r[1] for r in requests].count("POST") == 4
+    assert sleep.call_count == 3
+    if not advance:
+        first, second, third = [call.args[0] for call in sleep.call_args_list]
+        assert first < second < third
+
+
+def test_upload_only_resets_retries_after_new_progress(
+    mock_drive, mocker, upload_stream
+):
+    sleep = mocker.patch("time.sleep")
+    failure = error_response(503, "backendError")
+    drive, requests = mock_drive(
+        SESSION,
+        failure,
+        ACK,
+        failure,
+        ACK,
+        error_response(410, "gone"),
+        SESSION,
+        ACK,
+        failure,
+        ACK,
+        UPLOADED,
+    )
+    filesystem(drive).upload_fobj(upload_stream, "root/large")
+    assert [r[1] for r in requests].count("POST") == 2
+    initial, advanced, expired, repeated = [
+        c.args[0] for c in sleep.call_args_list
+    ]
+    assert initial == advanced < expired < repeated
+
+
+def test_upload_exhausting_chunk_retries_does_not_restart(
+    mock_drive, mocker, upload_stream
+):
+    sleep = mocker.patch("time.sleep")
+    drive, requests = mock_drive(
+        SESSION, ACK, *[error_response(503, "backendError")] * 16
+    )
+    with pytest.raises(ApiRequestError) as caught:
+        filesystem(drive).upload_fobj(upload_stream, "root/large")
+    assert caught.value.error["code"] == 503
+    assert [r[1] for r in requests].count("POST") == 1
+    assert sleep.call_count == 15
+
+
+def test_upload_without_a_generated_id_can_resume_but_cannot_restart(
+    mock_drive, mocker, upload_stream
+):
+    mocker.patch("time.sleep")
+    drive, requests = mock_drive(
+        error_response(403, "generatedIdNotSupported"),
+        SESSION,
+        ACK,
+        error_response(503, "backendError"),
+        error_response(404, "notFound"),
+    )
+    with pytest.raises(ApiRequestError) as caught:
+        filesystem(drive).upload_fobj(upload_stream, "root/large")
+    assert caught.value.error["code"] == 404
+    assert [r[1] for r in requests] == ["POST", "POST", "PUT", "PUT", "PUT"]
+    assert requests[-1][3]["Content-Range"] == f"bytes */{PART + 4}"
+
+
+def test_expired_upload_recovers_a_completed_create(
+    mock_drive, mocker, upload_stream
+):
+    mocker.patch("time.sleep")
+    drive, requests = mock_drive(
+        SESSION,
+        ACK,
+        error_response(410, "gone"),
+        error_response(409, "fileIdInUse"),
+        UPLOADED,
+    )
+    filesystem(drive).upload_fobj(upload_stream, "root/large")
+    assert sent(requests)[-1] == ("GET", "new-1")
+
+
+def test_repeated_session_404_does_not_create_a_duplicate(
+    mock_drive, mocker, upload_stream
+):
+    mocker.patch("time.sleep")
+    drive, requests = mock_drive(
+        listing(TEXT_FILE),
+        *[SESSION, ACK, error_response(404, "notFound")] * 4,
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/a.txt")
+    with pytest.raises(ApiRequestError) as caught:
+        fs.upload_fobj(upload_stream, "root/a.txt")
+    assert caught.value.error["code"] == 404
+    assert [m for _, m, *_ in requests if m != "PUT"] == ["GET"] + [
+        "PATCH"
+    ] * 4
+
+
+def test_expired_replacement_only_creates_if_the_file_was_deleted(
+    mock_drive, mocker, upload_stream
+):
+    mocker.patch("time.sleep")
+    drive, requests = mock_drive(
+        listing(TEXT_FILE),
+        SESSION,
+        ACK,
+        error_response(410, "gone"),
+        error_response(404, "notFound"),
+        SESSION,
+        ACK,
+        UPLOADED,
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/a.txt")
+    fs.upload_fobj(upload_stream, "root/a.txt")
+    assert [m for _, m, *_ in requests if m != "PUT"] == [
+        "GET",
+        "PATCH",
+        "PATCH",
+        "POST",
+    ]
 
 
 @pytest.mark.parametrize("operation", ["get", "copy"])
