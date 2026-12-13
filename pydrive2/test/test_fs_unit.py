@@ -22,8 +22,8 @@ from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import pairwise
 from pathlib import PurePosixPath
-from threading import Event, Thread
-from urllib.parse import urlsplit
+from threading import Barrier, Event, Lock, Thread
+from urllib.parse import parse_qs, urlsplit
 
 import certifi
 import pytest
@@ -7758,6 +7758,7 @@ def test_write_after_upload_overlaps_rename_rechecks_the_lower_id(mock_drive):
         listing(folder("dir", "D")),
         listing(old),
         error_response(404, "notFound"),
+        listing(),
         response(created),
         listing(moved, created),
         response(moved),
@@ -8143,3 +8144,264 @@ def test_concurrent_remove_of_duplicate_during_rm_file_does_not_restore_it(
     before = len(requests)
     fs.pipe_file("root/dir/item", b"new")
     assert sent(requests[before:]) == [("GET", "files"), ("POST", "files")]
+
+
+def test_stale_write_404_rechecks_parent_and_updates_surviving_duplicate(
+    mock_drive,
+):
+    first = dict(WRITTEN_FILE, id="A", parents=["D"])
+    second = dict(WRITTEN_FILE, id="B", parents=["D"])
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        listing(first, second),
+        error_response(404, "notFound"),
+        listing(second),
+        response(second),
+        response(second),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/dir/item")
+
+    before = len(requests)
+    fs.pipe_file("root/dir/item", b"new")
+    assert sent(requests[before:]) == [
+        ("PATCH", "A"),
+        ("GET", "files"),
+        ("PATCH", "B"),
+    ]
+    assert "'D' in parents" in query(requests[before + 1])["q"][0]
+    assert "name='item'" in query(requests[before + 1])["q"][0]
+
+    # The recheck cached surviving B, so the next write updates B directly.
+    after = len(requests)
+    fs.pipe_file("root/dir/item", b"newer")
+    assert sent(requests[after:]) == [("PATCH", "B")]
+
+
+def test_stale_write_404_creates_when_recheck_finds_no_survivor(mock_drive):
+    first = dict(WRITTEN_FILE, id="A", parents=["D"])
+    created = dict(WRITTEN_FILE, id="C", parents=["D"])
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        listing(first),
+        error_response(404, "notFound"),
+        listing(),
+        response(created),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/dir/item")
+
+    before = len(requests)
+    fs.pipe_file("root/dir/item", b"new")
+    assert sent(requests[before:]) == [
+        ("PATCH", "A"),
+        ("GET", "files"),
+        ("POST", "files"),
+    ]
+
+
+def test_ordinary_upload_to_unknown_path_keeps_single_post_request(mock_drive):
+    created = dict(WRITTEN_FILE, name="fresh", id="C", parents=["D"])
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        response(created),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/dir")
+
+    before = len(requests)
+    fs.pipe_file("root/dir/fresh", b"data")
+    assert sent(requests[before:]) == [("POST", "files")]
+
+
+class _StatefulDriveHttp:
+    """Minimal thread-safe Drive HTTP backend for concurrent move/cleanup tests."""
+
+    def __init__(self, items, *, copy_id="C"):
+        self.lock = Lock()
+        self.items = {item_id: dict(item) for item_id, item in items.items()}
+        self.copy_id = copy_id
+        self.requests: list[tuple[str, str, dict | None]] = []
+
+    def request(self, uri, method="GET", body=None, headers=None, **kwargs):
+        url = urlsplit(uri)
+        path = url.path
+        if path.endswith("/files/generateIds"):
+            return Response({"status": "200"}), json.dumps(
+                {"ids": [self.copy_id]}
+            )
+        payload = None
+        if isinstance(body, (bytes, str)):
+            text = body.decode() if isinstance(body, bytes) else body
+            stripped = text.strip()
+            if stripped.startswith("{"):
+                payload = json.loads(stripped)
+        with self.lock:
+            self.requests.append((method, path, payload))
+            if method == "GET" and path.endswith("/files"):
+                q = parse_qs(url.query).get("q", [""])[0]
+                parents = set(re.findall(r"'([^']+)' in parents", q))
+                names = set(re.findall(r"name='([^']+)'", q))
+                matched = [
+                    dict(item)
+                    for item in self.items.values()
+                    if not item.get("trashed")
+                    and (not parents or bool(parents & set(item["parents"])))
+                    and (not names or item["name"] in names)
+                ]
+                return Response({"status": "200"}), json.dumps(
+                    {"files": matched}
+                )
+            if method == "POST" and path.endswith("/copy"):
+                new_item = {
+                    "id": self.copy_id,
+                    "name": payload["name"],
+                    "mimeType": "text/plain",
+                    "parents": list(payload["parents"]),
+                }
+                self.items[self.copy_id] = new_item
+                return Response({"status": "200"}), json.dumps(dict(new_item))
+            item_id = path.rsplit("/", 1)[-1]
+            if method == "DELETE":
+                if item_id not in self.items:
+                    return error_response(404, "notFound")
+                del self.items[item_id]
+                return Response({"status": "200"}), "{}"
+            if method == "PATCH":
+                item = self.items.get(item_id)
+                if item is None:
+                    return error_response(404, "notFound")
+                if payload:
+                    if "name" in payload:
+                        item["name"] = payload["name"]
+                    if "trashed" in payload:
+                        item["trashed"] = payload["trashed"]
+                return Response({"status": "200"}), json.dumps(dict(item))
+        raise AssertionError(f"Unexpected request: {method} {uri}")
+
+
+@pytest.mark.parametrize("operation", ["mv", "cp_file"])
+@pytest.mark.parametrize("trash_only", [True, False])
+def test_replacement_cleanup_coordinates_with_concurrent_move_of_old_target(
+    mock_drive, monkeypatch, operation, trash_only
+):
+    http = _StatefulDriveHttp(
+        {
+            "D": dict(folder("dir", "D"), parents=["root"]),
+            "A": dict(WRITTEN_FILE, name="dst", id="A", parents=["D"]),
+            "B": dict(WRITTEN_FILE, name="src", id="B", parents=["D"]),
+        },
+        copy_id="C",
+    )
+    drive, _ = mock_drive()
+    drive.auth.thread_local.http = http
+    fs = filesystem(drive, trash_only=trash_only)
+    assert fs.exists("root/dir/dst")
+
+    before_cleanup = Barrier(2)
+    after_move = Barrier(2)
+    real_remove_replaced = fs._remove_replaced
+
+    def pause_before_cleanup(path, replaced, *args, **kwargs):
+        if replaced.id == "A":
+            before_cleanup.wait(timeout=5)
+            after_move.wait(timeout=5)
+        return real_remove_replaced(path, replaced, *args, **kwargs)
+
+    monkeypatch.setattr(fs, "_remove_replaced", pause_before_cleanup)
+
+    def move_old_target():
+        drive.auth.thread_local.http = http
+        before_cleanup.wait(timeout=5)
+        fs.mv("root/dir/dst", "root/dir/saved")
+        after_move.wait(timeout=5)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(move_old_target)
+        getattr(fs, operation)("root/dir/src", "root/dir/dst")
+        future.result(timeout=5)
+
+    # The moved file A must survive under its new name and never be deleted.
+    assert "A" in http.items
+    assert not http.items["A"].get("trashed")
+    assert http.items["A"]["name"] == "saved"
+
+    expected_dst_id = "B" if operation == "mv" else "C"
+    assert not http.items[expected_dst_id].get("trashed")
+    assert http.items[expected_dst_id]["name"] == "dst"
+
+    # Verify cache consistency for both paths BEFORE any fresh lookup.
+    before_saved_write = len(http.requests)
+    fs.pipe_file("root/dir/saved", b"saved-v2")
+    assert [
+        (m, p.rsplit("/", 1)[-1])
+        for m, p, _ in http.requests[before_saved_write:]
+    ] == [("PATCH", "A")]
+
+    before_dst_write = len(http.requests)
+    fs.pipe_file("root/dir/dst", b"dst-v2")
+    assert [
+        (m, p.rsplit("/", 1)[-1])
+        for m, p, _ in http.requests[before_dst_write:]
+        if m != "GET"
+    ] == [("PATCH", expected_dst_id)]
+
+    assert fs._get_item_id("root/dir/saved") == "A"
+    assert fs._get_item_id("root/dir/dst") == expected_dst_id
+
+
+@pytest.mark.parametrize("trash_only", [True, False])
+def test_concurrent_move_waits_for_in_flight_cleanup_and_moves_replacement(
+    mock_drive, monkeypatch, trash_only
+):
+    http = _StatefulDriveHttp(
+        {
+            "D": dict(folder("dir", "D"), parents=["root"]),
+            "A": dict(WRITTEN_FILE, name="dst", id="A", parents=["D"]),
+            "B": dict(WRITTEN_FILE, name="src", id="B", parents=["D"]),
+        }
+    )
+    drive, _ = mock_drive()
+    drive.auth.thread_local.http = http
+    fs = filesystem(drive, trash_only=trash_only)
+    assert fs.exists("root/dir/dst")
+
+    cleanup_started = Event()
+    claim_reached = Barrier(2)
+    real_delete = fs._gdrive_delete_file
+    real_claim = fs._claim_move_source
+
+    def pause_in_cleanup(item_id, *, empty_directory=None):
+        if item_id == "A":
+            cleanup_started.set()
+            claim_reached.wait(timeout=5)
+        return real_delete(item_id, empty_directory=empty_directory)
+
+    def sync_move_claim(item_id, source_seq):
+        if item_id == "A":
+            claim_reached.wait(timeout=5)
+        return real_claim(item_id, source_seq)
+
+    monkeypatch.setattr(fs, "_gdrive_delete_file", pause_in_cleanup)
+    monkeypatch.setattr(fs, "_claim_move_source", sync_move_claim)
+
+    def move_from_dst():
+        drive.auth.thread_local.http = http
+        assert cleanup_started.wait(timeout=5)
+        fs.mv("root/dir/dst", "root/dir/saved")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(move_from_dst)
+        fs.mv("root/dir/src", "root/dir/dst")
+        future.result(timeout=5)
+
+    # A was cleaned up and never renamed; surviving replacement B moved to saved.
+    if trash_only:
+        assert http.items["A"].get("trashed") is True
+        assert http.items["A"]["name"] == "dst"
+    else:
+        assert "A" not in http.items
+    assert not http.items["B"].get("trashed")
+    assert http.items["B"]["name"] == "saved"
+    assert fs._get_item_id("root/dir/saved") == "B"
+    assert not fs.exists("root/dir/dst")
