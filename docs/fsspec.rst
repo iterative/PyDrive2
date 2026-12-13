@@ -109,13 +109,14 @@ Writing to the path of a known folder raises ``IsADirectoryError``, and to
 the path of a known Google Docs file or shortcut ``PermissionError``.
 Overwriting a cached file updates its Drive file ID directly without a
 pre-check, so cached overwrites assume a single writer (or coordinated
-external writers) for that path. If another client removed, trashed, moved
-or renamed the known file, Drive applies the upload to that original file ID
-before returning its updated metadata; PyDrive2 then detects the mismatch,
-drops the stale entry, checks any remaining known targets at the path, and
-creates a new file (leaving the moved, renamed or trashed file with the new
-content). Call ``fs.invalidate_cache(path)`` before writing if another
-client may have moved or renamed the file. Threads that write one path
+external writers) for that path. If another client permanently removed the
+known file, Drive returns 404; if it trashed, moved or renamed the file,
+Drive applies the upload to that original file ID before returning its
+updated metadata. In either case, PyDrive2 drops the stale entry, checks
+any remaining known targets at the path, and creates a new file (leaving a
+moved, renamed or trashed file with the new content). Call
+``fs.invalidate_cache(path)`` before writing if another client may have
+moved, renamed or trashed the file. Threads that write one path
 through the same filesystem instance take turns. Other instances and other
 clients do not wait, so two of them can still create two files with the same
 name.

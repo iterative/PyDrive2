@@ -5,9 +5,11 @@ PyDrive2 2.0 requires Python 3.11 or newer, authenticates with google-auth,
 and uses Google Drive API v3. Drive file and folder IDs remain valid.
 The optional filesystem backend requires fsspec 2026.9.0 or newer.
 
-PyDrive2 2.0 raises minimum dependency versions to ``oauthlib>=3.2.2``,
-``requests>=2.32.4``, and ``cryptography>=42.0.4``. Update any pinned
-requirements or constraints files carried over from 1.x before upgrading.
+PyDrive2 2.0 raises minimum dependency versions to
+``google-api-python-client>=2.68.0``, ``PyYAML>=6.0.1``,
+``oauthlib>=3.2.2``, ``requests>=2.32.4``, and ``cryptography>=42.0.4``.
+Update any pinned requirements or constraints files carried over from 1.x
+before upgrading.
 
 PyDrive2 no longer installs ``oauth2client`` or ``pyOpenSSL`` in the core
 package, or ``appdirs``, ``funcy`` or ``tqdm`` in the ``[fsspec]`` extra.
@@ -47,10 +49,11 @@ PKCE enabled (``autogenerate_code_verifier=True``) instead of
 instance (or preserve its flow and PKCE verifier) across the redirect;
 creating a separate instance for the callback will fail. See :doc:`oauth`.
 
-``gauth.Authorize()`` and ``gauth.Get_Http_Object()`` now produce a
-``google_auth_httplib2.AuthorizedHttp`` wrapper (stored on ``gauth.http``)
-rather than a mutated ``httplib2.Http`` instance. Access ``.http`` if you
-need the underlying ``httplib2.Http`` object.
+``gauth.Authorize()`` (which stores the result on ``gauth.http``) and
+``gauth.Get_Http_Object()`` now produce a
+``google_auth_httplib2.AuthorizedHttp`` wrapper rather than a mutated
+``httplib2.Http`` instance. Access ``.http`` if you need the underlying
+``httplib2.Http`` object.
 
 When an access token expires mid-request or Drive returns HTTP 401,
 google-auth refreshes the token automatically. If that refresh fails,
@@ -300,15 +303,6 @@ handle opened by ``SetContentFile()`` and sets ``file.content = None`` (and
 also clears ``file.content`` after importing into a Google Workspace MIME
 type).
 
-``pydrive2.files.IoBuffer`` is removed from the public API (it is now an
-internal helper, ``_IoBuffer``). Read file content with the supported
-public methods on :class:`~pydrive2.files.GoogleDriveFile`:
-:meth:`~pydrive2.files.GoogleDriveFile.GetContentIOBuffer` (which returns a
-:class:`~pydrive2.files.MediaIoReadable` for chunked reads and optional
-incremental text decoding via ``encoding``),
-:meth:`~pydrive2.files.GoogleDriveFile.GetContentString`, or
-:meth:`~pydrive2.files.GoogleDriveFile.GetContentFile`.
-
 PyDrive2 2.0 cannot load ``GoogleDriveFile`` objects pickled by 1.x.
 If you cached a listing this way, rebuild it in 2.0. To reopen individual
 files already on Drive, save their IDs under 1.x and use
@@ -331,8 +325,10 @@ The following public names are also removed:
 - ``pydrive2.auth.CheckAuth`` and ``pydrive2.auth.CheckServiceAuth``
 - ``GoogleAuth.SERVICE_CONFIGS_LIST``
 - ``pydrive2.files.BLOCK_SIZE``
-- ``pydrive2.files.IoBuffer`` (now internal ``_IoBuffer``; use
-  :meth:`~pydrive2.files.GoogleDriveFile.GetContentIOBuffer`,
+- ``pydrive2.files.IoBuffer`` (now internal ``_IoBuffer``; read file content
+  with :meth:`~pydrive2.files.GoogleDriveFile.GetContentIOBuffer`, which
+  returns a :class:`~pydrive2.files.MediaIoReadable` supporting chunked reads
+  and optional ``encoding``,
   :meth:`~pydrive2.files.GoogleDriveFile.GetContentString`, or
   :meth:`~pydrive2.files.GoogleDriveFile.GetContentFile`)
 
