@@ -1060,7 +1060,7 @@ def _validate_cache_segment(value: object, label: str) -> str:
 def _ensure_private_dir(path: str) -> None:
     try:
         os.makedirs(path, mode=0o700)
-    except OSError:
+    except FileExistsError:
         if not os.path.isdir(path):
             raise
         return

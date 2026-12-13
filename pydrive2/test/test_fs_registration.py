@@ -14,7 +14,12 @@ from google.oauth2.credentials import Credentials
 from pydrive2.auth import AuthError
 from pydrive2.files import ApiRequestError
 from pydrive2.fs import GDriveFileSystem
-from pydrive2.fs.spec import FOLDER_MIME_TYPE, GDriveAuthError, _client_auth
+from pydrive2.fs.spec import (
+    FOLDER_MIME_TYPE,
+    GDriveAuthError,
+    _client_auth,
+    _ensure_private_dir,
+)
 from pydrive2.test.http_mock import error_response, query, response
 
 
@@ -184,6 +189,67 @@ def test_filesystem_creates_private_token_cache_dir_for_valid_segments(
     if os.name != "nt":
         for directory in (cache_root, v2_dir, cache_dir):
             assert stat.S_IMODE(os.stat(directory).st_mode) == 0o700
+
+
+def test_ensure_private_dir_does_not_swallow_permission_error(
+    tmp_path, mocker
+):
+    target = tmp_path / "cache"
+    target.mkdir()
+    mocker.patch(
+        "pydrive2.fs.spec.os.makedirs",
+        side_effect=PermissionError(errno.EACCES, "denied", str(target)),
+    )
+    with pytest.raises(PermissionError, match="denied"):
+        _ensure_private_dir(str(target))
+
+
+def test_ensure_private_dir_raises_when_path_is_a_file(tmp_path):
+    target = tmp_path / "cache"
+    target.write_text("not a dir", encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        _ensure_private_dir(str(target))
+
+
+def test_filesystem_preserves_existing_cache_dir_permissions(
+    tmp_path, monkeypatch, mocker
+):
+    monkeypatch.delenv("GDRIVE_NON_INTERACTIVE", raising=False)
+    cache_root = tmp_path / "pydrive2fs"
+    cache_root.mkdir()
+    if os.name != "nt":
+        os.chmod(cache_root, 0o755)
+    client_id = "12345-abc.apps.googleusercontent.com"
+    mocker.patch(
+        "pydrive2.fs.spec._user_cache_dir", return_value=str(cache_root)
+    )
+    mocker.patch(
+        "google_auth_oauthlib.flow.InstalledAppFlow.run_local_server",
+        return_value=Credentials("token"),
+    )
+    old_umask = os.umask(0o000) if os.name != "nt" else None
+    try:
+        fs = GDriveFileSystem(
+            "root",
+            client_id=client_id,
+            client_secret="secret",
+            skip_instance_cache=True,
+        )
+    finally:
+        if old_umask is not None:
+            os.umask(old_umask)
+
+    v2_dir = cache_root / "v2"
+    cache_dir = v2_dir / client_id
+    assert fs.client.auth.credentials.token == "token"
+    assert (cache_dir / "default.json").is_file()
+    if os.name != "nt":
+        assert stat.S_IMODE(os.stat(cache_root).st_mode) == 0o755
+        for directory in (v2_dir, cache_dir):
+            assert stat.S_IMODE(os.stat(directory).st_mode) == 0o700
+        os.chmod(cache_dir, 0o755)
+        _ensure_private_dir(str(cache_dir))
+        assert stat.S_IMODE(os.stat(cache_dir).st_mode) == 0o755
 
 
 def test_filesystem_factory(mock_drive):
