@@ -5198,8 +5198,11 @@ def test_readline_preserves_buffer_if_next_chunk_fails():
 
 def test_read_and_read1_accept_none():
     stream = IterStream(iter([b"abc", b"def", b"ghi"]))
-    assert stream.read1(None) == b"abc"
-    assert stream.read(None) == b"defghi"
+    assert stream.read1(n=0) == b""
+    assert stream.read1(n=1) == b"a"
+    assert stream.read1(n=None) == b"bc"
+    assert stream.read1(None) == b"def"
+    assert stream.read(None) == b"ghi"
     assert stream.read(None) == b""
     assert stream.read1(None) == b""
 
@@ -5208,6 +5211,8 @@ def test_read_and_read1_accept_none():
         stream.read(None)
     with pytest.raises(ValueError, match="closed"):
         stream.read1(None)
+    with pytest.raises(ValueError, match="closed"):
+        stream.read1(n=1)
 
 
 def test_peek_defaults_and_non_positive_sizes():

@@ -81,9 +81,9 @@ class IterStream(io.RawIOBase):
 
     readinto1 = readinto
 
-    def read1(self, size=-1):
+    def read1(self, n=-1):
         self._checkClosed()
-        return bytes(self._take(size))
+        return bytes(self._take(n))
 
     def readline(self, size=-1):
         self._checkClosed()
