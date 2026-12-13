@@ -51,7 +51,7 @@ from pydrive2.files import (
     FileNotDownloadableError,
 )
 from pydrive2.fs import GDriveFileSystem
-from pydrive2.fs.spec import FOLDER_MIME_TYPE
+from pydrive2.fs.spec import _SESSION_RESTARTS, FOLDER_MIME_TYPE
 from pydrive2.fs.utils import IterStream
 from pydrive2.test.http_mock import error_response, query, response
 
@@ -4402,6 +4402,119 @@ def test_resumable_upload_stops_after_retry_budget_on_persistent_chunk_error(
     assert [r[1] for r in requests].count("POST") == 1
     assert sleep.call_count == 15
     assert [r[1] for r in requests].count("PUT") == 17
+
+
+@pytest.mark.parametrize(
+    ("code", "reason"), [(404, "notFound"), (410, "gone")]
+)
+def test_resumable_upload_stops_after_repeated_session_expiry_at_same_offset(
+    mock_drive, mocker, tmp_path, code, reason
+):
+    sleep = mocker.patch("time.sleep")
+    chunk_size = DEFAULT_CHUNK_SIZE
+    source = tmp_path / "large"
+    source.write_bytes(b"A" * chunk_size + b"B" * 512)
+
+    chunk_1_ack = ({"status": "308", "range": f"bytes=0-{chunk_size - 1}"}, "")
+    responses = []
+    for session_num in range(1, _SESSION_RESTARTS + 4):
+        responses.extend(
+            [
+                (
+                    {
+                        "status": "200",
+                        "location": f"https://example.test/session-{session_num}",
+                    },
+                    "",
+                ),
+                chunk_1_ack,
+                error_response(code, reason),
+            ]
+        )
+
+    drive, requests = mock_drive(*responses)
+    with pytest.raises(ApiRequestError) as caught:
+        filesystem(drive).put_file(str(source), "root/large")
+
+    assert caught.value.error["code"] == code
+    assert [r[1] for r in requests].count("POST") == 1 + _SESSION_RESTARTS
+    waits = [call.args[0] for call in sleep.call_args_list]
+    assert waits == [min(0.5 * 1.618**i, 20) for i in range(_SESSION_RESTARTS)]
+
+
+def test_resumable_upload_bounds_session_restarts_even_with_forward_progress(
+    mock_drive, mocker, monkeypatch, tmp_path
+):
+    sleep = mocker.patch("time.sleep")
+    chunk_size = 256 * 1024
+    monkeypatch.setattr(
+        "pydrive2.files._DEFAULT_UPLOAD_CHUNK_SIZE", chunk_size
+    )
+    chunks = _SESSION_RESTARTS + 2
+    source = tmp_path / "advancing"
+    source.write_bytes(b"X" * (chunk_size * chunks))
+
+    responses = []
+    for session_num in range(1, _SESSION_RESTARTS + 3):
+        responses.append(
+            (
+                {
+                    "status": "200",
+                    "location": f"https://example.test/session-{session_num}",
+                },
+                "",
+            )
+        )
+        for chunk_idx in range(1, session_num + 1):
+            end = chunk_idx * chunk_size - 1
+            responses.append(
+                ({"status": "308", "range": f"bytes=0-{end}"}, "")
+            )
+        responses.append(error_response(410, "gone"))
+
+    drive, requests = mock_drive(*responses)
+    with pytest.raises(ApiRequestError) as caught:
+        filesystem(drive).put_file(str(source), "root/advancing")
+
+    assert caught.value.error["code"] == 410
+    assert [r[1] for r in requests].count("POST") == 1 + _SESSION_RESTARTS
+    assert sleep.call_count == _SESSION_RESTARTS
+
+
+def test_resumable_upload_does_not_replenish_budget_by_resending_prefix(
+    mock_drive, mocker, tmp_path
+):
+    sleep = mocker.patch("time.sleep")
+    chunk_size = DEFAULT_CHUNK_SIZE
+    source = tmp_path / "large"
+    source.write_bytes(b"A" * chunk_size + b"B" * 256)
+
+    session_1 = (
+        {"status": "200", "location": "https://example.test/session-1"},
+        "",
+    )
+    session_2 = (
+        {"status": "200", "location": "https://example.test/session-2"},
+        "",
+    )
+    chunk_1_ack = ({"status": "308", "range": f"bytes=0-{chunk_size - 1}"}, "")
+    drive, requests = mock_drive(
+        session_1,
+        chunk_1_ack,
+        error_response(503, "backendError"),
+        chunk_1_ack,
+        error_response(410, "gone"),
+        session_2,
+        chunk_1_ack,
+        error_response(503, "backendError"),
+        chunk_1_ack,
+        response({"id": "new-1", "name": "large", "parents": ["root"]}),
+    )
+    filesystem(drive).put_file(str(source), "root/large")
+
+    assert [r[1] for r in requests].count("POST") == 2
+    waits = [call.args[0] for call in sleep.call_args_list]
+    assert waits == [0.5, 0.5 * 1.618, 0.5 * 1.618**2]
 
 
 def test_resumable_upload_resets_retry_budget_after_chunk_progress(

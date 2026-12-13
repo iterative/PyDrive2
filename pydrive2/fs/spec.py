@@ -73,6 +73,7 @@ _WORKSPACE_TYPE_PREFIX = "application/vnd.google-apps."
 _NAME_FIELDS = "nextPageToken,incompleteSearch,files(id,name,parents,mimeType)"
 _MAX_QUERY_TERMS = 50
 _CONNECTION_RETRIES = 3
+_SESSION_RESTARTS = 3
 # One request for IDs covers this many new files and folders.
 _NEW_ID_BATCH = 100
 # Writes replace only these latest files, about 350 bytes each.
@@ -911,13 +912,17 @@ class _RetryBudget:
         self.server_errors = server_errors
         self.drive_retries = self._drive_retries_max
         self.connection_retries = _CONNECTION_RETRIES
+        self.session_restarts = _SESSION_RESTARTS
         self.conflict_retries = delete_conflict_retries
         self.retries = 0
+        self.high_water_mark = 0
 
-    def reset_on_progress(self):
-        self.drive_retries = self._drive_retries_max
-        self.connection_retries = _CONNECTION_RETRIES
-        self.retries = 0
+    def record_progress(self, progress):
+        if progress > self.high_water_mark:
+            self.high_water_mark = progress
+            self.drive_retries = self._drive_retries_max
+            self.connection_retries = _CONNECTION_RETRIES
+            self.retries = 0
 
     def _sleep(self, exc):
         logger.debug(f"Retrying GDrive API call, error: {exc}.")
@@ -966,8 +971,9 @@ class _RetryBudget:
         return True
 
     def consume_session_restart(self, exc):
-        if not self.drive_retries:
+        if not self.session_restarts or not self.drive_retries:
             return False
+        self.session_restarts -= 1
         self.drive_retries -= 1
         self._sleep(exc)
         return True
@@ -981,7 +987,6 @@ def _execute_upload_request(request, budget, *, allow_session_restart):
         except HttpError as error:
             raise ApiRequestError(error) from error
 
-    last_progress = 0
     while True:
         try:
             _, body = request.next_chunk()
@@ -989,9 +994,7 @@ def _execute_upload_request(request, budget, *, allow_session_restart):
             exc = ApiRequestError(error)
             if request.resumable_uri is None:
                 raise exc from error
-            if request.resumable_progress > last_progress:
-                last_progress = request.resumable_progress
-                budget.reset_on_progress()
+            budget.record_progress(request.resumable_progress)
             if _is_expired_upload_session(exc):
                 if allow_session_restart and budget.consume_session_restart(
                     exc
@@ -1004,17 +1007,13 @@ def _execute_upload_request(request, budget, *, allow_session_restart):
         except Exception as exc:
             if request.resumable_uri is None:
                 raise
-            if request.resumable_progress > last_progress:
-                last_progress = request.resumable_progress
-                budget.reset_on_progress()
+            budget.record_progress(request.resumable_progress)
             if budget.consume_chunk_retry(exc):
                 continue
             raise
         if body is not None:
             return body
-        if request.resumable_progress > last_progress:
-            last_progress = request.resumable_progress
-            budget.reset_on_progress()
+        budget.record_progress(request.resumable_progress)
 
 
 def _gdrive_retry_upload(
