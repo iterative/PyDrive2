@@ -41,6 +41,7 @@ jobs:
           python - <<'PY'
           import email
           import os
+          import posixpath
           import tarfile
           import zipfile
           from pathlib import Path, PurePosixPath
@@ -83,9 +84,34 @@ jobs:
 
           for sdist in sdists:
               with tarfile.open(sdist, "r:gz") as tf:
+                  members = tf.getmembers()
+                  secret_files = []
+                  for member in members:
+                      normalized = posixpath.normpath(member.name).lstrip("/")
+                      parts = PurePosixPath(normalized).parts
+                      rel_parts = parts[1:] if len(parts) > 1 else parts
+                      if (
+                          normalized == "pydrive2/test/client_secrets.json"
+                          or normalized.endswith(
+                              "/pydrive2/test/client_secrets.json"
+                          )
+                          or (
+                              parts[:2] == ("pydrive2", "test")
+                              and parts[-1] == "client_secrets.json"
+                          )
+                          or (
+                              rel_parts[:2] == ("pydrive2", "test")
+                              and rel_parts[-1] == "client_secrets.json"
+                          )
+                      ):
+                          secret_files.append(member.name)
+                  assert not secret_files, (
+                      f"Sdist {sdist.name} unexpectedly contains test client "
+                      f"secrets: {secret_files}"
+                  )
                   pkg_infos = [
                       member
-                      for member in tf.getmembers()
+                      for member in members
                       if member.isfile()
                       and len(PurePosixPath(member.name).parts) == 2
                       and PurePosixPath(member.name).parts[1] == "PKG-INFO"
