@@ -1,4 +1,5 @@
 import io
+from operator import index
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -11,183 +12,108 @@ class IterStream(io.RawIOBase):
     def __init__(self, iterator, on_close=None):
         super().__init__()
         self.iterator: Iterator[bytes] = filter(None, iterator)
-        self._buf: bytes = b""
-        self._pos: int = 0
+        self._chunk: io.BytesIO | None = None
         self._on_close = on_close
 
     @property
     def leftover(self) -> bytes | memoryview:
-        if not self._pos:
-            return self._buf
-        return memoryview(self._buf)[self._pos :]
+        if self._chunk is None:
+            return b""
+        data = self._chunk.getvalue()
+        pos = self._chunk.tell()
+        return memoryview(data)[pos:] if pos else data
 
     @leftover.setter
     def leftover(self, value: bytes | memoryview) -> None:
-        self._buf = value if isinstance(value, bytes) else bytes(value)
-        self._pos = 0
+        self._chunk = io.BytesIO(value) if value else None
 
     def readable(self):
         return True
 
     def close(self):
+        if self.closed:
+            return
+        on_close, self._on_close = self._on_close, None
         try:
-            if not self.closed and self._on_close is not None:
-                self._on_close()
+            if on_close is not None:
+                on_close()
         finally:
-            self._buf = b""
-            self._pos = 0
+            self._chunk = None
             self.iterator = iter(())
-            self._on_close = None
             super().close()
 
-    def _next_chunk(self) -> bytes:
-        chunk = next(self.iterator, b"")
-        return chunk if isinstance(chunk, bytes) else bytes(chunk)
-
-    def _take(self, size=-1):
-        if size is None:
-            size = -1
-        if size == 0:
-            return b""
-        if self._pos >= len(self._buf):
-            self._buf = self._next_chunk()
-            self._pos = 0
-            if not self._buf:
-                return b""
-        start = self._pos
-        available = len(self._buf) - start
-        if size < 0 or size >= available:
-            buf = self._buf
-            self._buf = b""
-            self._pos = 0
-            return buf if start == 0 else memoryview(buf)[start:]
-        self._pos = start + size
-        return memoryview(self._buf)[start : start + size]
+    def _take(self, read, arg):
+        # Buffer only one response chunk. A bounded read can return short.
+        if self._chunk is None:
+            self._chunk = io.BytesIO(next(self.iterator, b""))
+        result = read(self._chunk, arg)
+        if self._chunk.tell() == len(self._chunk.getvalue()):
+            self._chunk = None
+        return result
 
     def read(self, size=-1):
         self._checkClosed()
-        if size is None:
-            size = -1
-        return super().read(size)
+        return super().read(-1 if size is None else size)
 
     def readinto(self, b):
         self._checkClosed()
         with memoryview(b).cast("B") as dest:
             if dest.readonly:
                 raise TypeError("readinto() requires a writable buffer")
-            chunk = self._take(len(dest))
-            dest[: len(chunk)] = chunk
-            return len(chunk)
+            return self._take(io.BytesIO.readinto, dest) if dest else 0
 
     readinto1 = readinto
 
     def read1(self, n=-1):
         self._checkClosed()
-        return bytes(self._take(n))
+        n = -1 if n is None else index(n)
+        return self._take(io.BytesIO.read, n) if n else b""
 
     def readline(self, size=-1):
         self._checkClosed()
-        if size is None:
-            size = -1
-        if size == 0:
-            return b""
-        limit = None if size < 0 else size
-
-        buf = self._buf
-        pos = self._pos
-        if pos < len(buf):
-            end = len(buf) if limit is None else min(len(buf), pos + limit)
-            newline = buf.find(b"\n", pos, end)
-            if newline != -1:
-                stop = newline + 1
-                self._pos = stop
-                if stop == len(buf):
-                    self._buf = b""
-                    self._pos = 0
-                return buf[pos:stop]
-            if limit is not None and end - pos == limit:
-                self._pos = end
-                if end == len(buf):
-                    self._buf = b""
-                    self._pos = 0
-                return buf[pos:end]
-            chunks = [buf[pos:]]
-            total = len(buf) - pos
-            self._buf = b""
-            self._pos = 0
-        else:
-            chunks = []
-            total = 0
-        del buf
-
+        size = -1 if size is None else index(size)
+        parts = []
         try:
-            for raw in self.iterator:
-                chunk = raw if isinstance(raw, bytes) else bytes(raw)
-                del raw
-                remaining = None if limit is None else limit - total
-                search_end = (
-                    len(chunk)
-                    if remaining is None
-                    else min(len(chunk), remaining)
-                )
-                newline = chunk.find(b"\n", 0, search_end)
-                if newline != -1:
-                    stop = newline + 1
-                    chunks.append(chunk[:stop])
-                    if stop < len(chunk):
-                        self._buf = chunk
-                        self._pos = stop
-                    del chunk
+            while size:
+                part = self._take(io.BytesIO.readline, size)
+                if not part:
                     break
-                if remaining is not None and len(chunk) >= remaining:
-                    chunks.append(chunk[:remaining])
-                    if remaining < len(chunk):
-                        self._buf = chunk
-                        self._pos = remaining
-                    del chunk
+                parts.append(part)
+                if part.endswith(b"\n"):
                     break
-                chunks.append(chunk)
-                total += len(chunk)
-                del chunk
+                if size > 0:
+                    size -= len(part)
         except BaseException:
-            # Preserve fetched bytes if a later chunk fails.
-            if chunks:
-                self._buf = b"".join(chunks)
-                self._pos = 0
-            del chunks
+            # Keep a partial line readable if fetching the next chunk failed.
+            if parts:
+                self.leftover = b"".join(parts)
+                del parts
             raise
+        return b"".join(parts)
 
-        if not chunks:
-            return b""
-        if len(chunks) == 1:
-            return chunks[0]
-        return b"".join(chunks)
-
-    def peek(self, n=0):
+    def peek(self, n=-1):
+        """Peek at up to n bytes, or just the current chunk by default."""
         self._checkClosed()
-        available = len(self._buf) - self._pos
-        if n <= 0:
-            if not available:
-                self._buf = self._next_chunk()
-                self._pos = 0
-            return self._buf[self._pos :]
+        n = index(n)
+        if not n:
+            return b""
+        if n < 0:
+            if self._chunk is None:
+                self.leftover = next(self.iterator, b"")
+            return bytes(self.leftover)
+        available = len(self.leftover)
         if available < n:
-            chunks = [self._buf[self._pos :]] if available else []
-            self._buf = b""
-            self._pos = 0
+            chunks = [self.leftover] if available else []
             try:
-                for raw in self.iterator:
-                    chunk = raw if isinstance(raw, bytes) else bytes(raw)
-                    del raw
-                    chunks.append(chunk)
+                for chunk in self.iterator:
+                    chunks.append(bytes(chunk))
                     available += len(chunk)
                     del chunk
                     if available >= n:
                         break
             finally:
                 # Preserve fetched bytes even if a later request fails.
-                self._buf = b"".join(chunks)
-                self._pos = 0
+                self.leftover = b"".join(chunks)
                 # Keep only the joined data in a retained traceback.
                 del chunks
-        return self._buf[self._pos : self._pos + n]
+        return bytes(self.leftover[:n])
