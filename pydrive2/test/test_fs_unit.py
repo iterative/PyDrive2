@@ -4605,29 +4605,6 @@ def test_rm_glob_requests_name_fields_only(mock_drive):
     assert urlsplit(trash[0]).path == "/drive/v3/files/A"
 
 
-def test_standalone_glob_preserves_metadata_for_an_overridden_find(mock_drive):
-    class NonemptyFileSystem(GDriveFileSystem):
-        def find(self, *args, detail=False, **kwargs):
-            paths = super().find(*args, detail=detail, **kwargs)
-            if detail:
-                return {
-                    p: entry for p, entry in paths.items() if entry["size"]
-                }
-            return paths
-
-    drive, requests = mock_drive(
-        listing(
-            dict(TEXT_FILE, size="4"),
-            dict(TEXT_FILE, id="B", name="empty", size="0"),
-        )
-    )
-    fs = NonemptyFileSystem(
-        "root", google_auth=drive.auth, skip_instance_cache=True
-    )
-    assert fs.glob("root/*") == ["root/a.txt"]
-    assert "size" in query(requests[0])["fields"][0]
-
-
 @pytest.mark.parametrize("folder_id", ["0", "Z"])
 def test_copy_of_a_glob_checks_the_type_of_the_lowest_same_name_id(
     mock_drive, folder_id
@@ -4665,7 +4642,8 @@ def test_get_after_a_subclass_changes_glob_downloads_only_its_matches(
     assert len(requests) == 2
 
 
-def test_transfer_glob_preserves_metadata_for_an_overridden_find(mock_drive):
+@pytest.mark.parametrize("operation", ["glob", "copy"])
+def test_glob_preserves_metadata_for_an_overridden_find(mock_drive, operation):
     class NonemptyFileSystem(GDriveFileSystem):
         def find(self, *args, detail=False, **kwargs):
             paths = super().find(*args, detail=detail, **kwargs)
@@ -4675,18 +4653,23 @@ def test_transfer_glob_preserves_metadata_for_an_overridden_find(mock_drive):
                 }
             return paths
 
-    drive, requests = mock_drive(
+    responses = [
         listing(
             dict(TEXT_FILE, size="4"),
             dict(TEXT_FILE, id="B", name="empty", size="0"),
-        ),
-        response({"id": "copy"}),
-    )
+        )
+    ]
+    if operation == "copy":
+        responses.append(response({"id": "copy"}))
+    drive, requests = mock_drive(*responses)
     fs = NonemptyFileSystem(
         "root", google_auth=drive.auth, skip_instance_cache=True
     )
-    fs.copy("root/*", ["root/out"])
-    assert urlsplit(requests[-1][0]).path == "/drive/v3/files/A/copy"
+    if operation == "glob":
+        assert fs.glob("root/*") == ["root/a.txt"]
+    else:
+        fs.copy("root/*", ["root/out"])
+        assert urlsplit(requests[-1][0]).path == "/drive/v3/files/A/copy"
     assert "size" in query(requests[0])["fields"][0]
 
 
