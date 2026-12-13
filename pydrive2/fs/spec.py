@@ -2,6 +2,7 @@ import copy
 import ctypes
 import errno
 import hashlib
+import inspect
 import io
 import logging
 import os
@@ -25,6 +26,8 @@ from operator import attrgetter
 from weakref import WeakValueDictionary
 
 from fsspec.callbacks import DEFAULT_CALLBACK
+from fsspec.compression import compr
+from fsspec.core import OpenFile, get_compression
 from fsspec.implementations.local import (
     LocalFileSystem,
     make_path_posix,
@@ -2915,6 +2918,30 @@ class GDriveFileSystem(AbstractFileSystem):
                 else:
                     binary.close()
                 raise
+        if "r" not in mode and compression is not None:
+            raw = super().open(
+                path,
+                mode=mode,
+                block_size=block_size,
+                cache_options=cache_options,
+                compression=None,
+                **kwargs,
+            )
+            try:
+                resolved = get_compression(
+                    self._strip_protocol(path), compression
+                )
+                compressed = compr[resolved](raw, mode=mode[0])
+                if compressed is raw:
+                    return raw
+                return _GDriveCompressedWriter(compressed, raw)
+            except BaseException:
+                discard = getattr(raw, "discard", None)
+                if discard is not None:
+                    discard()
+                else:
+                    raw.close()
+                raise
         return super().open(
             path,
             mode=mode,
@@ -3399,6 +3426,146 @@ class GDriveFileSystem(AbstractFileSystem):
             raise
 
 
+def _exiting_open_file_with_exception(writer):
+    """Detect fsspec.core.OpenFile.__exit__ unwinding an active exception."""
+    getframe = getattr(sys, "_getframe", None)
+    if getframe is None:
+        return False
+    frame = getframe(1)
+    try:
+        while frame is not None:
+            code = frame.f_code
+            if code.co_name == "__exit__":
+                caller = frame.f_locals.get("self")
+                if isinstance(caller, OpenFile) and any(
+                    obj is writer for obj in getattr(caller, "fobjects", ())
+                ):
+                    if code.co_argcount >= 2:
+                        return (
+                            frame.f_locals.get(code.co_varnames[1]) is not None
+                        )
+                    if code.co_flags & inspect.CO_VARARGS:
+                        varargs_idx = code.co_argcount + code.co_kwonlyargcount
+                        varargs = frame.f_locals.get(
+                            code.co_varnames[varargs_idx]
+                        )
+                        return bool(varargs and varargs[0] is not None)
+                    return False
+            frame = frame.f_back
+    finally:
+        del frame
+    return False
+
+
+class _GDriveCompressedWriter(io.BufferedIOBase):
+    """Compressed write wrapper that owns finalizing the staged writer."""
+
+    def __init__(self, compressed, raw):
+        super().__init__()
+        self._compressed = compressed
+        self._raw = raw
+
+    def __getattr__(self, name):
+        compressed = self.__dict__.get("_compressed")
+        if compressed is None:
+            raise AttributeError(name)
+        return getattr(compressed, name)
+
+    def readable(self):
+        self._checkClosed()
+        return self._compressed.readable()
+
+    def writable(self):
+        self._checkClosed()
+        return self._compressed.writable()
+
+    def seekable(self):
+        self._checkClosed()
+        return self._compressed.seekable()
+
+    def tell(self):
+        self._checkClosed()
+        return self._compressed.tell()
+
+    def seek(self, offset, whence=io.SEEK_SET):
+        self._checkClosed()
+        return self._compressed.seek(offset, whence)
+
+    def write(self, data):
+        self._checkClosed()
+        return self._compressed.write(data)
+
+    def writelines(self, lines):
+        self._checkClosed()
+        return self._compressed.writelines(lines)
+
+    def flush(self):
+        self._checkClosed()
+        if not self._compressed.closed:
+            self._compressed.flush()
+        if not self._raw.closed:
+            self._raw.flush()
+
+    def commit(self):
+        if not self.closed:
+            try:
+                if not self._compressed.closed:
+                    self._compressed.close()
+            except BaseException:
+                self.discard()
+                raise
+        try:
+            self._raw.commit()
+        finally:
+            if not self.closed:
+                super().close()
+
+    def discard(self):
+        if getattr(self, "_raw", None) is None:
+            return
+        self._raw.autocommit = False
+        try:
+            if (
+                getattr(self, "_compressed", None) is not None
+                and not self._compressed.closed
+                and not self._raw.closed
+            ):
+                with suppress(Exception):
+                    self._compressed.close()
+        finally:
+            self._raw.discard()
+            if not self.closed:
+                super().close()
+
+    def close(self):
+        if self.closed:
+            return
+        if _exiting_open_file_with_exception(self):
+            self.discard()
+            return
+        try:
+            if not self._compressed.closed:
+                self._compressed.close()
+        except BaseException:
+            self.discard()
+            raise
+        try:
+            self._raw.close()
+        finally:
+            if not self.closed:
+                super().close()
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is not None:
+            self.discard()
+        else:
+            self.close()
+
+    def __del__(self):
+        if getattr(self, "_raw", None) is not None and not self.closed:
+            self.discard()
+
+
 class _GDriveTextWriter(io.TextIOWrapper):
     """Text wrapper that discards the underlying writer on error or GC."""
 
@@ -3485,6 +3652,9 @@ class GDriveBufferedWriter(io.BufferedIOBase):
 
     def close(self):
         if self.closed:
+            return
+        if _exiting_open_file_with_exception(self):
+            self.discard()
             return
         if self.autocommit:
             self.commit()

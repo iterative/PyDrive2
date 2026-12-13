@@ -1,10 +1,13 @@
+import bz2
 import errno
 import gc
+import gzip
 import hashlib
 import io
 import ipaddress
 import json
 import logging
+import lzma
 import multiprocessing
 import os
 import posixpath
@@ -32,6 +35,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from fsspec.callbacks import Callback
+from fsspec.core import OpenFile
 from fsspec.spec import AbstractFileSystem
 from google.auth.exceptions import RefreshError as GoogleRefreshError
 from google.auth.exceptions import TransportError
@@ -5393,6 +5397,305 @@ def test_open_text_invalid_encoding_discards_buffered_writer(
         fs.open("root/file.txt", "w", encoding="no-such-encoding")
     gc.collect()
     assert not uploads
+
+
+@pytest.mark.parametrize(
+    ("compression", "decompress"),
+    [
+        ("gzip", gzip.decompress),
+        ("bz2", bz2.decompress),
+        ("xz", lzma.decompress),
+    ],
+)
+def test_compressed_writer_uploads_once_and_decompresses(
+    mock_drive, monkeypatch, compression, decompress
+):
+    drive, _ = mock_drive()
+    fs = filesystem(drive)
+    uploads = []
+    monkeypatch.setattr(
+        fs,
+        "upload_fobj",
+        lambda body, path: uploads.append((path, body.read())),
+    )
+    payload = b"compressed payload " * 64
+    with fs.open("root/data.bin", "wb", compression=compression) as writer:
+        writer.write(payload)
+    assert writer.closed
+    assert writer._raw.closed
+    assert writer._raw.buffer.closed
+    assert len(uploads) == 1
+    path, uploaded = uploads[0]
+    assert path == "root/data.bin"
+    assert decompress(uploaded) == payload
+
+
+def test_compressed_text_and_inferred_writer_uploads_once(
+    mock_drive, monkeypatch
+):
+    drive, _ = mock_drive()
+    fs = filesystem(drive)
+    uploads = []
+    monkeypatch.setattr(
+        fs,
+        "upload_fobj",
+        lambda body, path: uploads.append((path, body.read())),
+    )
+    with fs.open(
+        "root/notes.txt.gz", "wt", compression="infer", encoding="utf-8"
+    ) as writer:
+        writer.write("hello compressed world")
+    assert len(uploads) == 1
+    path, uploaded = uploads[0]
+    assert path == "root/notes.txt.gz"
+    assert gzip.decompress(uploaded) == b"hello compressed world"
+
+
+@pytest.mark.parametrize("compression", ["gzip", "bz2", "xz"])
+def test_compressed_writer_discards_on_error_and_gc(
+    mock_drive, monkeypatch, compression
+):
+    drive, _ = mock_drive()
+    fs = filesystem(drive)
+    uploads = []
+    monkeypatch.setattr(
+        fs,
+        "upload_fobj",
+        lambda body, path: uploads.append((path, body.read())),
+    )
+    writer = fs.open("root/data.bin", "wb", compression=compression)
+    spool = writer._raw.buffer
+    errors = []
+    try:
+        with writer:
+            writer.write(b"partial")
+            raise RuntimeError("boom")
+    except RuntimeError as exc:
+        errors.append(str(exc))
+    assert errors == ["boom"]
+    assert writer.closed
+    assert spool.closed
+    writer.close()
+    assert not uploads
+
+    abandoned = fs.open("root/abandoned.bin", "wb", compression=compression)
+    abandoned_spool = abandoned._raw.buffer
+    abandoned.write(b"partial")
+    del abandoned
+    gc.collect()
+    assert abandoned_spool.closed
+    assert not uploads
+
+
+def test_compressed_text_writer_discards_on_error_and_invalid_codec(
+    mock_drive, monkeypatch
+):
+    drive, _ = mock_drive()
+    fs = filesystem(drive)
+    uploads = []
+    monkeypatch.setattr(
+        fs,
+        "upload_fobj",
+        lambda body, path: uploads.append((path, body.read())),
+    )
+    writer = fs.open("root/bad.txt.gz", "wt", compression="gzip")
+    spool = writer.buffer._raw.buffer
+    errors = []
+    try:
+        with writer:
+            writer.write("partial")
+            raise RuntimeError("boom")
+    except RuntimeError as exc:
+        errors.append(str(exc))
+    assert errors == ["boom"]
+    assert writer.closed
+    assert spool.closed
+    assert not uploads
+
+    with pytest.raises(ValueError, match="not supported"):
+        fs.open("root/file.bin", "wb", compression="no-such-codec")
+    gc.collect()
+    assert not uploads
+
+
+def test_compressed_writer_respects_transactions(mock_drive, monkeypatch):
+    drive, _ = mock_drive()
+    fs = filesystem(drive)
+    uploads = []
+    monkeypatch.setattr(
+        fs,
+        "upload_fobj",
+        lambda body, path: uploads.append((path, body.read())),
+    )
+    with fs.transaction:
+        with fs.open("root/a.gz", "wb", compression="gzip") as f:
+            f.write(b"tx-bin")
+        with fs.open(
+            "root/b.xz", "wt", compression="xz", encoding="utf-8"
+        ) as f:
+            f.write("tx-txt")
+        assert not uploads
+    assert len(uploads) == 2
+    assert uploads[0][0] == "root/a.gz"
+    assert gzip.decompress(uploads[0][1]) == b"tx-bin"
+    assert uploads[1][0] == "root/b.xz"
+    assert lzma.decompress(uploads[1][1]) == b"tx-txt"
+
+    uploads.clear()
+    spools = []
+    errors = []
+    try:
+        with fs.transaction:
+            with fs.open("root/abort.bz2", "wb", compression="bz2") as f:
+                f.write(b"aborted")
+                spools.append(f._raw.buffer)
+            raise RuntimeError("abort")
+    except RuntimeError as exc:
+        errors.append(str(exc))
+    assert errors == ["abort"]
+    assert not uploads
+    assert spools[0].closed
+
+
+@pytest.mark.parametrize(
+    ("mode", "compression"),
+    [
+        ("wb", None),
+        ("wt", None),
+        ("wb", "gzip"),
+        ("wt", "gzip"),
+    ],
+)
+def test_open_file_wrapper_uploads_on_clean_exit(
+    mock_drive, monkeypatch, mode, compression
+):
+    drive, _ = mock_drive()
+    fs = filesystem(drive)
+    uploads = []
+    monkeypatch.setattr(
+        fs,
+        "upload_fobj",
+        lambda body, path: uploads.append((path, body.read())),
+    )
+    with OpenFile(
+        fs, "root/wrapped", mode=mode, compression=compression
+    ) as writer:
+        writer.write(b"clean-data" if "b" in mode else "clean-data")
+    assert len(uploads) == 1
+    path, uploaded = uploads[0]
+    assert path == "root/wrapped"
+    decoded = gzip.decompress(uploaded) if compression == "gzip" else uploaded
+    assert decoded == b"clean-data"
+
+
+@pytest.mark.parametrize(
+    ("mode", "compression"),
+    [
+        ("wb", None),
+        ("wt", None),
+        ("wb", "gzip"),
+        ("wt", "gzip"),
+    ],
+)
+def test_open_file_wrapper_discards_on_error(
+    mock_drive, monkeypatch, mode, compression
+):
+    drive, _ = mock_drive()
+    fs = filesystem(drive)
+    stored = {"root/existing": b"original"}
+    uploads = []
+
+    def upload(body, path):
+        data = body.read()
+        uploads.append((path, data))
+        stored[path] = data
+
+    monkeypatch.setattr(fs, "upload_fobj", upload)
+    errors = []
+    try:
+        with OpenFile(
+            fs, "root/existing", mode=mode, compression=compression
+        ) as writer:
+            writer.write(b"partial" if "b" in mode else "partial")
+            raise RuntimeError("boom")
+    except RuntimeError as exc:
+        errors.append(str(exc))
+    assert errors == ["boom"]
+    assert not uploads
+    assert stored["root/existing"] == b"original"
+
+
+def test_open_file_wrapper_error_leaves_existing_drive_file_unchanged(
+    mock_drive,
+):
+    existing = {
+        "id": "file-1",
+        "name": "existing",
+        "mimeType": "application/octet-stream",
+        "parents": ["root"],
+        "size": "8",
+    }
+    drive, requests = mock_drive(
+        listing(existing),
+        ({"status": "200", "content-length": "8"}, b"original"),
+    )
+    fs = filesystem(drive)
+    errors = []
+    try:
+        with OpenFile(fs, "root/existing", mode="wb") as writer:
+            writer.write(b"partial")
+            raise RuntimeError("boom")
+    except RuntimeError as exc:
+        errors.append(str(exc))
+    assert errors == ["boom"]
+    assert not requests
+    with fs.open("root/existing", "rb") as reader:
+        assert reader.read() == b"original"
+    assert all(method == "GET" for _, method, *_ in requests)
+
+
+def test_open_file_wrapper_inside_except_handler_and_transaction(
+    mock_drive, monkeypatch
+):
+    drive, _ = mock_drive()
+    fs = filesystem(drive)
+    uploads = []
+    monkeypatch.setattr(
+        fs,
+        "upload_fobj",
+        lambda body, path: uploads.append((path, body.read())),
+    )
+    try:
+        raise ValueError("outer")
+    except ValueError:
+        with OpenFile(fs, "root/log", mode="wb") as writer:
+            writer.write(b"logged")
+    assert uploads == [("root/log", b"logged")]
+
+    uploads.clear()
+    errors = []
+    try:
+        try:
+            raise ValueError("outer")
+        except ValueError:
+            with OpenFile(fs, "root/reraise", mode="wb") as writer:
+                writer.write(b"partial")
+                raise
+    except ValueError as exc:
+        errors.append(str(exc))
+    assert errors == ["outer"]
+    assert not uploads
+
+    with fs.transaction:
+        try:
+            with OpenFile(fs, "root/tx-bad", mode="wb") as writer:
+                writer.write(b"partial")
+                raise RuntimeError("inner")
+        except RuntimeError:
+            pass
+        with OpenFile(fs, "root/tx-good", mode="wb") as writer:
+            writer.write(b"complete")
+    assert uploads == [("root/tx-good", b"complete")]
 
 
 def test_makedirs_creates_empty_drive_folders(mock_drive):
