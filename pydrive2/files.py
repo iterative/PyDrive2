@@ -351,13 +351,18 @@ def _http_error(response, uri):
 
 
 def _range_answer(response):
-    """The first byte and the total size in a 206 answer, else None."""
+    """The first byte, last byte, and total size in a 206 answer, else None."""
     if response.status_code != 206:
         return None
     match = re.fullmatch(
-        r"bytes (\d+)-\d+/(\d+)", response.headers.get("content-range", "")
+        r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("content-range", "")
     )
-    return (int(match[1]), int(match[2])) if match else None
+    if not match:
+        return None
+    start, end, total = int(match[1]), int(match[2]), int(match[3])
+    if not (start <= end < total):
+        return None
+    return (start, end, total)
 
 
 class _MediaStream:
@@ -381,7 +386,8 @@ class _MediaStream:
         self._chunksize = chunksize
         self._timeout = timeout
         self._response = None
-        self.size = None
+        self._response_end: int | None = None
+        self.size: int | None = None
         self.progress = 0
         self.done = False
         self._pieces: Iterator[bytes] | None = self._open()
@@ -400,6 +406,7 @@ class _MediaStream:
         )
         try:
             size: int | None
+            response_end: int | None
             if self.progress:
                 if response.status_code not in (200, 206, 404, 410, 416):
                     raise ApiRequestError(_http_error(response, self._uri))
@@ -407,14 +414,15 @@ class _MediaStream:
                 if (
                     answer is None
                     or answer[0] != self.progress
-                    or (self.size is not None and answer[1] != self.size)
+                    or (self.size is not None and answer[2] != self.size)
                 ):
                     raise OSError(
                         errno.EIO,
                         "Drive cannot continue this download from byte "
                         f"{self.progress}; it changed or must start over",
                     )
-                size = answer[1]
+                response_end = answer[1] + 1
+                size = answer[2]
             else:
                 if response.status_code not in (200, 206):
                     raise ApiRequestError(_http_error(response, self._uri))
@@ -426,7 +434,8 @@ class _MediaStream:
                             "Drive returned an unexpected partial response "
                             "for the start of this download",
                         )
-                    size = answer[1]
+                    response_end = answer[1] + 1
+                    size = answer[2]
                 elif (
                     response.headers.get(
                         "content-encoding", "identity"
@@ -435,13 +444,16 @@ class _MediaStream:
                 ):
                     length = response.headers.get("content-length")
                     size = int(length) if length else None
+                    response_end = size
                 else:
                     size = None
+                    response_end = None
             pieces = response.iter_content(self._chunksize)
         except BaseException:
             response.close()
             raise
         self.size = size
+        self._response_end = response_end
         self._response = response
         return pieces
 
@@ -453,6 +465,16 @@ class _MediaStream:
             self._pieces = self._open()
         try:
             piece = next(self._pieces, None)
+            if (
+                piece is not None
+                and self._response_end is not None
+                and self.progress + len(piece) > self._response_end
+            ):
+                raise OSError(
+                    errno.EIO,
+                    "Drive sent more bytes than declared for this download "
+                    f"({self.progress + len(piece)} > {self._response_end})",
+                )
             if piece is None and self.progress < (self.size or 0):
                 raise ConnectionError(
                     f"The download ended after {self.progress} of "
@@ -473,7 +495,7 @@ class _MediaStream:
         """Release the connection."""
         if self._response is not None:
             self._response.close()
-        self._response = self._pieces = None
+        self._response = self._pieces = self._response_end = None
 
 
 class _FileState:

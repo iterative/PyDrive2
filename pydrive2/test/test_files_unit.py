@@ -1159,8 +1159,20 @@ def test_media_stream_initial_206_uses_content_range_total_and_resumes(
         {"status": "206"},
         {"status": "206", "content-range": "bytes 0-1/*"},
         {"status": "206", "content-range": "bytes 2-4/5"},
+        {"status": "206", "content-range": "bytes 0-6/5"},
+        {"status": "206", "content-range": "bytes 0-5/5"},
+        {"status": "206", "content-range": "bytes 4-2/5"},
+        {"status": "206", "content-range": "bytes 0-0/0"},
     ],
-    ids=["missing-range", "unknown-total", "nonzero-start"],
+    ids=[
+        "missing-range",
+        "unknown-total",
+        "nonzero-start",
+        "end-past-total",
+        "end-equals-total",
+        "start-past-end",
+        "zero-total",
+    ],
 )
 def test_media_stream_initial_206_rejects_invalid_range_and_closes(
     mock_drive, headers
@@ -1171,6 +1183,144 @@ def test_media_stream_initial_206_rejects_invalid_range_and_closes(
         drive.CreateFile({"id": "file"})._GetContentStream(chunksize=2)
     assert caught.value.errno == errno.EIO
     assert adapter.bodies[0].closed
+
+
+@pytest.mark.parametrize(
+    "content_range",
+    [
+        "bytes 2-6/5",
+        "bytes 2-5/5",
+        "bytes 2-1/5",
+    ],
+    ids=["end-past-total", "end-equals-total", "start-past-end"],
+)
+def test_media_stream_resumed_206_rejects_invalid_range_and_closes(
+    mock_drive, mocker, content_range
+):
+    drive, _ = mock_drive(
+        ({"status": "206", "content-range": "bytes 0-1/5"}, b"ab"),
+        ({"status": "206", "content-range": content_range}, b"cde"),
+    )
+    adapter = drive.auth.thread_local.session.get_adapter("https://")
+    stream = drive.CreateFile({"id": "file"})._GetContentStream(chunksize=2)
+    first_close = mocker.spy(stream._response, "close")
+    assert stream.read() == b"ab"
+    with pytest.raises(ConnectionError, match="after 2 of 5 bytes"):
+        stream.read()
+    first_close.assert_called_once_with()
+    with pytest.raises(OSError) as caught:
+        stream.read()
+    assert caught.value.errno == errno.EIO
+    assert adapter.bodies[1].closed
+    assert stream._response is None
+
+
+@pytest.mark.parametrize(
+    ("headers", "body", "chunksize", "expected_prefix"),
+    [
+        (
+            {"status": "206", "content-range": "bytes 0-1/5"},
+            b"abc",
+            4,
+            [],
+        ),
+        (
+            {"status": "206", "content-range": "bytes 0-1/5"},
+            b"abc",
+            2,
+            [b"ab"],
+        ),
+        (
+            {"status": "206", "content-range": "bytes 0-4/5"},
+            b"abcdef",
+            5,
+            [b"abcde"],
+        ),
+        (
+            {"status": "200", "content-length": "4"},
+            b"abcde",
+            2,
+            [b"ab", b"cd"],
+        ),
+        (
+            {"status": "200", "content-length": "4"},
+            b"abcde",
+            8,
+            [],
+        ),
+        (
+            {"status": "200", "content-length": "0"},
+            b"x",
+            2,
+            [],
+        ),
+    ],
+    ids=[
+        "initial-206-single-chunk-overrun",
+        "initial-206-next-chunk-overrun",
+        "initial-206-overruns-total",
+        "initial-200-next-chunk-overrun",
+        "initial-200-single-chunk-overrun",
+        "initial-200-empty-overrun",
+    ],
+)
+def test_media_stream_rejects_body_overrun_before_returning_extra_bytes(
+    mock_drive, headers, body, chunksize, expected_prefix
+):
+    drive, _ = mock_drive((headers, body))
+    adapter = drive.auth.thread_local.session.get_adapter("https://")
+    stream = drive.CreateFile({"id": "file"})._GetContentStream(
+        chunksize=chunksize
+    )
+    chunks = []
+    for expected in expected_prefix:
+        chunk = stream.read()
+        chunks.append(chunk)
+        assert chunk == expected
+    with pytest.raises(OSError) as caught:
+        stream.read()
+    assert caught.value.errno == errno.EIO
+    assert b"".join(chunks) == b"".join(expected_prefix)
+    assert stream.progress == len(b"".join(expected_prefix))
+    assert adapter.bodies[0].closed
+    assert stream._response is None
+
+
+@pytest.mark.parametrize(
+    ("resume_range", "resume_body", "chunksize", "expected_resumed"),
+    [
+        ("bytes 2-3/5", b"cde", 4, []),
+        ("bytes 2-4/5", b"cdef", 2, [b"cd"]),
+    ],
+    ids=["overruns-declared-range", "overruns-total"],
+)
+def test_media_stream_resumed_206_rejects_body_overrun_and_closes(
+    mock_drive, mocker, resume_range, resume_body, chunksize, expected_resumed
+):
+    drive, _ = mock_drive(
+        ({"status": "206", "content-range": "bytes 0-1/5"}, b"ab"),
+        ({"status": "206", "content-range": resume_range}, resume_body),
+    )
+    adapter = drive.auth.thread_local.session.get_adapter("https://")
+    stream = drive.CreateFile({"id": "file"})._GetContentStream(
+        chunksize=chunksize
+    )
+    first_close = mocker.spy(stream._response, "close")
+    assert stream.read() == b"ab"
+    with pytest.raises(ConnectionError, match="after 2 of 5 bytes"):
+        stream.read()
+    first_close.assert_called_once_with()
+    resumed = []
+    for expected in expected_resumed:
+        chunk = stream.read()
+        resumed.append(chunk)
+        assert chunk == expected
+    with pytest.raises(OSError) as caught:
+        stream.read()
+    assert caught.value.errno == errno.EIO
+    assert stream.progress == 2 + len(b"".join(resumed))
+    assert adapter.bodies[1].closed
+    assert stream._response is None
 
 
 @pytest.mark.parametrize("encoding", ["gzip", "GZIP"])
