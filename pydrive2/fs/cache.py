@@ -280,6 +280,13 @@ class DirectoryCache:
                 self._listed_parents.pop(parent, None)
                 self._drop_subtrees(self._remove_name(parent, name))
 
+    def reconcile(self, path, folders):
+        """Drop stale cached folder edges when a fresh lookup sees different IDs."""
+        with self.lock:
+            cached = self._known_folder_ids(path)
+            if cached and set(cached) != set(folders):
+                self.invalidate(path)
+
     def removed(self, item_id, path):
         """Discard this folder and recheck any same-name siblings."""
         with self.lock:
