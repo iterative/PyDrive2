@@ -70,9 +70,9 @@ class ApiResource(dict):
         :returns: dict -- changed metadata elements.
         """
         dirty = {}
-        for key in self:
-            if key not in self.metadata or self.metadata[key] != self[key]:
-                dirty[key] = self[key]
+        for key, value in dict.items(self):
+            if key not in self.metadata or self.metadata[key] != value:
+                dirty[key] = value
         return dirty
 
 

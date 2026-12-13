@@ -1,5 +1,6 @@
 from pydrive2.apiattr import ApiAttribute, ApiResource, ApiResourceList
 from pydrive2.files import GoogleDriveFile
+from pydrive2.test.http_mock import response
 
 
 def test_updating_metadata_does_not_nest_previous_metadata():
@@ -36,3 +37,30 @@ def test_api_resource_list_stores_auth_and_metadata():
     assert listing.metadata == {}
     assert "metadata" not in listing.attr
     assert not hasattr(listing, "dirty")
+
+
+def test_list_file_get_changes_reads_params_without_fetching_pages(mock_drive):
+    drive, requests = mock_drive(
+        response({"files": [{"id": "file"}], "nextPageToken": "next"})
+    )
+    listing = drive.ListFile(
+        {"q": "trashed = false", "pageToken": "start", "x": None}
+    )
+    assert listing.GetChanges() == {
+        "q": "trashed = false",
+        "pageToken": "start",
+        "x": None,
+    }
+    assert requests == []
+    assert listing["pageToken"] == "start"
+
+    listing.UpdateMetadata()
+    assert listing.GetChanges() == {}
+    assert requests == []
+    assert listing["pageToken"] == "start"
+
+    listing["q"] = "name = 'a'"
+    listing["y"] = None
+    assert listing.GetChanges() == {"q": "name = 'a'", "y": None}
+    assert requests == []
+    assert listing["pageToken"] == "start"
