@@ -6051,6 +6051,7 @@ def test_media_stream_through_download_session_refreshes_on_401(
     del drive.auth.thread_local.session
     session = GoogleAuth._download_session(drive.auth)
     payload = b"hello streaming world"
+    stale_body = io.BytesIO(b'{"error": {"code": 401}}')
     sent = []
 
     def fake_send(self, request, **kwargs):
@@ -6059,6 +6060,8 @@ def test_media_stream_through_download_session_refreshes_on_401(
         reply.url = request.url
         reply.request = request
         if request.url == "https://oauth2.example.invalid/token":
+            if getattr(session, "_refresh_lock", None) is not None:
+                assert stale_body.closed
             reply.status_code = 200
             reply.headers["content-type"] = "application/json"
             reply._content = json.dumps(
@@ -6067,9 +6070,11 @@ def test_media_stream_through_download_session_refreshes_on_401(
             return reply
         if request.headers.get("Authorization") == "Bearer stale-token":
             reply.status_code = 401
-            reply._content = b'{"error": {"code": 401}}'
+            reply.raw = stale_body
             return reply
         assert request.headers.get("Authorization") == "Bearer fresh-token"
+        if getattr(session, "_refresh_lock", None) is not None:
+            assert stale_body.closed
         reply.status_code = 200
         reply.headers["content-length"] = str(len(payload))
         reply.raw = io.BytesIO(payload)
