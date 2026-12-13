@@ -7196,31 +7196,7 @@ def test_recursive_get_rejects_unsafe_names_in_normal_folders(
     assert len(requests) == 3
 
 
-@pytest.mark.parametrize("bad_name", ["..", ".", "..\\evil"])
-def test_non_recursive_glob_and_explicit_get_reject_unsafe_names(
-    mock_drive, tmp_path, bad_name
-):
-    dest = tmp_path / "dest"
-    dest.mkdir()
-    bad = dict(NOTE, id="BAD", name=bad_name)
-    drive, requests = mock_drive(
-        listing(folder("source", "S")),
-        listing(dict(NOTE, id="A", name="0.txt"), bad),
-    )
-    with pytest.raises(ValueError, match="Cannot represent Drive name"):
-        filesystem(drive).get("root/source/*", str(dest))
-    assert list(dest.iterdir()) == []
-    assert len(requests) == 2
-
-    explicit_drive, explicit_requests = mock_drive()
-    with pytest.raises(ValueError, match="Cannot represent Drive name"):
-        filesystem(explicit_drive).get(f"root/{bad_name}", str(dest) + "/")
-    assert not explicit_requests
-
-
-def test_get_rejects_local_symlink_escape_with_dotdot_folder(
-    mock_drive, tmp_path
-):
+def _symlinked_dest(tmp_path):
     outside = tmp_path / "outside"
     inner = outside / "inner"
     inner.mkdir(parents=True)
@@ -7230,6 +7206,50 @@ def test_get_rejects_local_symlink_escape_with_dotdot_folder(
         (dest / "sub").symlink_to(inner, target_is_directory=True)
     except OSError as error:
         pytest.skip(f"directory symlinks unavailable: {error}")
+    return dest, outside, inner
+
+
+@pytest.mark.parametrize("bad_name", ["..", ".", "..\\evil", "C:evil"])
+@pytest.mark.parametrize("rpath", ["root/source/*", ["root/source/*"]])
+def test_non_recursive_glob_and_explicit_get_reject_unsafe_names(
+    mock_drive, tmp_path, bad_name, rpath
+):
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    bad = dict(NOTE, id="BAD", name=bad_name)
+    drive, requests = mock_drive(
+        listing(folder("source", "S")),
+        listing(dict(NOTE, id="A", name="!.txt"), bad),
+    )
+    with pytest.raises(ValueError, match="Cannot represent Drive name"):
+        filesystem(drive).get(rpath, str(dest))
+    assert list(dest.iterdir()) == []
+    assert len(requests) == 2
+
+    explicit_sources = (
+        ([f"root/{bad_name}"], [f"root/{bad_name}/*"])
+        if isinstance(rpath, list)
+        else (f"root/{bad_name}", f"root/{bad_name}/*")
+    )
+    for explicit in explicit_sources:
+        explicit_drive, explicit_requests = mock_drive()
+        with pytest.raises(ValueError, match="Cannot represent Drive name"):
+            filesystem(explicit_drive).get(explicit, str(dest) + "/")
+        assert not explicit_requests
+
+    if isinstance(rpath, list) and bad_name in ("..\\evil", "C:evil"):
+        literal_drive, literal_requests = mock_drive()
+        with pytest.raises(ValueError, match="Cannot represent Drive name"):
+            filesystem(literal_drive).get(
+                [f"root/{bad_name}*"], [str(dest / "out")]
+            )
+        assert not literal_requests
+
+
+def test_get_rejects_local_symlink_escape_with_dotdot_folder(
+    mock_drive, tmp_path
+):
+    dest, outside, inner = _symlinked_dest(tmp_path)
 
     drive, _ = mock_drive(
         listing(folder("source", "S")),
@@ -7247,15 +7267,7 @@ def test_get_rejects_local_symlink_escape_with_dotdot_folder(
 def test_get_rejects_local_symlink_directory_outside_destination_root(
     mock_drive, tmp_path
 ):
-    outside = tmp_path / "outside"
-    inner = outside / "inner"
-    inner.mkdir(parents=True)
-    dest = tmp_path / "dest"
-    dest.mkdir()
-    try:
-        (dest / "sub").symlink_to(inner, target_is_directory=True)
-    except OSError as error:
-        pytest.skip(f"directory symlinks unavailable: {error}")
+    dest, _, inner = _symlinked_dest(tmp_path)
 
     # Recursive get must reject os.makedirs through a symlink pointing outside.
     drive, _ = mock_drive(
@@ -7365,21 +7377,33 @@ def test_bounded_recursive_get_single_file_anchors_to_source_dir_for_absent_dest
 
 
 @pytest.mark.parametrize("source", ["root/tree", "root/tree/"])
+@pytest.mark.parametrize("nested", [False, True])
 def test_bounded_recursive_get_single_file_refuses_existing_regular_file(
-    mock_drive, tmp_path, source
+    mock_drive, tmp_path, source, nested
 ):
-    one = dict(NOTE, id="ONE", name="one.txt", parents=["T"])
-    drive, requests = mock_drive(
-        listing(folder("tree", "T")),
-        listing(one),
+    replies = [listing(folder("tree", "T"))]
+    if nested:
+        replies.append(listing(dict(folder("sub", "SUB"), parents=["T"])))
+    replies.append(
+        listing(
+            dict(
+                NOTE,
+                id="ONE",
+                name="one.txt",
+                parents=["SUB" if nested else "T"],
+            )
+        )
     )
+    drive, requests = mock_drive(*replies)
     dest = tmp_path / "dest"
     dest.write_bytes(b"existing")
     with pytest.raises((NotADirectoryError, FileExistsError)):
-        filesystem(drive).get(source, str(dest), recursive=True, maxdepth=1)
+        filesystem(drive).get(
+            source, str(dest), recursive=True, maxdepth=2 if nested else 1
+        )
     assert dest.is_file()
     assert dest.read_bytes() == b"existing"
-    assert len(requests) == 2
+    assert len(requests) == len(replies)
 
 
 @pytest.mark.parametrize(
@@ -7408,15 +7432,7 @@ def test_bounded_recursive_get_single_nested_file_preserves_relative_path(
 def test_bounded_recursive_get_single_file_enforces_symlink_containment(
     mock_drive, tmp_path
 ):
-    outside = tmp_path / "outside"
-    inner = outside / "inner"
-    inner.mkdir(parents=True)
-    dest = tmp_path / "dest"
-    dest.mkdir()
-    try:
-        (dest / "sub").symlink_to(inner, target_is_directory=True)
-    except OSError as error:
-        pytest.skip(f"directory symlinks unavailable: {error}")
+    dest, _, inner = _symlinked_dest(tmp_path)
 
     one = dict(NOTE, id="ONE", name="one.txt", parents=["SUB"])
     drive, requests = mock_drive(
