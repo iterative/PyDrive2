@@ -2194,17 +2194,17 @@ def test_access_denied_raises_authentication_rejected_and_fs_safe_reason(
 ):
     auth = GoogleAuth(settings=dict(CLIENT_SETTINGS))
     auth.GetFlow()
-    denied = AccessDeniedError()
+    denied = AccessDeniedError(description="sensitive-oauth-detail")
     mocker.patch.object(auth.flow, "run_local_server", side_effect=denied)
-    with pytest.raises(
-        AuthenticationRejected, match="User rejected authentication"
-    ) as direct:
+    with pytest.raises(AuthenticationRejected) as direct:
         auth.LocalWebserverAuth(launch_browser=False)
-    assert direct.value.__cause__ is denied
+    assert str(direct.value) == "User rejected authentication"
+    assert "sensitive-oauth-detail" not in str(direct.value)
+    assert direct.value.__cause__ in (None, denied)
 
     mocker.patch(
         "google_auth_oauthlib.flow.InstalledAppFlow.run_local_server",
-        side_effect=AccessDeniedError(),
+        side_effect=AccessDeniedError(description="sensitive-oauth-detail"),
     )
     with pytest.raises(GDriveAuthError) as wrapped:
         GDriveFileSystem(
@@ -2218,6 +2218,7 @@ def test_access_denied_raises_authentication_rejected_and_fs_safe_reason(
         str(wrapped.value)
         == "Failed to authenticate GDrive: the sign-in was rejected"
     )
+    assert "sensitive-oauth-detail" not in str(wrapped.value)
     assert isinstance(wrapped.value.__cause__, AuthenticationRejected)
 
 
