@@ -11,6 +11,7 @@ import uuid
 from concurrent import futures
 from contextlib import closing
 from io import BytesIO, StringIO
+from tempfile import TemporaryDirectory
 from urllib.parse import parse_qsl, urlsplit
 from zipfile import ZipFile
 
@@ -81,12 +82,15 @@ def fs(fs_factory):
 
 
 @pytest.mark.manual
-def test_fs_oauth():
-    GDriveFileSystem(
-        "root",
-        client_id=os.environ["GDRIVE_TEST_CLIENT_ID"],
-        client_secret=os.environ["GDRIVE_TEST_CLIENT_SECRET"],
-    )
+def test_fs_oauth(tmp_path):
+    # Remove the saved token even when pytest retains its temporary files.
+    with TemporaryDirectory(dir=tmp_path) as directory:
+        GDriveFileSystem(
+            "root",
+            client_id=os.environ["GDRIVE_TEST_CLIENT_ID"],
+            client_secret=os.environ["GDRIVE_TEST_CLIENT_SECRET"],
+            client_json_file_path=os.path.join(directory, "credentials.json"),
+        )
 
 
 def test_fs_service_json_file(base_remote_dir, tmp_path):
