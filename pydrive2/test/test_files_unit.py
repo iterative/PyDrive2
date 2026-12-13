@@ -1024,6 +1024,65 @@ def test_export_size_limit_exceeded_raises_file_not_downloadable(
     assert len(requests) == 1
 
 
+@pytest.mark.parametrize(
+    "read",
+    [read_disk, read_stream],
+    ids=["file", "buffer"],
+)
+def test_export_size_limit_exceeded_for_id_only_file(
+    mock_drive, tmp_path, read
+):
+    drive, requests = mock_drive(
+        error_response(403, "fileNotDownloadable"),
+        error_response(403, "exportSizeLimitExceeded"),
+        response({"mimeType": "application/vnd.google-apps.document"}),
+    )
+    file = drive.CreateFile({"id": "doc"})
+    with pytest.raises(FileNotDownloadableError) as exc:
+        read(file, tmp_path)
+    assert isinstance(exc.value.__cause__, ApiRequestError)
+    assert exc.value.__cause__.GetField("reason") == "exportSizeLimitExceeded"
+    assert str(exc.value) == str(exc.value.__cause__)
+    assert "Drive cannot export this file as" not in str(exc.value)
+    assert "GetContentString" not in str(exc.value)
+    assert not (tmp_path / "document").exists()
+    assert not file.uploaded
+    assert len(requests) == 3
+    assert query(requests[0])["alt"] == ["media"]
+    assert urlsplit(requests[1][0]).path == "/drive/v3/files/doc/export"
+    assert query(requests[2])["fields"] == ["mimeType"]
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        read_string,
+        lambda file, _tmp_path: file.FetchContent(),
+    ],
+    ids=["string", "fetch"],
+)
+def test_export_size_limit_exceeded_for_id_only_uploaded_file_without_mime(
+    mock_drive, tmp_path, read
+):
+    drive, requests = mock_drive(
+        error_response(403, "fileNotDownloadable"),
+        error_response(403, "exportSizeLimitExceeded"),
+        response({"mimeType": "application/vnd.google-apps.document"}),
+    )
+    file = GoogleDriveFile(drive.auth, {"id": "doc"}, uploaded=True)
+    with pytest.raises(FileNotDownloadableError) as exc:
+        read(file, tmp_path)
+    assert isinstance(exc.value.__cause__, ApiRequestError)
+    assert exc.value.__cause__.GetField("reason") == "exportSizeLimitExceeded"
+    assert str(exc.value) == str(exc.value.__cause__)
+    assert "Drive cannot export this file as" not in str(exc.value)
+    assert "GetContentString" not in str(exc.value)
+    assert len(requests) == 3
+    assert query(requests[0])["alt"] == ["media"]
+    assert urlsplit(requests[1][0]).path == "/drive/v3/files/doc/export"
+    assert query(requests[2])["fields"] == ["mimeType"]
+
+
 @pytest.mark.parametrize("kind", ["folder", "shortcut"])
 def test_refused_id_only_read_preserves_lazy_metadata(mock_drive, kind):
     drive, requests = mock_drive(
