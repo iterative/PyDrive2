@@ -63,59 +63,60 @@ def test_filesystem_names_the_credentials_it_needs(options, expected):
         GDriveFileSystem("root", **options)
 
 
-@pytest.mark.parametrize(
-    "profile",
-    [
-        "../other/default",
-        "/tmp/evil",
-        "a/b",
-        "a\\b",
-        "..",
-        ".",
-        "bad\x00name",
-        "C:evil",
-        123,
-        False,
-    ],
+_TEST_CLIENT_ID = "12345-abc.apps.googleusercontent.com"
+_UNSAFE_CACHE_SEGMENTS = (
+    "../other/default",
+    "/tmp/evil",
+    "a/b",
+    "a\\b",
+    "..",
+    ".",
+    "...",
+    ".. ",
+    "foo.",
+    "   ",
+    "bad\x00name",
+    "C:evil",
+    ":evil",
+    "default.json:evil",
+    123,
 )
-def test_filesystem_rejects_unsafe_profile_without_creating_cache(
-    tmp_path, mocker, profile
+
+
+def _mount_with_token_cache(
+    monkeypatch, mocker, cache_root, client_id=_TEST_CLIENT_ID, profile=None
 ):
+    monkeypatch.delenv("GDRIVE_NON_INTERACTIVE", raising=False)
     mocker.patch(
-        "pydrive2.fs.spec._user_cache_dir",
-        return_value=str(tmp_path / "pydrive2fs"),
+        "pydrive2.fs.spec._user_cache_dir", return_value=str(cache_root)
     )
-    login = mocker.patch(
-        "google_auth_oauthlib.flow.InstalledAppFlow.run_local_server"
+    mocker.patch(
+        "google_auth_oauthlib.flow.InstalledAppFlow.run_local_server",
+        return_value=Credentials("token"),
     )
-    with pytest.raises(ValueError, match="Invalid profile"):
-        GDriveFileSystem(
+    old_umask = os.umask(0o000) if os.name != "nt" else None
+    try:
+        return GDriveFileSystem(
             "root",
-            client_id="12345-abc.apps.googleusercontent.com",
+            client_id=client_id,
             client_secret="secret",
             profile=profile,
             skip_instance_cache=True,
         )
-    assert list(tmp_path.iterdir()) == []
-    login.assert_not_called()
+    finally:
+        if old_umask is not None:
+            os.umask(old_umask)
 
 
 @pytest.mark.parametrize(
-    "client_id",
+    ("field", "value"),
     [
-        "../other",
-        "/abs",
-        "a/b",
-        "a\\b",
-        "..",
-        ".",
-        "bad\x00id",
-        "C:evil",
-        123,
+        *[("profile", value) for value in (*_UNSAFE_CACHE_SEGMENTS, False)],
+        *[("client_id", value) for value in _UNSAFE_CACHE_SEGMENTS],
     ],
 )
-def test_filesystem_rejects_unsafe_client_id_without_creating_cache(
-    tmp_path, mocker, client_id
+def test_filesystem_rejects_unsafe_cache_segments_without_creating_cache(
+    tmp_path, mocker, field, value
 ):
     mocker.patch(
         "pydrive2.fs.spec._user_cache_dir",
@@ -124,13 +125,14 @@ def test_filesystem_rejects_unsafe_client_id_without_creating_cache(
     login = mocker.patch(
         "google_auth_oauthlib.flow.InstalledAppFlow.run_local_server"
     )
-    with pytest.raises(ValueError, match="Invalid client_id"):
-        GDriveFileSystem(
-            "root",
-            client_id=client_id,
-            client_secret="secret",
-            skip_instance_cache=True,
-        )
+    options = {
+        "client_id": _TEST_CLIENT_ID,
+        "client_secret": "secret",
+        "skip_instance_cache": True,
+        field: value,
+    }
+    with pytest.raises(ValueError, match=f"Invalid {field}"):
+        GDriveFileSystem("root", **options)
     assert list(tmp_path.iterdir()) == []
     login.assert_not_called()
 
@@ -159,31 +161,13 @@ def test_client_auth_rejects_empty_client_id_without_creating_cache(
 def test_filesystem_creates_private_token_cache_dir_for_valid_segments(
     tmp_path, monkeypatch, mocker, profile, expected_filename
 ):
-    monkeypatch.delenv("GDRIVE_NON_INTERACTIVE", raising=False)
     cache_root = tmp_path / "pydrive2fs"
-    client_id = "12345-abc.apps.googleusercontent.com"
-    mocker.patch(
-        "pydrive2.fs.spec._user_cache_dir", return_value=str(cache_root)
+    fs = _mount_with_token_cache(
+        monkeypatch, mocker, cache_root, profile=profile
     )
-    mocker.patch(
-        "google_auth_oauthlib.flow.InstalledAppFlow.run_local_server",
-        return_value=Credentials("token"),
-    )
-    old_umask = os.umask(0o000) if os.name != "nt" else None
-    try:
-        fs = GDriveFileSystem(
-            "root",
-            client_id=client_id,
-            client_secret="secret",
-            profile=profile,
-            skip_instance_cache=True,
-        )
-    finally:
-        if old_umask is not None:
-            os.umask(old_umask)
 
     v2_dir = cache_root / "v2"
-    cache_dir = v2_dir / client_id
+    cache_dir = v2_dir / _TEST_CLIENT_ID
     assert fs.client.auth.credentials.token == "token"
     assert (cache_dir / expected_filename).is_file()
     if os.name != "nt":
@@ -211,36 +195,36 @@ def test_ensure_private_dir_raises_when_path_is_a_file(tmp_path):
         _ensure_private_dir(str(target))
 
 
+def test_ensure_private_dir_allows_existing_dir_on_read_only_fs(
+    tmp_path, mocker
+):
+    existing = tmp_path / "cache"
+    existing.mkdir()
+    missing = tmp_path / "missing"
+    not_a_dir = tmp_path / "file"
+    not_a_dir.write_text("x", encoding="utf-8")
+    mocker.patch(
+        "pydrive2.fs.spec.os.makedirs",
+        side_effect=OSError(errno.EROFS, "Read-only file system"),
+    )
+    _ensure_private_dir(str(existing))
+    for path in (missing, not_a_dir):
+        with pytest.raises(OSError) as exc:
+            _ensure_private_dir(str(path))
+        assert exc.value.errno == errno.EROFS
+
+
 def test_filesystem_preserves_existing_cache_dir_permissions(
     tmp_path, monkeypatch, mocker
 ):
-    monkeypatch.delenv("GDRIVE_NON_INTERACTIVE", raising=False)
     cache_root = tmp_path / "pydrive2fs"
     cache_root.mkdir()
     if os.name != "nt":
         os.chmod(cache_root, 0o755)
-    client_id = "12345-abc.apps.googleusercontent.com"
-    mocker.patch(
-        "pydrive2.fs.spec._user_cache_dir", return_value=str(cache_root)
-    )
-    mocker.patch(
-        "google_auth_oauthlib.flow.InstalledAppFlow.run_local_server",
-        return_value=Credentials("token"),
-    )
-    old_umask = os.umask(0o000) if os.name != "nt" else None
-    try:
-        fs = GDriveFileSystem(
-            "root",
-            client_id=client_id,
-            client_secret="secret",
-            skip_instance_cache=True,
-        )
-    finally:
-        if old_umask is not None:
-            os.umask(old_umask)
+    fs = _mount_with_token_cache(monkeypatch, mocker, cache_root)
 
     v2_dir = cache_root / "v2"
-    cache_dir = v2_dir / client_id
+    cache_dir = v2_dir / _TEST_CLIENT_ID
     assert fs.client.auth.credentials.token == "token"
     assert (cache_dir / "default.json").is_file()
     if os.name != "nt":

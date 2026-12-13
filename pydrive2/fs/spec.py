@@ -4,7 +4,6 @@ import errno
 import hashlib
 import io
 import logging
-import ntpath
 import os
 import posixpath
 import re
@@ -1044,12 +1043,12 @@ def _validate_cache_segment(value: object, label: str) -> str:
     if (
         not isinstance(value, str)
         or not value
-        or value in (".", "..")
+        # Also rejects ".", "..", and Windows trailing-dot/space names.
+        or value.endswith((".", " "))
         or "/" in value
         or "\\" in value
+        or ":" in value
         or "\x00" in value
-        or os.path.basename(value) != value
-        or ntpath.splitdrive(value)[0]
     ):
         raise ValueError(
             f"Invalid {label}: {value!r} must be a single path segment"
@@ -1060,10 +1059,13 @@ def _validate_cache_segment(value: object, label: str) -> str:
 def _ensure_private_dir(path: str) -> None:
     try:
         os.makedirs(path, mode=0o700)
-    except FileExistsError:
-        if not os.path.isdir(path):
-            raise
-        return
+    except OSError as exc:
+        # Read-only mounts can report EROFS before EEXIST for an existing dir.
+        if (
+            isinstance(exc, FileExistsError) or exc.errno == errno.EROFS
+        ) and os.path.isdir(path):
+            return
+        raise
     if os.name != "nt":
         os.chmod(path, 0o700)
 
