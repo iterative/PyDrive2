@@ -6578,7 +6578,13 @@ def test_generate_ids_requests_batch_of_1000_with_ids_field(mock_drive):
     assert params["space"] == ["drive"]
 
 
-def test_post_fork_new_id_clearing_keeps_same_lock_object(mock_drive):
+@pytest.mark.parametrize(
+    "held",
+    ["none", "ids_lock", "refill_lock", "both"],
+)
+def test_post_fork_new_id_resets_inherited_locks_and_queues(
+    mock_drive, monkeypatch, held
+):
     id_requests = []
     drive, _ = mock_drive(
         on_request=lambda request: (
@@ -6588,24 +6594,54 @@ def test_post_fork_new_id_clearing_keeps_same_lock_object(mock_drive):
         ),
     )
     fs = filesystem(drive)
-    original_lock = fs._new_ids_lock
+    parent_pid = os.getpid()
     parent_id = fs._new_id("files")
     assert parent_id == "new-1"
     fs._new_ids["shortcuts"].append("parent-shortcut")
 
-    # Simulate a forked child observing a different PID.
-    fs._new_ids_pid = -1
-    child_id = fs._new_id("files")
-    assert fs._new_ids_lock is original_lock
-    assert fs._new_ids_pid == os.getpid()
-    assert child_id == "new-1001"
+    old_ids_lock = fs._new_ids_lock
+    old_refill_locks = dict(fs._new_ids_refill_locks)
+    acquired = []
+    if held in ("ids_lock", "both"):
+        old_ids_lock.acquire()
+        acquired.append(old_ids_lock)
+    if held in ("refill_lock", "both"):
+        old_refill_locks["files"].acquire()
+        acquired.append(old_refill_locks["files"])
+        old_refill_locks["shortcuts"].acquire()
+        acquired.append(old_refill_locks["shortcuts"])
+
+    child_pid = parent_pid + 1
+    monkeypatch.setattr(os, "getpid", lambda: child_pid)
+    http = drive.auth.thread_local.http
+    result = []
+
+    def child_call():
+        drive.auth.thread_local.http = http
+        result.append(fs._new_id("files"))
+
+    worker = Thread(target=child_call, daemon=True)
+    try:
+        worker.start()
+        worker.join(timeout=2)
+        assert not worker.is_alive(), (
+            f"_new_id blocked on inherited lock ({held})"
+        )
+    finally:
+        for lock in acquired:
+            lock.release()
+        worker.join(timeout=2)
+
+    assert result == ["new-1001"]
+    assert fs._new_ids_pid == child_pid
+    assert fs._new_ids_lock is not old_ids_lock
+    assert fs._new_ids_refill_locks["files"] is not old_refill_locks["files"]
+    assert (
+        fs._new_ids_refill_locks["shortcuts"]
+        is not old_refill_locks["shortcuts"]
+    )
     assert list(fs._new_ids["shortcuts"]) == []
     assert len(id_requests) == 2
-
-    # Direct _forget_new_ids() also preserves the lock instance.
-    fs._forget_new_ids()
-    assert fs._new_ids_lock is original_lock
-    assert list(fs._new_ids["files"]) == []
 
 
 def test_new_id_releases_locks_during_list_params_and_retry_sleep(
@@ -6629,14 +6665,13 @@ def test_new_id_releases_locks_during_list_params_and_retry_sleep(
 
     mocker.patch.object(fs, "_get_root_metadata", side_effect=check_root_meta)
 
-    attempts = 0
+    attempts = []
     orig_generate = fs.client._GenerateIds
 
     def flaky_generate(count, space, kind):
-        nonlocal attempts
-        attempts += 1
+        attempts.append(kind)
         assert not fs._new_ids_lock.locked()
-        if attempts == 1:
+        if len(attempts) == 1:
             raise TimeoutError("transient generateIds timeout")
         return orig_generate(count, space, kind)
 
@@ -6654,7 +6689,7 @@ def test_new_id_releases_locks_during_list_params_and_retry_sleep(
     mocker.patch("time.sleep", side_effect=check_sleep)
 
     assert fs._new_id("files") == "new-1"
-    assert attempts == 2
+    assert len(attempts) == 2
     assert lock_states == [
         ("list_params", False, False),
         ("sleep", False, False),

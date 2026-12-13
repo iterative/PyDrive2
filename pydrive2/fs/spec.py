@@ -1181,16 +1181,7 @@ class GDriveFileSystem(AbstractFileSystem):
         self._creation_locks: WeakValueDictionary = WeakValueDictionary()
         self._move_targets: dict[str, _MoveTarget] = {}
         self._alias_ids: dict[str, str] = {}
-        self._new_ids: dict[str, deque[str]] = {
-            "files": deque(),
-            "shortcuts": deque(),
-        }
-        self._new_ids_lock = threading.Lock()
-        self._new_ids_refill_locks: dict[str, threading.Lock] = {
-            "files": threading.Lock(),
-            "shortcuts": threading.Lock(),
-        }
-        self._new_ids_pid = os.getpid()
+        self._forget_new_ids()
 
         if not google_auth:
             if use_service_account:
@@ -1656,21 +1647,26 @@ class GDriveFileSystem(AbstractFileSystem):
             logger.warning("Skipping %s: %s", download.path, message)
             raise _SkippedDownload from exc
 
-    def _clear_new_ids(self):
-        for ids in self._new_ids.values():
-            ids.clear()
+    def _forget_new_ids(self):
+        self._new_ids: dict[str, deque[str]] = {
+            "files": deque(),
+            "shortcuts": deque(),
+        }
+        self._new_ids_lock = threading.Lock()
+        self._new_ids_refill_locks: dict[str, threading.Lock] = {
+            "files": threading.Lock(),
+            "shortcuts": threading.Lock(),
+        }
         self._new_ids_pid = os.getpid()
 
-    def _forget_new_ids(self):
-        with self._new_ids_lock:
-            self._clear_new_ids()
+    def _reset_new_ids_if_forked(self):
+        if self._new_ids_pid != os.getpid():
+            # A forked child must not reuse IDs or locks inherited from a parent.
+            self._forget_new_ids()
 
     def _take_new_id(self, kind):
-        pid = os.getpid()
+        self._reset_new_ids_if_forked()
         with self._new_ids_lock:
-            if self._new_ids_pid != pid:
-                # A forked child must not use the IDs its parent holds.
-                self._clear_new_ids()
             ids = self._new_ids[kind]
             if ids:
                 return ids.popleft()
@@ -1681,20 +1677,18 @@ class GDriveFileSystem(AbstractFileSystem):
         if (new_id := self._take_new_id(kind)) is not None:
             return new_id
         space = self._list_params.get("spaces", "drive")
-        refill_lock = self._new_ids_refill_locks[kind]
 
         @_gdrive_retry_repeatable
         def refill():
-            with refill_lock:
+            self._reset_new_ids_if_forked()
+            with self._new_ids_refill_locks[kind]:
                 if (new_id := self._take_new_id(kind)) is not None:
                     return new_id
                 generated = self.client._GenerateIds(
                     _NEW_ID_BATCH, space, kind
                 )
-                pid = os.getpid()
+                self._reset_new_ids_if_forked()
                 with self._new_ids_lock:
-                    if self._new_ids_pid != pid:
-                        self._clear_new_ids()
                     ids = self._new_ids[kind]
                     ids.extend(generated)
                     return ids.popleft()
