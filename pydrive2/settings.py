@@ -1,7 +1,6 @@
 import copy
 
 import yaml
-from yaml import YAMLError, load
 
 __all__ = [
     "SETTINGS_FILE",
@@ -121,12 +120,12 @@ def LoadSettingsFile(filename=SETTINGS_FILE):
     """
     try:
         with open(filename, "rb") as stream:
-            data = load(stream, Loader=_SafeLoader)
+            data = yaml.load(stream, Loader=_SafeLoader)
     except OSError as exc:
         raise SettingsError(
             f"Cannot read settings file {filename}: {exc.strerror or exc}"
         ) from exc
-    except (YAMLError, ValueError) as exc:
+    except (yaml.YAMLError, ValueError) as exc:
         # The parser's own message can quote the file, which may hold secrets.
         problem = type(exc).__name__
         mark = getattr(exc, "problem_mark", None)

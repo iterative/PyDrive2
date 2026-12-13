@@ -7889,65 +7889,142 @@ def test_non_empty_folder_removal_raises_plain_oserror(mock_drive, remove):
     assert error.value.filename == "root/dir"
 
 
-def test_mkdir_mv_and_shared_delete_populate_oserror_errno_and_filename(
-    mock_drive,
-):
-    # Mount ID pointing to a regular file.
-    drive, _ = mock_drive(response({"mimeType": "text/plain"}))
-    with pytest.raises(FileExistsError) as error:
-        filesystem(drive, "FileID").makedirs("FileID", exist_ok=True)
-    assert error.value.errno == errno.EEXIST
-    assert error.value.filename == "FileID"
-
-    # Root already exists without exist_ok.
-    drive, _ = mock_drive()
-    with pytest.raises(FileExistsError) as error:
-        filesystem(drive).mkdir("root")
-    assert error.value.errno == errno.EEXIST
-    assert error.value.filename == "root"
-
-    # Existing remote folder without exist_ok.
-    drive, _ = mock_drive(listing(folder("dir", "D")))
-    fs = filesystem(drive)
-    with pytest.raises(FileExistsError) as error:
-        fs.mkdir("root/dir")
-    assert error.value.errno == errno.EEXIST
-    assert error.value.filename == "root/dir"
-
-    # Cached folder without exist_ok.
-    with pytest.raises(FileExistsError) as error:
-        fs.mkdir("root/dir")
-    assert error.value.errno == errno.EEXIST
-    assert error.value.filename == "root/dir"
-
-    # Moving a folder onto a file.
-    file = {"id": "A", "name": "dest", "mimeType": "text/plain"}
-    drive, _ = mock_drive(listing(file), listing(folder("dir", "D")))
-    with pytest.raises(NotADirectoryError) as error:
-        filesystem(drive).mv("root/dir", "root/dest")
-    assert error.value.errno == errno.ENOTDIR
-    assert error.value.filename == "root/dest"
-
-    # Moving a file into a parent path that is a regular file.
-    blocker = {"id": "B", "name": "block", "mimeType": "text/plain"}
-    drive, _ = mock_drive(
-        listing(blocker),
+def test_bounded_rm_skips_non_empty_folder(mock_drive):
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        listing(NOTE, folder("sub", "S")),
         listing(NOTE),
-        listing(blocker),
+        listing({"id": "deep"}),  # root/dir/sub still has a child
+        response({"trashed": True}),  # root/dir/note
+        listing(folder("sub", "S")),  # root/dir still has sub
     )
-    with pytest.raises(NotADirectoryError) as error:
-        filesystem(drive).mv("root/note", "root/block/out")
-    assert error.value.errno == errno.ENOTDIR
-    assert error.value.filename == "root/block"
+    filesystem(drive).rm("root/dir", recursive=True, maxdepth=1)
+    assert [
+        (method, target)
+        for method, target in sent(requests)
+        if method != "GET"
+    ] == [("PATCH", NOTE["id"])]
 
-    # Shared drive 403 insufficientFilePermissions during delete.
-    drive, _ = mock_drive(
-        response({"driveId": "shared"}),
-        listing(folder("dir", "folder-id")),
-        listing(),
-        error_response(403, "insufficientFilePermissions"),
-    )
-    with pytest.raises(PermissionError) as error:
-        filesystem(drive, "shared", trash_only=False).rm_file("shared/dir")
-    assert error.value.errno == errno.EACCES
-    assert error.value.filename == "shared/dir"
+
+def _mkdir_cached_dir(drive):
+    fs = filesystem(drive)
+    fs.ls("root")
+    fs.mkdir("root/dir")
+
+
+@pytest.mark.parametrize(
+    ("replies", "action", "error_type", "code", "filename"),
+    [
+        (
+            [response({"mimeType": "text/plain"})],
+            lambda d: filesystem(d, "FileID").makedirs(
+                "FileID", exist_ok=True
+            ),
+            FileExistsError,
+            errno.EEXIST,
+            "FileID",
+        ),
+        (
+            [],
+            lambda d: filesystem(d).mkdir("root"),
+            FileExistsError,
+            errno.EEXIST,
+            "root",
+        ),
+        (
+            [listing(folder("dir", "D"))],
+            lambda d: filesystem(d).mkdir("root/dir"),
+            FileExistsError,
+            errno.EEXIST,
+            "root/dir",
+        ),
+        (
+            [listing(folder("dir", "D"))],
+            _mkdir_cached_dir,
+            FileExistsError,
+            errno.EEXIST,
+            "root/dir",
+        ),
+        (
+            [
+                listing({"id": "A", "name": "dest", "mimeType": "text/plain"}),
+                listing(folder("dir", "D")),
+            ],
+            lambda d: filesystem(d).mv("root/dir", "root/dest"),
+            NotADirectoryError,
+            errno.ENOTDIR,
+            "root/dest",
+        ),
+        (
+            [
+                listing(
+                    {"id": "B", "name": "block", "mimeType": "text/plain"}
+                ),
+                listing(NOTE),
+                listing(
+                    {"id": "B", "name": "block", "mimeType": "text/plain"}
+                ),
+            ],
+            lambda d: filesystem(d).mv("root/note", "root/block/out"),
+            NotADirectoryError,
+            errno.ENOTDIR,
+            "root/block",
+        ),
+        (
+            [
+                response({"driveId": "shared"}),
+                listing(folder("dir", "folder-id")),
+                listing(),
+                error_response(403, "insufficientFilePermissions"),
+            ],
+            lambda d: filesystem(d, "shared", trash_only=False).rm_file(
+                "shared/dir"
+            ),
+            PermissionError,
+            errno.EACCES,
+            "shared/dir",
+        ),
+        (
+            [error_response(404, "notFound")],
+            lambda d: filesystem(d, "MissingID").ls("MissingID"),
+            PermissionError,
+            errno.EACCES,
+            "MissingID",
+        ),
+        (
+            [error_response(404, "notFound")],
+            lambda d: filesystem(d, "MissingID").ls("MissingID/sub"),
+            PermissionError,
+            errno.EACCES,
+            "MissingID",
+        ),
+        (
+            [listing()],
+            lambda d: filesystem(d, "root/missing").ls("root/missing"),
+            FileNotFoundError,
+            errno.ENOENT,
+            "root/missing",
+        ),
+    ],
+    ids=[
+        "makedirs-file-mount",
+        "mkdir-root",
+        "mkdir-remote-folder",
+        "mkdir-cached-folder",
+        "mv-folder-onto-file",
+        "mv-into-file-parent",
+        "shared-drive-delete-403",
+        "ls-missing-root-id",
+        "ls-under-missing-root-id",
+        "ls-missing-named-mount",
+    ],
+)
+def test_oserror_seams_populate_errno_strerror_and_filename(
+    mock_drive, replies, action, error_type, code, filename
+):
+    drive, _ = mock_drive(*replies)
+    with pytest.raises(error_type) as error:
+        action(drive)
+    assert error.value.errno == code
+    assert error.value.strerror
+    assert error.value.filename == filename

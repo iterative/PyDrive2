@@ -1262,8 +1262,9 @@ class GDriveFileSystem(AbstractFileSystem):
                 if not resolver.mount:
                     raise FileNotFoundError(
                         errno.ENOENT,
-                        os.strerror(errno.ENOENT),
-                        f"Confirm {self.path} exists and you can access it",
+                        f"{os.strerror(errno.ENOENT)}; confirm it exists "
+                        "and you can access it",
+                        self.path,
                     )
         return resolver
 
@@ -1322,8 +1323,9 @@ class GDriveFileSystem(AbstractFileSystem):
             if cached and not fresh:
                 return cached
             item = self.client.CreateFile({"id": self.root})
+            target = path or self.root
             try:
-                with _translate_not_found(self.root):
+                with _translate_not_found(target):
                     item.FetchMetadata(f"{fields},spaces")
             except FileNotFoundError as exc:
                 with self._dirs.lock:
@@ -1331,7 +1333,9 @@ class GDriveFileSystem(AbstractFileSystem):
                         self.invalidate_cache(self.root)
                 if missing_error is FileNotFoundError:
                     raise
-                raise missing_error from exc
+                raise missing_error(
+                    errno.EACCES, os.strerror(errno.EACCES), target
+                ) from exc
             with self._dirs.lock:
                 if self._root_metadata is cached:
                     if item.get("trashed"):
@@ -1347,7 +1351,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 not allow_trashed or item.get("mimeType") == FOLDER_MIME_TYPE
             ):
                 raise FileNotFoundError(
-                    errno.ENOENT, os.strerror(errno.ENOENT), path or self.root
+                    errno.ENOENT, os.strerror(errno.ENOENT), target
                 )
             return item.metadata
 
@@ -2530,10 +2534,9 @@ class GDriveFileSystem(AbstractFileSystem):
         self, path, replaced, replacement_id, match, observed
     ):
         """Best-effort removal after the replacement is already at the path."""
+        full_path = posixpath.join(self.root, path)
         try:
-            self._gdrive_delete_file(
-                replaced.id, path=posixpath.join(self.root, path)
-            )
+            self._gdrive_delete_file(replaced.id, full_path)
         except (
             OSError,
             HTTPException,
@@ -2552,7 +2555,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 logger.warning(
                     "Replacement at %r succeeded (replacement ID %s). "
                     "Could not confirm removal of old ID %s: %s",
-                    posixpath.join(self.root, path),
+                    full_path,
                     replacement_id,
                     replaced.id,
                     detail,
@@ -3047,7 +3050,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 )
             item_id = root
 
-        self._remove(item_id, path, is_folder=True, empty_directory=path)
+        self._remove(item_id, path, is_folder=True, require_empty=True)
 
     def _check_empty_folder(self, item_id, path):
         query = f"{_quote_query_value(item_id)} in parents"
@@ -3210,7 +3213,7 @@ class GDriveFileSystem(AbstractFileSystem):
                     path,
                     is_folder=is_folder,
                     file=file,
-                    empty_directory=path if is_folder else None,
+                    require_empty=is_folder,
                 )
             except OSError as exc:
                 if is_folder and exc.errno == errno.ENOTEMPTY:
@@ -3292,17 +3295,17 @@ class GDriveFileSystem(AbstractFileSystem):
             path,
             is_folder=is_folder,
             file=file,
-            empty_directory=path if is_folder else None,
+            require_empty=is_folder,
         )
 
     def _remove(
-        self, item_id, path, *, is_folder, file=None, empty_directory=None
+        self, item_id, path, *, is_folder, file=None, require_empty=False
     ):
         with self._forget_if_gone(
             item_id, path, is_folder=is_folder, file=file
         ):
             self._gdrive_delete_file(
-                item_id, path=path, empty_directory=empty_directory
+                item_id, path, require_empty=require_empty
             )
         self._forget_removed(item_id, path, is_folder=is_folder, file=file)
 
@@ -3316,25 +3319,25 @@ class GDriveFileSystem(AbstractFileSystem):
             self._forget_removed(item_id, path, is_folder=is_folder, file=file)
             raise
 
-    def _gdrive_delete_file(self, item_id, *, path=None, empty_directory=None):
+    def _gdrive_delete_file(self, item_id, path, *, require_empty=False):
         attempts = count()
         with _unwrap_not_retried():
             _gdrive_retry(
                 self._gdrive_delete_once,
                 connection_failures=True,
                 delete_conflict_retries=0 if self._trash_only else 2,
-            )(item_id, path, empty_directory, attempts)
+            )(item_id, path, require_empty, attempts)
 
-    def _gdrive_delete_once(self, item_id, path, empty_directory, attempts):
+    def _gdrive_delete_once(self, item_id, path, require_empty, attempts):
         # it does not create a file on the remote
         item = self.client.CreateFile({"id": item_id})
         # On a repeat, a 404 means that an earlier attempt deleted the file
         # and its answer was lost.
         done_if_gone = next(attempts) > 0 and not self._trash_only
 
-        if empty_directory is not None:
+        if require_empty:
             try:
-                self._check_empty_folder(item_id, empty_directory)
+                self._check_empty_folder(item_id, path)
             except Exception as exc:
                 if done_if_gone and _is_not_found(exc):
                     return

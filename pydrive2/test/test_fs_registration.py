@@ -11,9 +11,8 @@ import fsspec
 import pytest
 
 from pydrive2.auth import AuthError
-from pydrive2.files import ApiRequestError
+from pydrive2.files import FOLDER_MIME_TYPE, ApiRequestError
 from pydrive2.fs import GDriveAuthError, GDriveFileSystem
-from pydrive2.fs.spec import FOLDER_MIME_TYPE
 from pydrive2.test.http_mock import error_response, query, response
 
 
