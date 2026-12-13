@@ -2086,3 +2086,45 @@ def test_login_authorizes_refreshed_credentials(
         assert json.loads(path.read_text())["token"] == "fresh"
     else:
         assert auth.credentials.token == "brokered"
+
+
+@pytest.mark.parametrize("state", ["valid", "expired"])
+def test_concurrent_local_webserver_auth_authorizes_once(
+    state, mocker, token_endpoint
+):
+    auth = GoogleAuth(settings_file=None)
+    if state == "valid":
+        auth.credentials = Credentials("cached", expiry=datetime(2099, 1, 1))
+    else:
+        auth.credentials = Credentials(
+            None,
+            refresh_token="refresh",
+            client_id="id",
+            client_secret="secret",
+            token_uri=TOKEN_URI,
+        )
+
+    authorize_if_needed = auth._authorize_if_needed
+    both_ready = Barrier(2)
+
+    def authorize_together():
+        both_ready.wait(timeout=10)
+        authorize_if_needed()
+
+    mocker.patch.object(
+        auth, "_authorize_if_needed", side_effect=authorize_together
+    )
+    authorize = mocker.spy(auth, "Authorize")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        calls = [pool.submit(auth.LocalWebserverAuth) for _ in range(2)]
+        for call in calls:
+            call.result()
+
+    assert authorize.call_count == 1
+    assert auth.service is not None
+    assert isinstance(auth.http, AuthorizedHttp)
+    assert auth.http.credentials is auth.credentials
+    if state == "expired":
+        assert len(token_endpoint) == 1
+        assert auth.credentials.token == "fresh"

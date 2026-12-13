@@ -345,9 +345,7 @@ class GoogleAuth(ApiAttributeMixin):
             if self.credentials is None:
                 self._load_credentials(self._login_store)
         if not self.access_token_expired:
-            with self._refresh_lock:
-                if self.service is None:
-                    self.Authorize()
+            self._authorize_if_needed()
             return
         if self.credentials is not None and (
             not isinstance(self.credentials, user_credentials.Credentials)
@@ -355,9 +353,7 @@ class GoogleAuth(ApiAttributeMixin):
             or self.credentials.refresh_handler
         ):
             self._refresh_if_expired()
-            with self._refresh_lock:
-                if self.service is None:
-                    self.Authorize()
+            self._authorize_if_needed()
             return
         if self.flow is None and not self._oauth_client_loaded():
             self._reject_service_settings()
@@ -781,6 +777,11 @@ class GoogleAuth(ApiAttributeMixin):
         with self._refresh_lock:
             if self.access_token_expired:
                 self.Refresh()
+
+    def _authorize_if_needed(self):
+        with self._refresh_lock:
+            if self.service is None:
+                self.Authorize()
 
     def Refresh(self):
         """Refreshes the access_token.
