@@ -7,7 +7,6 @@ import logging
 import math
 import os
 import posixpath
-import random
 import re
 import ssl
 import stat
@@ -26,6 +25,7 @@ from glob import has_magic
 from http.client import HTTPException, IncompleteRead
 from itertools import count, islice, pairwise
 from operator import attrgetter
+from random import random as _jitter
 from weakref import WeakValueDictionary
 
 from fsspec.callbacks import DEFAULT_CALLBACK
@@ -76,9 +76,6 @@ _WORKSPACE_TYPE_PREFIX = "application/vnd.google-apps."
 _NAME_FIELDS = "nextPageToken,incompleteSearch,files(id,name,parents,mimeType)"
 _MAX_QUERY_TERMS = 50
 _CONNECTION_RETRIES = 3
-_MAX_RETRY_BACKOFF = 20
-_MAX_RETRY_AFTER = 60
-_MAX_RETRY_AFTER_JITTER = 1.0
 # One request for IDs covers this many new files and folders.
 _NEW_ID_BATCH = 100
 # Writes replace only these latest files, about 350 bytes each.
@@ -878,59 +875,30 @@ def _is_connection_failure(exc):
 
 
 def _retry_after_seconds(exc):
-    """Return the Retry-After wait in seconds, or None if absent or invalid."""
+    """Read Drive's requested delay, given as seconds or an HTTP date."""
     if not isinstance(exc, ApiRequestError):
-        return None
-    http_error = exc.args[0] if exc.args else exc.__cause__
-    resp = getattr(http_error, "resp", None)
-    if not resp or not hasattr(resp, "get"):
-        return None
-    raw = resp.get("retry-after")
-    if raw is None and hasattr(resp, "items"):
-        raw = next(
-            (
-                v
-                for k, v in resp.items()
-                if isinstance(k, str) and k.lower() == "retry-after"
-            ),
-            None,
-        )
-    if not isinstance(raw, str):
-        return None
-    value = raw.strip()
-    if not value:
-        return None
+        return 0
+    # ApiRequestError keeps the original HttpError. httplib2 lowercases headers.
+    value = exc.args[0].resp.get("retry-after")
+    if not isinstance(value, str) or not value:
+        return 0
     try:
         seconds = float(value)
     except ValueError:
-        pass
-    else:
-        return seconds if math.isfinite(seconds) and seconds >= 0 else None
-    try:
-        retry_at = parsedate_to_datetime(value)
-        if retry_at.tzinfo is None:
-            retry_at = retry_at.replace(tzinfo=UTC)
-        seconds = retry_at.timestamp() - time.time()
-    except (TypeError, ValueError, OverflowError, IndexError, OSError):
-        return None
-    return seconds if math.isfinite(seconds) and seconds >= 0 else None
+        try:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=UTC)
+            seconds = retry_at.timestamp() - time.time()
+        except (ValueError, OverflowError, OSError, IndexError):
+            return 0
+    return seconds if math.isfinite(seconds) else 0
 
 
 def _retry_delay(retries, exc):
-    # Equal jitter in [base / 2, base] breaks lockstep retries across threads.
-    base = min(0.5 * 1.618**retries, _MAX_RETRY_BACKOFF)
-    low = base * 0.5
-    high = base
-    retry_after = _retry_after_seconds(exc)
-    if retry_after is not None:
-        minimum = min(retry_after, _MAX_RETRY_AFTER)
-        if minimum > low:
-            low = minimum
-            spread = min(minimum * 0.25, _MAX_RETRY_AFTER_JITTER)
-            high = max(high, min(minimum + spread, _MAX_RETRY_AFTER))
-    if low >= high:
-        return low
-    return random.uniform(low, high)
+    backoff = min(0.5 * 1.618**retries, 20)
+    # Stagger workers even when Drive gives them all the same minimum.
+    return max(backoff, _retry_after_seconds(exc)) + _jitter()
 
 
 def _gdrive_retry(

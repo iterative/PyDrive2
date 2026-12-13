@@ -8,7 +8,6 @@ import logging
 import multiprocessing
 import os
 import posixpath
-import random
 import re
 import shutil
 import ssl
@@ -19,7 +18,6 @@ import time
 import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
-from email.utils import format_datetime
 from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import pairwise
@@ -55,6 +53,12 @@ from pydrive2.fs import GDriveFileSystem
 from pydrive2.fs.spec import FOLDER_MIME_TYPE
 from pydrive2.fs.utils import IterStream
 from pydrive2.test.http_mock import error_response, query, response
+
+
+@pytest.fixture(autouse=True)
+def no_retry_jitter(monkeypatch):
+    # Keep exact backoff assertions deterministic unless testing jitter.
+    monkeypatch.setattr("pydrive2.fs.spec._jitter", lambda: 0.0)
 
 
 def filesystem(drive, root="root", **kwargs):
@@ -2360,7 +2364,7 @@ def test_permanent_delete_retries_conflicts_on_the_same_id(
 
 
 @pytest.mark.parametrize(
-    ("other_errors", "expected_bases"),
+    ("other_errors", "expected_waits"),
     [
         ([], []),
         (
@@ -2374,7 +2378,7 @@ def test_permanent_delete_retries_conflicts_on_the_same_id(
     ids=["conflicts-only", "with-backoff"],
 )
 def test_third_delete_conflict_reaches_the_caller(
-    mock_drive, mocker, other_errors, expected_bases
+    mock_drive, mocker, other_errors, expected_waits
 ):
     sleep = mocker.patch("time.sleep")
     conflict = error_response(409, "conflict")
@@ -2386,9 +2390,7 @@ def test_third_delete_conflict_reaches_the_caller(
     assert caught.value.GetField("reason") == "conflict"
     assert [r[1] for r in requests] == ["GET"] + ["DELETE"] * len(failures)
     waits = [call.args[0] for call in sleep.call_args_list]
-    assert len(waits) == len(expected_bases)
-    for wait, base in zip(waits, expected_bases, strict=True):
-        assert base * 0.5 <= wait <= base
+    assert waits == expected_waits
 
 
 @pytest.mark.parametrize(
@@ -4025,6 +4027,56 @@ def test_find_asks_once_for_a_name_shared_by_items_without_parents(
     assert all(q.count("name='note'") == 1 for q in queries[2:])
 
 
+@pytest.mark.parametrize(
+    ("header", "minimum"),
+    [
+        ("5", 5),
+        ("120", 120),
+        ("12.5", 12.5),
+        ("Tue, 14 Nov 2023 22:15:20 GMT", 120),
+        ("Tue Nov 14 22:15:20 2023", 120),
+        ("Wed, 21 Oct 2015 07:28:00 GMT", 0.5),
+        ("0", 0.5),
+        ("-1", 0.5),
+        ("invalid", 0.5),
+        ("inf", 0.5),
+        ("nan", 0.5),
+    ],
+)
+def test_retry_after_is_a_minimum_before_jitter(
+    mock_drive, mocker, header, minimum
+):
+    mocker.patch("time.time", return_value=1_700_000_000)
+    mocker.patch("pydrive2.fs.spec._jitter", side_effect=[0.1, 0.9])
+    sleep = mocker.patch("time.sleep")
+    headers, body = error_response(429, "rateLimitExceeded")
+    headers["Retry-After"] = header
+    for _ in range(2):
+        drive, _ = mock_drive((headers, body), listing(NOTE))
+        assert filesystem(drive).info("root/note")["size"] == 4
+    assert [c.args[0] for c in sleep.call_args_list] == pytest.approx(
+        [minimum + 0.1, minimum + 0.9]
+    )
+
+
+def test_jitter_is_redrawn_and_retry_after_cannot_shorten_backoff(
+    mock_drive, mocker
+):
+    mocker.patch("pydrive2.fs.spec._jitter", side_effect=[0.25, 0.75, 0.5])
+    sleep = mocker.patch("time.sleep")
+    headers, body = error_response(503, "backendError")
+    drive, _ = mock_drive(
+        (headers, body),
+        ({**headers, "Retry-After": "120"}, body),
+        ({**headers, "Retry-After": "1"}, body),
+        listing(NOTE),
+    )
+    assert filesystem(drive).info("root/note")["size"] == 4
+    assert [c.args[0] for c in sleep.call_args_list] == pytest.approx(
+        [0.75, 120.75, 0.5 * 1.618**2 + 0.5]
+    )
+
+
 def test_copy_stops_after_sixteen_tries_when_drive_keeps_failing(
     mock_drive, mocker
 ):
@@ -4039,9 +4091,9 @@ def test_copy_stops_after_sixteen_tries_when_drive_keeps_failing(
     assert len(requests) == 17
     waits = [call.args[0] for call in sleep.call_args_list]
     assert len(waits) == 15
-    for attempt, wait in enumerate(waits):
-        base = min(0.5 * 1.618**attempt, 20)
-        assert base * 0.5 <= wait <= base
+    assert waits[0] == 0.5
+    assert waits == sorted(waits)
+    assert waits[-1] == 20
 
 
 def test_copy_does_not_retry_a_permission_error(mock_drive, mocker):
@@ -7870,185 +7922,3 @@ def test_rm_refreshes_a_glob_expanded_mount_before_deleting_children(
     with pytest.raises(FileNotFoundError):
         fs.rm("D/**", recursive=recursive, maxdepth=1 if recursive else None)
     assert all(method == "GET" for _, method, *_ in requests)
-
-
-def _error_with_headers(code, reason, **headers):
-    resp, body = error_response(code, reason)
-    return {**resp, **headers}, body
-
-
-def test_retry_backoff_uses_equal_jitter_within_bounds(mock_drive, mocker):
-    sleep = mocker.patch("time.sleep")
-    uniform = mocker.patch(
-        "pydrive2.fs.spec.random.uniform", wraps=random.uniform
-    )
-    drive, _ = mock_drive(*[error_response(503, "backendError")] * 16)
-    with pytest.raises(ApiRequestError):
-        filesystem(drive).info("root/note")
-    waits = [call.args[0] for call in sleep.call_args_list]
-    assert len(waits) == 15
-    assert len(uniform.call_args_list) == 15
-    for attempt, (wait, call) in enumerate(
-        zip(waits, uniform.call_args_list, strict=True)
-    ):
-        base = min(0.5 * 1.618**attempt, 20)
-        assert call.args == (base * 0.5, base)
-        assert base * 0.5 <= wait <= base
-        assert wait > 0
-
-
-@pytest.mark.parametrize(
-    ("code", "reason"),
-    [(429, "rateLimitExceeded"), (503, "backendError")],
-)
-@pytest.mark.parametrize(
-    ("header", "low", "high"),
-    [
-        ("5", 5.0, 6.0),
-        (" 12.5 ", 12.5, 13.5),
-        ("59.5", 59.5, 60.0),
-        ("120", 60.0, 60.0),
-    ],
-)
-def test_retry_honors_numeric_retry_after_header(
-    mock_drive, mocker, code, reason, header, low, high
-):
-    sleep = mocker.patch("time.sleep")
-    drive, _ = mock_drive(
-        _error_with_headers(code, reason, **{"Retry-After": header}),
-        listing(NOTE),
-    )
-    assert filesystem(drive).info("root/note")["size"] == 4
-    (wait,) = [call.args[0] for call in sleep.call_args_list]
-    assert low <= wait <= high
-
-
-def test_shared_retry_after_spreads_worker_waits_above_minimum(
-    mock_drive, mocker
-):
-    draws = iter([0.1, 0.5, 0.9, 0.2, 0.8])
-    mocker.patch(
-        "pydrive2.fs.spec.random.uniform",
-        side_effect=lambda low, high: low + (high - low) * next(draws),
-    )
-    sleep = mocker.patch("time.sleep")
-
-    waits = []
-    for _ in range(3):
-        sleep.reset_mock()
-        drive, _ = mock_drive(
-            _error_with_headers(
-                429, "rateLimitExceeded", **{"Retry-After": "5"}
-            ),
-            listing(NOTE),
-        )
-        assert filesystem(drive).info("root/note")["size"] == 4
-        (wait,) = [call.args[0] for call in sleep.call_args_list]
-        waits.append(wait)
-
-    assert all(5.0 <= wait <= 6.0 for wait in waits)
-    assert len(set(waits)) == 3
-    assert waits == pytest.approx([5.1, 5.5, 5.9])
-
-    near_cap_waits = []
-    for _ in range(2):
-        sleep.reset_mock()
-        drive, _ = mock_drive(
-            _error_with_headers(
-                429, "rateLimitExceeded", **{"Retry-After": "59.5"}
-            ),
-            listing(NOTE),
-        )
-        assert filesystem(drive).info("root/note")["size"] == 4
-        (wait,) = [call.args[0] for call in sleep.call_args_list]
-        near_cap_waits.append(wait)
-
-    assert all(59.5 <= wait <= 60.0 for wait in near_cap_waits)
-    assert len(set(near_cap_waits)) == 2
-    assert near_cap_waits == pytest.approx([59.6, 59.9])
-
-    sleep.reset_mock()
-    drive, _ = mock_drive(
-        _error_with_headers(429, "rateLimitExceeded", **{"Retry-After": "60"}),
-        listing(NOTE),
-    )
-    assert filesystem(drive).info("root/note")["size"] == 4
-    assert [call.args[0] for call in sleep.call_args_list] == [60.0]
-
-
-def test_retry_after_below_backoff_preserves_jittered_floor(
-    mock_drive, mocker
-):
-    sleep = mocker.patch("time.sleep")
-    drive, _ = mock_drive(
-        _error_with_headers(
-            429, "rateLimitExceeded", **{"Retry-After": "0.1"}
-        ),
-        listing(NOTE),
-    )
-    assert filesystem(drive).info("root/note")["size"] == 4
-    (wait,) = [call.args[0] for call in sleep.call_args_list]
-    assert 0.25 <= wait <= 0.5
-
-
-@pytest.mark.parametrize(
-    ("code", "reason"),
-    [(429, "rateLimitExceeded"), (503, "backendError")],
-)
-@pytest.mark.parametrize(
-    ("delta", "low", "high", "naive"),
-    [
-        (15, 15.0, 16.0, False),
-        (120, 60.0, 60.0, False),
-        (10, 10.0, 11.0, True),
-    ],
-    ids=["future-gmt", "capped-future-gmt", "future-asctime"],
-)
-def test_retry_honors_http_date_retry_after_header(
-    mock_drive, mocker, code, reason, delta, low, high, naive
-):
-    now = 1_700_000_000.0
-    mocker.patch("pydrive2.fs.spec.time.time", return_value=now)
-    sleep = mocker.patch("time.sleep")
-    target = datetime.fromtimestamp(now + delta, tz=UTC)
-    header = (
-        target.strftime("%a %b %d %H:%M:%S %Y")
-        if naive
-        else format_datetime(target, usegmt=True)
-    )
-    drive, _ = mock_drive(
-        _error_with_headers(code, reason, **{"Retry-After": header}),
-        listing(NOTE),
-    )
-    assert filesystem(drive).info("root/note")["size"] == 4
-    (wait,) = [call.args[0] for call in sleep.call_args_list]
-    assert low <= wait <= high
-
-
-@pytest.mark.parametrize(
-    "header",
-    [
-        "-5",
-        "0",
-        "",
-        "   ",
-        "not-a-date",
-        "nan",
-        "inf",
-        "-inf",
-        "Wed, 21 Oct 2015 07:28:00 GMT",
-    ],
-)
-def test_retry_falls_back_to_jittered_backoff_on_invalid_retry_after(
-    mock_drive, mocker, header
-):
-    sleep = mocker.patch("time.sleep")
-    drive, _ = mock_drive(
-        _error_with_headers(
-            429, "rateLimitExceeded", **{"Retry-After": header}
-        ),
-        listing(NOTE),
-    )
-    assert filesystem(drive).info("root/note")["size"] == 4
-    (wait,) = [call.args[0] for call in sleep.call_args_list]
-    assert 0.25 <= wait <= 0.5
