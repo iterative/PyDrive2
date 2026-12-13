@@ -1,8 +1,10 @@
 import json
 import os
 import posixpath
+import queue
 import random
 import re
+import threading
 import time
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
@@ -28,6 +30,8 @@ GDRIVE_USER_CREDENTIALS_DATA = "GDRIVE_USER_CREDENTIALS_DATA"
 
 # Each live session creates one folder in root with this name prefix.
 RUN_FOLDER_PREFIX = "pydrive2-test-"
+RUN_FOLDER_PROPERTIES = {"pydrive2TestRun": "true"}
+_RUN_FOLDER_NAME = re.compile(re.escape(RUN_FOLDER_PREFIX) + r"[0-9a-f]{32}")
 _RUN_ROOT_FILE_NAME = re.compile(
     re.escape(RUN_FOLDER_PREFIX) + r"[0-9a-f]{32}-root-file"
 )
@@ -139,8 +143,10 @@ def upload_in_parts(monkeypatch, part_size):
     return uploads
 
 
-def pydrive_list_item(drive, query, max_results=1000):
+def pydrive_list_item(drive, query, max_results=1000, fields=None):
     param = {"q": query, "pageSize": max_results}
+    if fields is not None:
+        param["fields"] = fields
 
     file_list = drive.ListFile(param)
 
@@ -169,6 +175,24 @@ def delete_run_folder(folder):
             raise
 
 
+def new_run_folder_metadata(**extra):
+    """Build Drive metadata for a live test session run folder."""
+    return {
+        "name": RUN_FOLDER_PREFIX + uuid4().hex,
+        "mimeType": FOLDER_MIME_TYPE,
+        "properties": dict(RUN_FOLDER_PROPERTIES),
+        **extra,
+    }
+
+
+def _has_run_folder_marker(item):
+    properties = item.get("properties")
+    return isinstance(properties, dict) and all(
+        properties.get(key) == value
+        for key, value in RUN_FOLDER_PROPERTIES.items()
+    )
+
+
 def remove_old_run_folders(drive):
     """Delete stale run folders and root test files older than a day."""
     cutoff = datetime.now(UTC) - timedelta(days=1)
@@ -177,12 +201,22 @@ def remove_old_run_folders(drive):
         f" and name contains '{RUN_FOLDER_PREFIX}'"
         f" and createdTime < '{cutoff:%Y-%m-%dT%H:%M:%S}Z'"
     )
+    items = list(
+        pydrive_list_item(
+            drive,
+            query,
+            fields="files(id,name,mimeType,properties)",
+        )
+    )
     # Finish paging before deleting anything from the result set.
-    for item in list(pydrive_list_item(drive, query)):
+    for item in items:
         name = item["name"]
         # Drive matches the start of any word in the name, not of the name.
         if item.get("mimeType") == FOLDER_MIME_TYPE:
-            if not name.startswith(RUN_FOLDER_PREFIX):
+            if not (
+                _RUN_FOLDER_NAME.fullmatch(name)
+                and _has_run_folder_marker(item)
+            ):
                 continue
         elif not _RUN_ROOT_FILE_NAME.fullmatch(name):
             continue
@@ -263,3 +297,75 @@ def delete_file(path):
         os.remove(path)
         return True
     return False
+
+
+def run_in_parallel(tasks, *, max_workers, timeout):
+    """Run callables in daemon workers and fail promptly on timeout.
+
+    Unlike ``ThreadPoolExecutor``, timing out neither waits for stalled
+    workers nor registers an atexit join that can block test-process exit.
+    """
+    if max_workers < 1:
+        raise ValueError("max_workers must be at least 1")
+    pending: queue.Queue = queue.Queue()
+    for index, task in enumerate(tasks):
+        pending.put((index, task))
+    total = pending.qsize()
+    if total == 0:
+        return []
+
+    done: queue.Queue = queue.Queue()
+    stop = threading.Event()
+    results = [None] * total
+
+    def worker():
+        while not stop.is_set():
+            try:
+                index, task = pending.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                value = task()
+            except BaseException as exc:  # noqa: BLE001 - re-raised in caller
+                done.put((index, None, exc))
+            else:
+                done.put((index, value, None))
+
+    worker_count = min(max_workers, total)
+    threads = [
+        threading.Thread(target=worker, daemon=True)
+        for _ in range(worker_count)
+    ]
+    for thread in threads:
+        thread.start()
+
+    deadline = time.monotonic() + timeout
+    completed = 0
+    try:
+        while completed < total:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                stop.set()
+                raise TimeoutError(
+                    f"{total - completed} of {total} parallel tasks did not "
+                    f"finish within {timeout}s"
+                )
+            try:
+                index, value, exc = done.get(timeout=remaining)
+            except queue.Empty:
+                stop.set()
+                raise TimeoutError(
+                    f"{total - completed} of {total} parallel tasks did not "
+                    f"finish within {timeout}s"
+                ) from None
+            if exc is not None:
+                stop.set()
+                raise exc
+            results[index] = value
+            completed += 1
+    finally:
+        stop.set()
+
+    for thread in threads:
+        thread.join(timeout=max(0.0, deadline - time.monotonic()))
+    return results

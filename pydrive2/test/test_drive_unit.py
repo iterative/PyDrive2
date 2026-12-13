@@ -1,24 +1,33 @@
+import subprocess
+import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from datetime import UTC, datetime
+from itertools import count
 from urllib.parse import urlsplit
 
 import pytest
 from googleapiclient.http import HttpMockSequence
 
 from pydrive2.drive import GoogleDrive
-from pydrive2.files import FOLDER_MIME_TYPE, ApiRequestError
+from pydrive2.files import FOLDER_MIME_TYPE, ApiRequestError, GoogleDriveFile
 from pydrive2.test.http_mock import error_response, query, response
+from pydrive2.test.test_file import _parallel_downloader, _parallel_uploader
 from pydrive2.test.test_util import (
     RUN_FOLDER_PREFIX,
+    RUN_FOLDER_PROPERTIES,
     SHARED_DRIVE_FOLDER_PREFIX,
+    create_file,
     delete_run_folder,
     new_app_data_test_name,
+    new_run_folder_metadata,
     pydrive_retry,
     remove_old_app_data_items,
     remove_old_run_folders,
     remove_old_shared_drive_folders,
+    run_in_parallel,
 )
 
 
@@ -113,25 +122,48 @@ def test_run_folder_sweep_deletes_old_folders_and_root_files_only(
 ):
     clock = mocker.patch("pydrive2.test.test_util.datetime")
     clock.now.return_value = datetime(2026, 1, 2, 12, tzinfo=UTC)
-    run_id = "0123456789abcdef" * 2
+    run_folder_meta = new_run_folder_metadata()
+    assert run_folder_meta["mimeType"] == FOLDER_MIME_TYPE
+    assert run_folder_meta["properties"] == RUN_FOLDER_PROPERTIES
+    run_id = run_folder_meta["name"].removeprefix(RUN_FOLDER_PREFIX)
+    other_run_id = "fedcba9876543210" * 2
     drive, requests = mock_drive(
         response(
             {
                 "files": [
-                    {
-                        "id": "run-folder",
-                        "name": RUN_FOLDER_PREFIX + run_id,
-                        "mimeType": FOLDER_MIME_TYPE,
-                    },
+                    {"id": "run-folder", **run_folder_meta},
                     {
                         "id": "root-file",
                         "name": f"{RUN_FOLDER_PREFIX}{run_id}-root-file",
                         "mimeType": "application/octet-stream",
                     },
                     {
+                        "id": "prefixed-notes-folder",
+                        "name": f"{RUN_FOLDER_PREFIX}notes",
+                        "mimeType": FOLDER_MIME_TYPE,
+                    },
+                    {
+                        "id": "marked-non-uuid-folder",
+                        "name": f"{RUN_FOLDER_PREFIX}notes-marked",
+                        "mimeType": FOLDER_MIME_TYPE,
+                        "properties": dict(RUN_FOLDER_PROPERTIES),
+                    },
+                    {
+                        "id": "unmarked-run-folder",
+                        "name": RUN_FOLDER_PREFIX + other_run_id,
+                        "mimeType": FOLDER_MIME_TYPE,
+                    },
+                    {
+                        "id": "wrong-marker-folder",
+                        "name": RUN_FOLDER_PREFIX + other_run_id,
+                        "mimeType": FOLDER_MIME_TYPE,
+                        "properties": {"pydrive2TestRun": "other"},
+                    },
+                    {
                         "id": "unrelated-folder",
                         "name": f"keep-{RUN_FOLDER_PREFIX}{run_id}",
                         "mimeType": FOLDER_MIME_TYPE,
+                        "properties": dict(RUN_FOLDER_PROPERTIES),
                     },
                     {
                         "id": "unrelated-file",
@@ -153,6 +185,9 @@ def test_run_folder_sweep_deletes_old_folders_and_root_files_only(
 
     listing, *deletes = requests
     assert listing[1] == "GET"
+    assert query(listing)["fields"] == [
+        "nextPageToken,files(id,name,mimeType,properties)"
+    ]
     assert query(listing)["q"][0] == (
         "'root' in parents and trashed = false"
         f" and name contains '{RUN_FOLDER_PREFIX}'"
@@ -376,3 +411,141 @@ def test_first_calls_from_two_threads_on_a_signed_out_auth_sign_in_once(
         results = list(pool.map(lambda _: drive.GetAbout(), range(2)))
     assert results == [about, about]
     assert len(sign_ins) == 1
+
+
+def test_run_in_parallel_times_out_promptly_with_a_blocked_worker():
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    queued_ran = []
+
+    def blocked():
+        started.set()
+        try:
+            release.wait()
+        finally:
+            finished.set()
+
+    def queued():
+        queued_ran.append(True)
+
+    start = time.monotonic()
+    try:
+        with pytest.raises(TimeoutError):
+            run_in_parallel([blocked, queued], max_workers=1, timeout=0.05)
+        elapsed = time.monotonic() - start
+        assert started.wait(timeout=2)
+        assert elapsed < 1.0
+        assert queued_ran == []
+    finally:
+        release.set()
+        assert finished.wait(timeout=2)
+
+    assert run_in_parallel(
+        [lambda: 1, lambda: 2], max_workers=2, timeout=2
+    ) == [
+        1,
+        2,
+    ]
+
+
+def test_run_in_parallel_timeout_does_not_hang_process_exit():
+    code = (
+        "import threading\n"
+        "from pydrive2.test.test_util import run_in_parallel\n"
+        "never = threading.Event()\n"
+        "try:\n"
+        "    run_in_parallel([never.wait], max_workers=1, timeout=0.05)\n"
+        "except TimeoutError:\n"
+        "    pass\n"
+        "else:\n"
+        "    raise AssertionError('Expected TimeoutError')\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_parallel_uploader_and_downloader_time_out_with_blocked_worker(
+    mock_drive, monkeypatch, tmp_path
+):
+    numbers = count()
+
+    def make_temp_file(prefix="", content=""):
+        filename = str(tmp_path / f"{prefix}{next(numbers)}")
+        if content:
+            create_file(filename, content)
+        return filename
+
+    upload_drive, _ = mock_drive(response({"files": []}))
+    created_files = []
+
+    def new_file():
+        item = upload_drive.CreateFile()
+        created_files.append(item)
+        return item
+
+    upload_started = threading.Event()
+    upload_release = threading.Event()
+    upload_finished = threading.Event()
+
+    def stalled_upload(self, *args, **kwargs):
+        upload_started.set()
+        try:
+            upload_release.wait()
+        finally:
+            upload_finished.set()
+
+    monkeypatch.setattr(GoogleDriveFile, "Upload", stalled_upload)
+    start = time.monotonic()
+    try:
+        with pytest.raises(TimeoutError):
+            _parallel_uploader(
+                upload_drive.auth,
+                make_temp_file,
+                new_file,
+                num_of_uploads=2,
+                num_of_workers=1,
+                timeout=0.05,
+            )
+        assert upload_started.wait(timeout=2)
+        assert time.monotonic() - start < 1.0
+    finally:
+        upload_release.set()
+        assert upload_finished.wait(timeout=2)
+        for item in created_files:
+            item.content = None
+
+    download_drive, _ = mock_drive()
+    download_started = threading.Event()
+    download_release = threading.Event()
+    download_finished = threading.Event()
+
+    def stalled_download(self, *args, **kwargs):
+        download_started.set()
+        try:
+            download_release.wait()
+        finally:
+            download_finished.set()
+
+    monkeypatch.setattr(GoogleDriveFile, "GetContentFile", stalled_download)
+    start = time.monotonic()
+    try:
+        with pytest.raises(TimeoutError):
+            _parallel_downloader(
+                download_drive.auth,
+                make_temp_file,
+                ["file-1", "file-2"],
+                num_of_workers=1,
+                timeout=0.05,
+            )
+        assert download_started.wait(timeout=2)
+        assert time.monotonic() - start < 1.0
+    finally:
+        download_release.set()
+        assert download_finished.wait(timeout=2)
