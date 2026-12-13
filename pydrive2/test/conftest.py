@@ -142,6 +142,14 @@ def _unexpected_transport(*args, **kwargs):
     raise AssertionError("Unexpected real network transport in offline test")
 
 
+class _UnexpectedAdapter(requests.adapters.BaseAdapter):
+    def send(self, *args, **kwargs):
+        _unexpected_transport()
+
+    def close(self):
+        pass
+
+
 @pytest.fixture
 def mock_drive():
     def build(*responses, on_request=None, credentials=None):
@@ -152,10 +160,15 @@ def mock_drive():
             granted_scopes=["https://www.googleapis.com/auth/drive"],
         )
         auth.http = http
+        auth._build_http = _unexpected_transport
+        auth.Get_Http_Object = _unexpected_transport
         auth.Authorize()
         auth.thread_local.http = http
         session = requests.Session()
+        session.close()
+        session.adapters.clear()
         session.mount("https://", DriveAdapter(http))
+        session.mount("", _UnexpectedAdapter())
         auth.thread_local.session = session
 
         def download_session():
@@ -167,8 +180,6 @@ def mock_drive():
                 _unexpected_transport()
             return current
 
-        auth._build_http = _unexpected_transport
-        auth.Get_Http_Object = _unexpected_transport
         auth._download_session = download_session
         return GoogleDrive(auth), http.request_sequence
 

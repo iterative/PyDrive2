@@ -17,6 +17,7 @@ import tempfile
 import time
 import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -5873,12 +5874,14 @@ def ca_environment(monkeypatch):
     return monkeypatch
 
 
+@contextmanager
 def pydrive2_session(drive):
     """Answer downloads in the session PyDrive2 builds, not the fixture's."""
     adapter = drive.auth.thread_local.session.get_adapter("https://")
     del drive.auth.thread_local.session
-    GoogleAuth._download_session(drive.auth).mount("https://", adapter)
-    return adapter
+    with GoogleAuth._download_session(drive.auth) as session:
+        session.mount("https://", adapter)
+        yield adapter
 
 
 @pytest.mark.parametrize(
@@ -5900,11 +5903,8 @@ def test_get_file_after_setting_ca_bundles_checks_both_libraries_with_the_first(
         ca_environment.setenv(name, str(tmp_path / f"{name}.pem"))
     first = str(tmp_path / f"{names[0]}.pem")
     drive, _ = mock_drive(note_of(b"data"), DOWNLOAD)
-    adapter = pydrive2_session(drive)
-    try:
+    with pydrive2_session(drive) as adapter:
         filesystem(drive).get_file("root/note", tmp_path / "note")
-    finally:
-        drive.auth.thread_local.session.close()
     assert (
         GoogleAuth(settings_file=None).Get_Http_Object().http.ca_certs == first
     )
@@ -5916,11 +5916,8 @@ def test_get_file_after_setting_a_ca_directory_checks_only_requests_with_it(
 ):
     ca_environment.setenv("REQUESTS_CA_BUNDLE", str(tmp_path))
     drive, _ = mock_drive(note_of(b"data"), DOWNLOAD)
-    adapter = pydrive2_session(drive)
-    try:
+    with pydrive2_session(drive) as adapter:
         filesystem(drive).get_file("root/note", tmp_path / "note")
-    finally:
-        drive.auth.thread_local.session.close()
     assert (
         GoogleAuth(settings_file=None).Get_Http_Object().http.ca_certs is None
     )
@@ -6010,14 +6007,15 @@ def test_download_session_refresh_uses_http_timeout_and_wraps_errors(
         client_id="client",
         client_secret="secret",
     )
-    session = auth._download_session()
     bad_grant = RequestsResponse()
     bad_grant.status_code = 400
     bad_grant.headers["content-type"] = "application/json"
-    bad_grant._content = json.dumps(
-        {"error": "invalid_grant", "access_token": "secret"}
-    ).encode()
-    try:
+    bad_grant.raw = io.BytesIO(
+        json.dumps(
+            {"error": "invalid_grant", "access_token": "secret"}
+        ).encode()
+    )
+    with auth._download_session() as session:
         send = mocker.patch.object(
             session._refresh_session, "request", return_value=bad_grant
         )
@@ -6033,8 +6031,6 @@ def test_download_session_refresh_uses_http_timeout_and_wraps_errors(
         method, url = send.call_args.args[:2]
         assert (method, url) == ("POST", "https://example.invalid/token")
         assert send.call_args.kwargs["timeout"] == timeout
-    finally:
-        session.close()
 
 
 def test_media_stream_through_download_session_refreshes_on_401(
@@ -6049,51 +6045,49 @@ def test_media_stream_through_download_session_refreshes_on_401(
     )
     drive, _ = mock_drive(credentials=credentials)
     del drive.auth.thread_local.session
-    session = GoogleAuth._download_session(drive.auth)
     payload = b"hello streaming world"
     stale_body = io.BytesIO(b'{"error": {"code": 401}}')
     sent = []
 
-    def fake_send(self, request, **kwargs):
-        sent.append((request.method, request.url, request.headers.copy()))
-        reply = RequestsResponse()
-        reply.url = request.url
-        reply.request = request
-        if request.url == "https://oauth2.example.invalid/token":
+    with GoogleAuth._download_session(drive.auth) as session:
+
+        def fake_send(self, request, **kwargs):
+            sent.append((request.method, request.url, request.headers.copy()))
+            reply = RequestsResponse()
+            reply.url = request.url
+            reply.request = request
+            if request.url == "https://oauth2.example.invalid/token":
+                if getattr(session, "_refresh_lock", None) is not None:
+                    assert stale_body.closed
+                reply.status_code = 200
+                reply.headers["content-type"] = "application/json"
+                reply.raw = io.BytesIO(
+                    json.dumps(
+                        {"access_token": "fresh-token", "expires_in": 3600}
+                    ).encode()
+                )
+                return reply
+            if request.headers.get("Authorization") == "Bearer stale-token":
+                reply.status_code = 401
+                reply.raw = stale_body
+                return reply
+            assert request.headers.get("Authorization") == "Bearer fresh-token"
             if getattr(session, "_refresh_lock", None) is not None:
                 assert stale_body.closed
             reply.status_code = 200
-            reply.headers["content-type"] = "application/json"
-            reply._content = json.dumps(
-                {"access_token": "fresh-token", "expires_in": 3600}
-            ).encode()
+            reply.headers["content-length"] = str(len(payload))
+            reply.raw = io.BytesIO(payload)
             return reply
-        if request.headers.get("Authorization") == "Bearer stale-token":
-            reply.status_code = 401
-            reply.raw = stale_body
-            return reply
-        assert request.headers.get("Authorization") == "Bearer fresh-token"
-        if getattr(session, "_refresh_lock", None) is not None:
-            assert stale_body.closed
-        reply.status_code = 200
-        reply.headers["content-length"] = str(len(payload))
-        reply.raw = io.BytesIO(payload)
-        return reply
 
-    mocker.patch("requests.Session.send", new=fake_send)
-    try:
-        stream = drive.CreateFile({"id": "note-id"})._GetContentStream(
-            chunksize=6
-        )
-        chunks = []
-        while (chunk := stream.read()) is not None:
-            chunks.append(chunk)
-        assert chunks == [b"hello ", b"stream", b"ing wo", b"rld"]
-        assert stream.size == len(payload)
-        assert stream.progress == len(payload)
-        assert stream.done is True
-    finally:
-        session.close()
+        mocker.patch("requests.Session.send", new=fake_send)
+        with closing(
+            drive.CreateFile({"id": "note-id"})._GetContentStream(chunksize=6)
+        ) as stream:
+            chunks = list(iter(stream.read, None))
+            assert chunks == [b"hello ", b"stream", b"ing wo", b"rld"]
+            assert stream.size == len(payload)
+            assert stream.progress == len(payload)
+            assert stream.done is True
     assert credentials.token == "fresh-token"
     assert [(method, urlsplit(url).path) for method, url, _ in sent] == [
         ("GET", "/drive/v3/files/note-id"),
@@ -6107,13 +6101,20 @@ def test_media_stream_through_download_session_refreshes_on_401(
 def test_mock_drive_blocks_unmocked_real_network_transports(mock_drive):
     drive, _ = mock_drive()
     pattern = "Unexpected real network transport in offline test"
+    assert drive.auth.http.http is drive.auth.thread_local.http
     with pytest.raises(AssertionError, match=pattern):
         drive.auth._build_http()
     with pytest.raises(AssertionError, match=pattern):
         drive.auth.Get_Http_Object()
+    with pytest.raises(AssertionError, match=pattern):
+        drive.auth._download_session().get("http://example.invalid/")
     del drive.auth.thread_local.session
     with pytest.raises(AssertionError, match=pattern):
         drive.auth._download_session()
+    with GoogleAuth._download_session(drive.auth):
+        drive.auth.credentials = Credentials("other-token")
+        with pytest.raises(AssertionError, match=pattern):
+            drive.auth._download_session()
 
 
 def test_drive_http_mock_validates_generate_ids_space(mock_drive):
@@ -6133,12 +6134,9 @@ def test_download_session_after_setting_a_ca_bundle_keeps_refresh_retries(
     ca_environment.setenv("REQUESTS_CA_BUNDLE", str(tmp_path / "bundle.pem"))
     auth = GoogleAuth(settings_file=None)
     auth.credentials = Credentials("token")
-    session = auth._download_session()
-    try:
+    with auth._download_session() as session:
         refresh = session._auth_request.func.session
         assert refresh.get_adapter("https://").max_retries.total == 3
-    finally:
-        session.close()
 
 
 def test_token_refresh_after_setting_both_ca_bundles_checks_with_the_first(
@@ -6156,15 +6154,12 @@ def test_token_refresh_after_setting_both_ca_bundles_checks_with_the_first(
         client_id="client",
         client_secret="secret",
     )
-    session = auth._download_session()
-    try:
+    with auth._download_session() as session:
         assert session.verify == pem
         assert (
             session.get(f"{url}/file", verify=session.verify).content
             == b"data"
         )
-    finally:
-        session.close()
     assert auth.credentials.token == "fresh"
 
 
