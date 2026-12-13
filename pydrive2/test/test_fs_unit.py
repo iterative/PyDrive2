@@ -7917,66 +7917,63 @@ def test_copy_fastpath_updates_callback(
     assert copies == ["/drive/v3/files/A/copy", "/drive/v3/files/B/copy"]
 
 
-def test_copy_fallback_updates_callback(mock_drive):
-    second = dict(TEXT_FILE, name="b.txt", id="B")
-
-    # 1) One-pair list copy updates size and value to 1.
-    drive, requests = mock_drive(
-        listing(TEXT_FILE),
-        response({"id": "copy-1"}),
-    )
+@pytest.mark.parametrize(
+    ("source", "destination", "replies", "expected_size", "expected_copies"),
+    [
+        (
+            ["root/a.txt"],
+            ["root/b.txt"],
+            [listing(TEXT_FILE), response({"id": "copy-1"})],
+            1,
+            ["/drive/v3/files/A/copy"],
+        ),
+        (
+            ["root/a.txt", "root/b.txt"],
+            ["root/c.txt", "root/d.txt"],
+            [
+                listing(TEXT_FILE),
+                response({"id": "copy-1"}),
+                listing(dict(TEXT_FILE, name="b.txt", id="B")),
+                response({"id": "copy-2"}),
+            ],
+            2,
+            ["/drive/v3/files/A/copy", "/drive/v3/files/B/copy"],
+        ),
+        (
+            "root/a.txt",
+            "root/b.txt",
+            [
+                listing(TEXT_FILE),
+                listing(),
+                listing(TEXT_FILE),
+                response({"id": "copy-1"}),
+            ],
+            1,
+            ["/drive/v3/files/A/copy"],
+        ),
+        ([], [], [], 0, []),
+    ],
+    ids=["one-pair-list", "multi-pair-list", "literal-file", "empty-list"],
+)
+def test_copy_fallback_updates_callback(
+    mock_drive, source, destination, replies, expected_size, expected_copies
+):
+    drive, requests = mock_drive(*replies)
     updates = []
     progress = Callback(
         hooks={"record": lambda size, value: updates.append((size, value))}
     )
-    filesystem(drive).copy(["root/a.txt"], ["root/b.txt"], callback=progress)
-    assert (progress.size, progress.value) == (1, 1)
-    assert updates == [(1, 0), (1, 1)]
-    assert urlsplit(requests[-1][0]).path == "/drive/v3/files/A/copy"
-
-    # 2) Multi-pair list copy updates size and value across every pair.
-    drive, _ = mock_drive(
-        listing(TEXT_FILE),
-        response({"id": "copy-1"}),
-        listing(second),
-        response({"id": "copy-2"}),
-    )
-    updates.clear()
-    progress = Callback(
-        hooks={"record": lambda size, value: updates.append((size, value))}
-    )
-    filesystem(drive).copy(
-        ["root/a.txt", "root/b.txt"],
-        ["root/c.txt", "root/d.txt"],
-        callback=progress,
-    )
-    assert (progress.size, progress.value) == (2, 2)
-    assert updates == [(2, 0), (2, 1), (2, 2)]
-
-    # 3) Non-recursive literal file copy updates callback on the fallback path.
-    drive, _ = mock_drive(
-        listing(TEXT_FILE),
-        listing(),
-        listing(TEXT_FILE),
-        response({"id": "copy-1"}),
-    )
-    updates.clear()
-    progress = Callback(
-        hooks={"record": lambda size, value: updates.append((size, value))}
-    )
-    filesystem(drive).copy("root/a.txt", "root/b.txt", callback=progress)
-    assert (progress.size, progress.value) == (1, 1)
-    assert updates == [(1, 0), (1, 1)]
-
-    # 4) Empty list copy sets size=0 and value=0.
-    drive, _ = mock_drive()
-    updates.clear()
-    progress = Callback(
-        hooks={"record": lambda size, value: updates.append((size, value))}
-    )
-    filesystem(drive).copy([], [], callback=progress)
-    assert (progress.size, progress.value) == (0, 0)
-    assert updates == [(0, 0)]
+    filesystem(drive).copy(source, destination, callback=progress)
+    assert (progress.size, progress.value) == (expected_size, expected_size)
+    assert updates == [
+        (expected_size, value) for value in range(expected_size + 1)
+    ]
+    copies = [
+        urlsplit(uri).path
+        for uri, method, *_ in requests
+        if method == "POST" and urlsplit(uri).path.endswith("/copy")
+    ]
+    assert copies == expected_copies
 
 
 def test_copy_fallback_forwards_callback_to_mro_mixin(mock_drive):
@@ -7990,7 +7987,14 @@ def test_copy_fallback_forwards_callback_to_mro_mixin(mock_drive):
     class CombinedFileSystem(GDriveFileSystem, RecordingCopyFS):
         pass
 
-    drive, _ = mock_drive(listing(TEXT_FILE), response({"id": "copy-1"}))
+    drive, _ = mock_drive(
+        listing(TEXT_FILE),
+        response({"id": "copy-1"}),
+        listing(TEXT_FILE),
+        listing(),
+        listing(TEXT_FILE),
+        response({"id": "copy-2"}),
+    )
     fs = CombinedFileSystem(
         "root", google_auth=drive.auth, skip_instance_cache=True
     )
@@ -7998,8 +8002,34 @@ def test_copy_fallback_forwards_callback_to_mro_mixin(mock_drive):
     fs.copy([], [], callback=empty_progress)
     one_progress = Callback()
     fs.copy(["root/a.txt"], ["root/b.txt"], callback=one_progress)
-    assert seen == [empty_progress, one_progress]
+    pathlike_progress = Callback()
+    fs.copy(
+        PurePosixPath("root/a.txt"),
+        PurePosixPath("root/c.txt"),
+        callback=pathlike_progress,
+    )
+    assert seen == [empty_progress, one_progress, pathlike_progress]
+    assert (empty_progress.size, empty_progress.value) == (0, 0)
     assert (one_progress.size, one_progress.value) == (1, 1)
+    assert (pathlike_progress.size, pathlike_progress.value) == (1, 1)
+
+    class CallbackAwareCopyFS(AbstractFileSystem):
+        def copy(self, path1, path2, recursive=False, **kwargs):
+            cb = kwargs["callback"]
+            cb.set_size(len(path1))
+            for p1, p2 in cb.wrap(zip(path1, path2)):
+                self.cp_file(p1, p2, **kwargs)
+
+    class CombinedAwareFS(GDriveFileSystem, CallbackAwareCopyFS):
+        pass
+
+    drive, _ = mock_drive(listing(TEXT_FILE), response({"id": "copy-3"}))
+    aware_fs = CombinedAwareFS(
+        "root", google_auth=drive.auth, skip_instance_cache=True
+    )
+    aware_progress = Callback()
+    aware_fs.copy(["root/a.txt"], ["root/b.txt"], callback=aware_progress)
+    assert (aware_progress.size, aware_progress.value) == (1, 1)
 
 
 def test_pathlike_source_preserves_tree_and_filters_dirs_in_transfers(
@@ -8090,9 +8120,7 @@ def test_pathlike_source_preserves_tree_and_filters_dirs_in_transfers(
     )
 
     # 6) Non-recursive literal PathLike fallback behaves like str.
-    drive, requests = mock_drive(
-        listing(TEXT_FILE), listing(TEXT_FILE), DOWNLOAD
-    )
+    drive, _ = mock_drive(listing(TEXT_FILE), listing(TEXT_FILE), DOWNLOAD)
     target = tmp_path / "single"
     filesystem(drive).get(PurePosixPath("root/a.txt"), str(target))
     assert target.read_bytes() == b"data"
@@ -8120,6 +8148,8 @@ class _SlashPathLike(os.PathLike):
     [
         ("root/tree", "root/out", False, ["root/out/one.txt"]),
         (PurePosixPath("root/tree"), "root/out", False, ["root/out/one.txt"]),
+        ("gdrive://root/tree", "root/out", False, ["root/out/one.txt"]),
+        ("root//tree", "root/out", False, ["root/out/one.txt"]),
         ("root/tree", "root/out/", True, ["root/out/tree/one.txt"]),
         (
             PurePosixPath("root/tree"),
@@ -8129,6 +8159,7 @@ class _SlashPathLike(os.PathLike):
         ),
         ("root/tree/", "root/out", False, ["root/out/one.txt"]),
         ("root/tree/", "root/out/", True, ["root/out/one.txt"]),
+        ("gdrive://root/tree/", "root/out/", True, ["root/out/one.txt"]),
         (
             _SlashPathLike("root/tree/"),
             "root/out/",
@@ -8154,93 +8185,60 @@ def test_transfer_destinations_anchors_single_file_bounded_directory(
 
 
 @pytest.mark.parametrize(
-    "source",
-    ["root/tree", PurePosixPath("root/tree"), "root/tree/"],
-    ids=["str", "pathlike", "str-trailing-slash"],
-)
-def test_bounded_recursive_copy_single_file_to_new_dest_creates_dir(
-    mock_drive, source
-):
-    one = dict(TEXT_FILE, id="ONE", name="one.txt", parents=["T"])
-    drive, requests = mock_drive(
-        listing(folder("tree", "T")),
-        listing(one),
-        listing(),  # isdir("root/out")
-        listing(),  # cp_file creates missing parent "root/out"
-        response({"id": "OUT", "mimeType": FOLDER_MIME_TYPE}),
-        response({"id": "COPY"}),
-    )
-    filesystem(drive).copy(source, "root/out", recursive=True, maxdepth=1)
-    posts = [
-        (urlsplit(uri).path, json.loads(body))
-        for uri, method, body, *_ in requests
-        if method == "POST"
-    ]
-    assert [
-        (path, body["name"], body["parents"], body.get("mimeType"))
-        for path, body in posts
-    ] == [
-        ("/drive/v3/files", "out", ["root"], FOLDER_MIME_TYPE),
-        ("/drive/v3/files/ONE/copy", "one.txt", ["OUT"], None),
-    ]
-
-
-@pytest.mark.parametrize(
-    ("source", "expected_posts"),
+    ("source", "destination", "nested_dir"),
     [
-        (
-            "root/tree",
-            [
-                ("/drive/v3/files", "out", ["root"], FOLDER_MIME_TYPE),
-                ("/drive/v3/files", "tree", ["OUT"], FOLDER_MIME_TYPE),
-                ("/drive/v3/files/ONE/copy", "one.txt", ["OUT_TREE"], None),
-            ],
-        ),
-        (
-            PurePosixPath("root/tree"),
-            [
-                ("/drive/v3/files", "out", ["root"], FOLDER_MIME_TYPE),
-                ("/drive/v3/files", "tree", ["OUT"], FOLDER_MIME_TYPE),
-                ("/drive/v3/files/ONE/copy", "one.txt", ["OUT_TREE"], None),
-            ],
-        ),
-        (
-            "root/tree/",
-            [
-                ("/drive/v3/files", "out", ["root"], FOLDER_MIME_TYPE),
-                ("/drive/v3/files/ONE/copy", "one.txt", ["OUT"], None),
-            ],
-        ),
-        (
-            _SlashPathLike("root/tree/"),
-            [
-                ("/drive/v3/files", "out", ["root"], FOLDER_MIME_TYPE),
-                ("/drive/v3/files/ONE/copy", "one.txt", ["OUT"], None),
-            ],
-        ),
+        ("root/tree", "root/out", False),
+        (PurePosixPath("root/tree"), "root/out", False),
+        ("root/tree/", "root/out", False),
+        ("gdrive://root/tree", "root/out", False),
+        ("root/tree", "root/out/", True),
+        (PurePosixPath("root/tree"), "root/out/", True),
+        ("root/tree/", "root/out/", False),
+        (_SlashPathLike("root/tree/"), "root/out/", False),
     ],
-    ids=["str", "pathlike", "str-trailing", "pathlike-trailing"],
+    ids=[
+        "new-dest-str",
+        "new-dest-pathlike",
+        "new-dest-trailing-src",
+        "new-dest-protocol",
+        "dir-dest-str",
+        "dir-dest-pathlike",
+        "dir-dest-trailing-src",
+        "dir-dest-trailing-pathlike",
+    ],
 )
-def test_bounded_recursive_copy_single_file_to_trailing_slash_dest(
-    mock_drive, source, expected_posts
+def test_bounded_recursive_copy_single_file_anchors_destination(
+    mock_drive, source, destination, nested_dir
 ):
     one = dict(TEXT_FILE, id="ONE", name="one.txt", parents=["T"])
-    replies = [
-        listing(folder("tree", "T")),
-        listing(one),
-        listing(),  # makedirs "root/out"
-        response({"id": "OUT", "mimeType": FOLDER_MIME_TYPE}),
-    ]
-    if len(expected_posts) == 3:
+    replies = [listing(folder("tree", "T")), listing(one)]
+    if not destination.endswith("/"):
+        replies.append(listing())  # isdir("root/out")
+    replies.extend(
+        [
+            listing(),  # makedirs "root/out"
+            response({"id": "OUT", "mimeType": FOLDER_MIME_TYPE}),
+        ]
+    )
+    expected_posts = [("/drive/v3/files", "out", ["root"], FOLDER_MIME_TYPE)]
+    parent_id = "OUT"
+    if nested_dir:
         replies.extend(
             [
                 listing(),  # makedirs "root/out/tree"
                 response({"id": "OUT_TREE", "mimeType": FOLDER_MIME_TYPE}),
             ]
         )
+        expected_posts.append(
+            ("/drive/v3/files", "tree", ["OUT"], FOLDER_MIME_TYPE)
+        )
+        parent_id = "OUT_TREE"
     replies.append(response({"id": "COPY"}))
+    expected_posts.append(
+        ("/drive/v3/files/ONE/copy", "one.txt", [parent_id], None)
+    )
     drive, requests = mock_drive(*replies)
-    filesystem(drive).copy(source, "root/out/", recursive=True, maxdepth=1)
+    filesystem(drive).copy(source, destination, recursive=True, maxdepth=1)
     posts = [
         (urlsplit(uri).path, json.loads(body))
         for uri, method, body, *_ in requests
