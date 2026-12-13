@@ -2186,3 +2186,19 @@ def test_loading_a_credentials_file_with_invalid_bytes_raises_error(tmp_path):
         auth.LoadCredentialsFile(path)
     assert str(path) in str(error.value)
     assert isinstance(error.value.__cause__, UnicodeDecodeError)
+
+
+def test_loading_an_unreadable_credentials_file_raises_permission_error(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "credentials.json"
+    path.write_text('{"token": "cached"}')
+
+    def deny_open(*args, **kwargs):
+        raise PermissionError(errno.EACCES, "Permission denied", str(path))
+
+    monkeypatch.setattr("pydrive2._credentials.open", deny_open, raising=False)
+    auth = GoogleAuth(settings_file=None)
+    with pytest.raises(PermissionError) as error:
+        auth.LoadCredentialsFile(path)
+    assert not isinstance(error.value, InvalidCredentialsError)

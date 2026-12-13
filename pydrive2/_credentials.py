@@ -42,16 +42,18 @@ class CredentialStore:
         return "file" if isinstance(self.destination, Path) else "dictionary"
 
     def load(self) -> "StoredUserCredentials | None":
-        try:
-            if isinstance(self.destination, Path):
-                serialized = _read_file(self.destination, self.lock)
-            else:
-                dictionary, key = self.destination
-                with self.lock:
-                    serialized = dictionary.get(key)
-            if not serialized:
-                return None
+        raw: bytes | str | None
+        if isinstance(self.destination, Path):
+            raw = _read_file(self.destination, self.lock)
+        else:
+            dictionary, key = self.destination
+            with self.lock:
+                raw = dictionary.get(key)
+        if not raw:
+            return None
 
+        try:
+            serialized = raw.decode("utf-8") if isinstance(raw, bytes) else raw
             info = json.loads(serialized)
             if isinstance(info, dict) and (
                 "_class" in info or "_module" in info
@@ -235,7 +237,7 @@ def _read_file(path, lock):
     try:
         with (
             read_lock,
-            open(path, encoding="utf-8", opener=_open_no_follow) as reader,
+            open(path, "rb", opener=_open_no_follow) as reader,
         ):
             if sys.platform == "win32":
                 # Open normally to hydrate cloud or compressed files. Windows
