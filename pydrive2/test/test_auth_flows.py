@@ -18,6 +18,7 @@ from hashlib import sha256
 from http.client import HTTPConnection
 from pathlib import Path
 from threading import Barrier, Event, Lock
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import fsspec
@@ -2305,4 +2306,276 @@ def test_concurrent_authorized_http_refresh_is_serialized_under_refresh_lock(
     assert results == [(200, b"ok")] * workers
     assert max_in_flight == 1
     assert refresh_calls == 1
+    auth.close()
+
+
+@pytest.mark.parametrize(
+    (
+        "before_costs",
+        "download_costs",
+        "refresh_cost",
+        "max_allowed_time",
+        "expected_requests",
+        "expected_refreshes",
+        "expected_closed",
+        "should_timeout",
+    ),
+    [
+        pytest.param(
+            [5.0],
+            [],
+            0.0,
+            5.0,
+            0,
+            0,
+            [],
+            True,
+            id="expires-during-before-request",
+        ),
+        pytest.param(
+            [2.0],
+            [3.0],
+            0.0,
+            5.0,
+            1,
+            0,
+            [401],
+            True,
+            id="expires-during-initial-request",
+        ),
+        pytest.param(
+            [1.0],
+            [2.0],
+            2.0,
+            5.0,
+            1,
+            1,
+            [401],
+            True,
+            id="expires-during-401-refresh",
+        ),
+        pytest.param(
+            [1.0, 0.5],
+            [1.5, 1.0],
+            1.0,
+            5.0,
+            2,
+            1,
+            [401, 200],
+            True,
+            id="expires-during-retry-after-401",
+        ),
+        pytest.param(
+            [1.0, 0.5],
+            [1.5, 1.0],
+            1.0,
+            5.5,
+            2,
+            1,
+            [401],
+            False,
+            id="succeeds-within-budget-across-401-retry",
+        ),
+    ],
+)
+def test_download_session_enforces_max_allowed_time_across_steps(
+    monkeypatch,
+    before_costs,
+    download_costs,
+    refresh_cost,
+    max_allowed_time,
+    expected_requests,
+    expected_refreshes,
+    expected_closed,
+    should_timeout,
+):
+    for name in ("HTTPLIB2_CA_CERTS", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
+        monkeypatch.delenv(name, raising=False)
+    now = [1000.0]
+    monkeypatch.setattr(
+        "google.auth.transport.requests.time",
+        SimpleNamespace(time=lambda: now[0]),
+    )
+
+    auth = GoogleAuth(settings_file=None)
+    creds = Credentials(
+        "old",
+        refresh_token="refresh",
+        client_id="id",
+        client_secret="secret",
+        token_uri=TOKEN_URI,
+        expiry=datetime(2099, 1, 1),
+    )
+    orig_before_request = creds.before_request
+    remaining_before = list(before_costs)
+
+    def timed_before_request(request, method, url, headers):
+        now[0] += remaining_before.pop(0)
+        return orig_before_request(request, method, url, headers)
+
+    monkeypatch.setattr(creds, "before_request", timed_before_request)
+    auth.credentials = creds
+
+    refresh_calls = []
+    download_calls = []
+    closed_statuses = []
+    remaining_downloads = list(download_costs)
+
+    def handle_token(request):
+        refresh_calls.append(request.url)
+        now[0] += refresh_cost
+        payload = json.dumps(
+            {"access_token": "fresh", "expires_in": 3600}
+        ).encode()
+        return 200, payload
+
+    def handle_download(request):
+        download_calls.append(request.headers.get("authorization"))
+        now[0] += remaining_downloads.pop(0)
+        if request.headers.get("authorization") == "Bearer old":
+            return 401, b"unauthorized"
+        return 200, b"ok"
+
+    class _TrackingResponseAdapter(_MockRefreshAdapter):
+        def send(self, request, **kwargs):
+            resp = super().send(request, **kwargs)
+            orig_close = resp.close
+
+            def tracked_close():
+                closed_statuses.append(resp.status_code)
+                orig_close()
+
+            resp.close = tracked_close
+            return resp
+
+    auth._get_refresh_session(None).mount(
+        "https://", _MockRefreshAdapter(handle_token)
+    )
+    session = auth._download_session()
+    session.mount("https://", _TrackingResponseAdapter(handle_download))
+
+    if should_timeout:
+        with pytest.raises(requests.exceptions.Timeout):
+            session.get(
+                "https://example.test/file", max_allowed_time=max_allowed_time
+            )
+    else:
+        resp = session.get(
+            "https://example.test/file", max_allowed_time=max_allowed_time
+        )
+        assert resp.status_code == 200
+        assert resp.content == b"ok"
+
+    assert len(download_calls) == expected_requests
+    assert len(refresh_calls) == expected_refreshes
+    assert closed_statuses == expected_closed
+    auth.close()
+
+
+def test_concurrent_mixed_transport_401_refreshes_once_with_token_rotation(
+    monkeypatch,
+):
+    for name in ("HTTPLIB2_CA_CERTS", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
+        monkeypatch.delenv(name, raising=False)
+    auth = GoogleAuth(settings_file=None)
+    auth.credentials = Credentials(
+        "old",
+        refresh_token="refresh-1",
+        client_id="id",
+        client_secret="secret",
+        token_uri=TOKEN_URI,
+        expiry=datetime(2099, 1, 1),
+    )
+
+    start_barrier = Barrier(2)
+    unauthorized_barrier = Barrier(2)
+    state_lock = Lock()
+    state = {"refresh_token": "refresh-1", "in_flight": 0}
+    in_flight_peaks = []
+    refresh_exchanges = []
+
+    def exchange_token(body):
+        raw = body.decode("utf-8") if isinstance(body, bytes) else (body or "")
+        submitted = parse_qs(raw).get("refresh_token", [None])[0]
+        with state_lock:
+            state["in_flight"] += 1
+            in_flight_peaks.append(state["in_flight"])
+            refresh_exchanges.append(submitted)
+            valid = submitted == state["refresh_token"]
+            if valid:
+                state["refresh_token"] = "refresh-2"
+        time.sleep(0.05)
+        with state_lock:
+            state["in_flight"] -= 1
+        if not valid:
+            return 400, json.dumps({"error": "invalid_grant"}).encode()
+        payload = json.dumps(
+            {
+                "access_token": "fresh",
+                "refresh_token": "refresh-2",
+                "expires_in": 3600,
+            }
+        ).encode()
+        return 200, payload
+
+    def handle_token_request(request):
+        return exchange_token(request.body)
+
+    def handle_download(request):
+        auth_header = request.headers.get("authorization")
+        if auth_header == "Bearer old":
+            unauthorized_barrier.wait(timeout=5)
+            return 401, b"unauthorized"
+        assert auth_header == "Bearer fresh"
+        return 200, b"payload"
+
+    def fake_http_request(
+        self, uri, method="GET", body=None, headers=None, **kwargs
+    ):
+        if uri == TOKEN_URI:
+            status, payload = exchange_token(body)
+            return httplib2.Response({"status": str(status)}), payload
+        lowered = {k.lower(): v for k, v in (headers or {}).items()}
+        auth_header = lowered.get("authorization")
+        if auth_header == "Bearer old":
+            unauthorized_barrier.wait(timeout=5)
+            return httplib2.Response({"status": "401"}), b"unauthorized"
+        assert auth_header == "Bearer fresh"
+        return httplib2.Response({"status": "200"}), b'{"id": "meta"}'
+
+    monkeypatch.setattr(httplib2.Http, "request", fake_http_request)
+    auth._get_refresh_session(None).mount(
+        "https://", _MockRefreshAdapter(handle_token_request)
+    )
+    download_adapter = _MockRefreshAdapter(handle_download)
+
+    def run_metadata():
+        http = auth.Get_Http_Object()
+        start_barrier.wait(timeout=5)
+        resp, content = http.request(
+            "https://example.test/drive/v3/files/meta"
+        )
+        return resp.status, content
+
+    def run_download():
+        session = auth._download_session()
+        session.mount("https://", download_adapter)
+        start_barrier.wait(timeout=5)
+        resp = session.get(
+            "https://example.test/drive/v3/files/meta?alt=media"
+        )
+        return resp.status_code, resp.content
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        metadata_future = pool.submit(run_metadata)
+        download_future = pool.submit(run_download)
+        metadata_result = metadata_future.result()
+        download_result = download_future.result()
+
+    assert metadata_result == (200, b'{"id": "meta"}')
+    assert download_result == (200, b"payload")
+    assert refresh_exchanges == ["refresh-1"]
+    assert max(in_flight_peaks) == 1
+    assert auth.credentials.token == "fresh"
+    assert auth.credentials.refresh_token == "refresh-2"
     auth.close()

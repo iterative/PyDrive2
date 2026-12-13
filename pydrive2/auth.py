@@ -16,7 +16,7 @@ import requests
 from cryptography.hazmat.primitives.serialization import pkcs12
 from google.auth.crypt import RSASigner
 from google.auth.exceptions import RefreshError as GoogleRefreshError
-from google.auth.transport.requests import AuthorizedSession
+from google.auth.transport.requests import AuthorizedSession, TimeoutGuard
 from google.auth.transport.requests import Request as SessionRequest
 from google.oauth2 import credentials as user_credentials
 from google.oauth2 import service_account
@@ -176,40 +176,52 @@ class _DownloadSession(AuthorizedSession):
             )
             request_timeout = timeout
 
-        with lock:
+        remaining_time = max_allowed_time
+
+        with TimeoutGuard(remaining_time) as guard, lock:
             self.credentials.before_request(
                 auth_request, method, url, request_headers
             )
             previous_token = self.credentials.token
+        remaining_time = guard.remaining_timeout
 
-        response = requests.Session.request(
-            self,
-            method,
-            url,
-            data=data,
-            headers=request_headers,
-            timeout=request_timeout,
-            **kwargs,
-        )
+        response: requests.Response | None = None
+        try:
+            with TimeoutGuard(remaining_time) as guard:
+                response = requests.Session.request(
+                    self,
+                    method,
+                    url,
+                    data=data,
+                    headers=request_headers,
+                    timeout=request_timeout,
+                    **kwargs,
+                )
+        except requests.exceptions.Timeout:
+            if response is not None:
+                response.close()
+            raise
+        remaining_time = guard.remaining_timeout
 
         if (
             response.status_code in self._refresh_status_codes
             and attempt < self._max_refresh_attempts
         ):
             response.close()
-            with lock:
+            with TimeoutGuard(remaining_time) as guard, lock:
                 if (
                     self.credentials.token == previous_token
                     or not self.credentials.valid
                 ):
                     self.credentials.refresh(auth_request)
+            remaining_time = guard.remaining_timeout
             return self._locked_request(
                 lock,
                 method,
                 url,
                 data=data,
                 headers=headers,
-                max_allowed_time=max_allowed_time,
+                max_allowed_time=remaining_time,
                 timeout=timeout,
                 _credential_refresh_attempt=attempt + 1,
                 **kwargs,
