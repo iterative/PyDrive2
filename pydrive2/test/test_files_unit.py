@@ -9,6 +9,7 @@ from copy import copy, deepcopy
 from urllib.parse import urlsplit
 
 import pytest
+from googleapiclient.errors import HttpError
 from googleapiclient.http import HttpMockSequence
 
 from pydrive2.apiattr import ApiAttribute, ApiResource
@@ -1119,3 +1120,67 @@ def test_get_list_after_a_thousand_files_keeps_under_1600_bytes_each(
     assert len(files) == 1000
     # CPython 3.11 retains about 1,530 bytes per file here (2,118 on main).
     assert kept / len(files) < 1600
+
+
+@pytest.mark.parametrize(
+    ("params", "supports_all_drives", "include_items_from_all_drives"),
+    [
+        (None, "true", "true"),
+        ({}, "true", "true"),
+        (
+            {
+                "supportsAllDrives": None,
+                "includeItemsFromAllDrives": None,
+            },
+            "true",
+            "true",
+        ),
+        (
+            {
+                "supportsAllDrives": None,
+                "includeItemsFromAllDrives": False,
+            },
+            "true",
+            "false",
+        ),
+        ({"includeItemsFromAllDrives": False}, "true", "false"),
+        ({"supportsAllDrives": False}, "false", "true"),
+        (
+            {
+                "supportsAllDrives": False,
+                "includeItemsFromAllDrives": False,
+            },
+            "false",
+            "false",
+        ),
+    ],
+    ids=[
+        "default-none",
+        "default-empty",
+        "both-none",
+        "none-and-false",
+        "exclude-all-drives-items",
+        "no-supports-all-drives",
+        "both-false",
+    ],
+)
+def test_list_file_respects_all_drives_flags(
+    mock_drive,
+    params,
+    supports_all_drives,
+    include_items_from_all_drives,
+):
+    drive, requests = mock_drive(response({"files": []}))
+    assert drive.ListFile(params).GetList() == []
+    (listing,) = requests
+    qs = query(listing)
+    assert qs["supportsAllDrives"] == [supports_all_drives]
+    assert qs["includeItemsFromAllDrives"] == [include_items_from_all_drives]
+
+
+def test_list_file_error_preserves_http_error_cause(mock_drive):
+    drive, _ = mock_drive(error_response(403, "rateLimitExceeded"))
+    with pytest.raises(ApiRequestError) as caught:
+        drive.ListFile().GetList()
+    assert isinstance(caught.value.__cause__, HttpError)
+    assert caught.value.GetField("reason") == "rateLimitExceeded"
