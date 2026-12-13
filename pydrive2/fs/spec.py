@@ -708,6 +708,7 @@ class _ListedItems:
         # A folder's Drive ID identifies it even when display paths collide.
         self._unreachable: set[str] = set()
         self.complete = True
+        self.anchor: str | None = None
 
     def record(self, path: str, item: _ListedChild) -> None:
         if not self.complete:
@@ -1018,6 +1019,11 @@ def _download_path(destination, *, root=None):
     destination = os.path.join(parent, name)
     if root is not None:
         _check_destination_contained(root, destination, path)
+    with suppress(FileNotFoundError):
+        if not stat.S_ISDIR(os.stat(parent).st_mode):
+            raise NotADirectoryError(
+                errno.ENOTDIR, os.strerror(errno.ENOTDIR), parent
+            )
     _destination_mode(destination)
     return destination
 
@@ -2244,11 +2250,18 @@ class GDriveFileSystem(AbstractFileSystem):
                     return True
                 return self.isdir(path) if known is None else known.is_folder
 
-            paths = [p for p in paths if not trailing_sep(p) and not isdir(p)]
+            filtered = [
+                p for p in paths if not trailing_sep(p) and not isdir(p)
+            ]
+            if recursive and target in paths and target not in filtered:
+                listed.anchor = target
+            paths = filtered
         return paths, listed
 
     @staticmethod
-    def _transfer_destinations(source, sources, destination, *, dest_is_dir):
+    def _transfer_destinations(
+        source, sources, destination, *, dest_is_dir, anchor=None
+    ):
         source_is_str = isinstance(source, str)
         exists = source_is_str and (
             (has_magic(source) and len(sources) == 1)
@@ -2258,6 +2271,23 @@ class GDriveFileSystem(AbstractFileSystem):
                 and not trailing_sep(source)
             )
         )
+        if (
+            anchor is None
+            and source_is_str
+            and not has_magic(source)
+            and sources
+        ):
+            candidate = source.rstrip("/")
+            prefix = candidate + "/"
+            if candidate and all(s.startswith(prefix) for s in sources):
+                anchor = candidate
+        if anchor is not None and isinstance(destination, str):
+            return other_paths(
+                [anchor, *sources],
+                destination,
+                exists=exists,
+                flatten=not source_is_str,
+            )[1:]
         return other_paths(
             sources,
             destination,
@@ -2329,11 +2359,15 @@ class GDriveFileSystem(AbstractFileSystem):
         for src in rpaths:
             self._validate_remote_path(src)
         lpaths = self._transfer_destinations(
-            rpath, rpaths, lpath, dest_is_dir=dest_is_dir
+            rpath, rpaths, lpath, dest_is_dir=dest_is_dir, anchor=listed.anchor
         )
         if isinstance(lpath, str):
             check_contained(lpath, lpaths)
-            if dest_is_dir or lpaths != [lpath.rstrip("/")]:
+            if (
+                dest_is_dir
+                or listed.anchor is not None
+                or lpaths != [lpath.rstrip("/")]
+            ):
                 call.destination_root = os.path.realpath(lpath)
         callback.set_size(len(lpaths))
         for dst, src in callback.wrap(zip(lpaths, rpaths)):
@@ -2382,7 +2416,7 @@ class GDriveFileSystem(AbstractFileSystem):
             trailing_sep(path2) or self.isdir(path2)
         )
         paths2 = self._transfer_destinations(
-            path1, paths1, path2, dest_is_dir=dest_is_dir
+            path1, paths1, path2, dest_is_dir=dest_is_dir, anchor=listed.anchor
         )
         for p1, p2 in zip(paths1, paths2):
             try:
