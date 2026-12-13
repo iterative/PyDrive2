@@ -82,12 +82,12 @@ def service_credentials_json(filename="default.yaml"):
         if isinstance(raw_json, str) and raw_json.strip():
             return raw_json
         json_dict = service.get("client_json_dict")
-        if isinstance(json_dict, dict):
+        if isinstance(json_dict, dict) and json_dict:
             return json.dumps(json_dict)
         path = service.get("client_json_file_path")
         if isinstance(path, str) and path:
             keyfile = Path(TESTS_ROOTDIR, path)
-            if keyfile.exists():
+            if keyfile.is_file():
                 return keyfile.read_text(encoding="utf-8")
     raise RuntimeError(
         f"Set {GDRIVE_USER_CREDENTIALS_DATA} or configure a readable "
@@ -307,14 +307,16 @@ def run_in_parallel(tasks, *, max_workers, timeout):
     """
     if max_workers < 1:
         raise ValueError("max_workers must be at least 1")
-    pending: queue.Queue = queue.Queue()
+    if timeout <= 0:
+        raise ValueError("timeout must be positive")
+    pending: queue.SimpleQueue = queue.SimpleQueue()
     for index, task in enumerate(tasks):
         pending.put((index, task))
     total = pending.qsize()
     if total == 0:
         return []
 
-    done: queue.Queue = queue.Queue()
+    done: queue.SimpleQueue = queue.SimpleQueue()
     stop = threading.Event()
     results = [None] * total
 
@@ -327,42 +329,33 @@ def run_in_parallel(tasks, *, max_workers, timeout):
             try:
                 value = task()
             except Exception as exc:  # noqa: BLE001 - re-raised in caller
+                stop.set()
                 done.put((index, None, exc))
-            else:
-                done.put((index, value, None))
+                return
+            done.put((index, value, None))
 
-    worker_count = min(max_workers, total)
     threads = [
         threading.Thread(target=worker, daemon=True)
-        for _ in range(worker_count)
+        for _ in range(min(max_workers, total))
     ]
     for thread in threads:
         thread.start()
 
     deadline = time.monotonic() + timeout
-    completed = 0
     try:
-        while completed < total:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                stop.set()
-                raise TimeoutError(
-                    f"{total - completed} of {total} parallel tasks did not "
-                    f"finish within {timeout}s"
-                )
+        for completed in range(total):
             try:
-                index, value, exc = done.get(timeout=remaining)
+                index, value, exc = done.get(
+                    timeout=max(0.0, deadline - time.monotonic())
+                )
             except queue.Empty:
-                stop.set()
                 raise TimeoutError(
                     f"{total - completed} of {total} parallel tasks did not "
                     f"finish within {timeout}s"
                 ) from None
             if exc is not None:
-                stop.set()
                 raise exc
             results[index] = value
-            completed += 1
     finally:
         stop.set()
 

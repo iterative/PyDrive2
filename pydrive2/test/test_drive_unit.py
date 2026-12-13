@@ -3,7 +3,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from itertools import count
 from urllib.parse import urlsplit
@@ -413,51 +413,83 @@ def test_first_calls_from_two_threads_on_a_signed_out_auth_sign_in_once(
     assert len(sign_ins) == 1
 
 
-def test_run_in_parallel_times_out_promptly_with_a_blocked_worker():
+@contextmanager
+def _stalled_call():
     started = threading.Event()
     release = threading.Event()
     finished = threading.Event()
-    queued_ran = []
 
-    def blocked():
+    def block(*args, **kwargs):
         started.set()
         try:
             release.wait()
         finally:
             finished.set()
 
-    def queued():
-        queued_ran.append(True)
-
-    start = time.monotonic()
     try:
-        with pytest.raises(TimeoutError):
-            run_in_parallel([blocked, queued], max_workers=1, timeout=0.05)
-        elapsed = time.monotonic() - start
-        assert started.wait(timeout=2)
-        assert elapsed < 1.0
-        assert queued_ran == []
+        yield block, started
     finally:
         release.set()
-        assert finished.wait(timeout=2)
+        if started.is_set():
+            assert finished.wait(timeout=2)
 
+
+def test_run_in_parallel_times_out_promptly_with_a_blocked_worker():
+    queued_ran = []
+    with _stalled_call() as (blocked, started):
+        start = time.monotonic()
+        with pytest.raises(TimeoutError):
+            run_in_parallel(
+                [blocked, lambda: queued_ran.append(True)],
+                max_workers=1,
+                timeout=0.1,
+            )
+        assert time.monotonic() - start < 1.0
+        assert started.wait(timeout=2)
+    assert queued_ran == []
     assert run_in_parallel(
         [lambda: 1, lambda: 2], max_workers=2, timeout=2
-    ) == [
-        1,
-        2,
-    ]
+    ) == [1, 2]
+
+
+def test_run_in_parallel_propagates_task_error_and_validates_args():
+    assert run_in_parallel([], max_workers=1, timeout=1) == []
+    with pytest.raises(ValueError, match="max_workers"):
+        run_in_parallel([], max_workers=0, timeout=1)
+    with pytest.raises(ValueError, match="timeout"):
+        run_in_parallel([], max_workers=1, timeout=0)
+
+    queued_ran = []
+    with _stalled_call() as (blocked, started):
+
+        def fail():
+            assert started.wait(timeout=2)
+            raise RuntimeError("boom")
+
+        start = time.monotonic()
+        with pytest.raises(RuntimeError, match="boom"):
+            run_in_parallel(
+                [blocked, fail, lambda: queued_ran.append(True)],
+                max_workers=2,
+                timeout=10,
+            )
+        assert time.monotonic() - start < 1.0
+    assert queued_ran == []
 
 
 def test_run_in_parallel_timeout_does_not_hang_process_exit():
     code = (
         "import threading\n"
         "from pydrive2.test.test_util import run_in_parallel\n"
+        "started = threading.Event()\n"
         "never = threading.Event()\n"
+        "def block():\n"
+        "    started.set()\n"
+        "    never.wait()\n"
         "try:\n"
-        "    run_in_parallel([never.wait], max_workers=1, timeout=0.05)\n"
+        "    run_in_parallel([block], max_workers=1, timeout=0.1)\n"
         "except TimeoutError:\n"
-        "    pass\n"
+        "    assert started.wait(timeout=2)\n"
         "else:\n"
         "    raise AssertionError('Expected TimeoutError')\n"
     )
@@ -490,62 +522,38 @@ def test_parallel_uploader_and_downloader_time_out_with_blocked_worker(
         created_files.append(item)
         return item
 
-    upload_started = threading.Event()
-    upload_release = threading.Event()
-    upload_finished = threading.Event()
-
-    def stalled_upload(self, *args, **kwargs):
-        upload_started.set()
-        try:
-            upload_release.wait()
-        finally:
-            upload_finished.set()
-
-    monkeypatch.setattr(GoogleDriveFile, "Upload", stalled_upload)
-    start = time.monotonic()
     try:
-        with pytest.raises(TimeoutError):
-            _parallel_uploader(
-                upload_drive.auth,
-                make_temp_file,
-                new_file,
-                num_of_uploads=2,
-                num_of_workers=1,
-                timeout=0.05,
-            )
-        assert upload_started.wait(timeout=2)
-        assert time.monotonic() - start < 1.0
+        with _stalled_call() as (stalled_upload, started):
+            monkeypatch.setattr(GoogleDriveFile, "Upload", stalled_upload)
+            start = time.monotonic()
+            with pytest.raises(TimeoutError):
+                _parallel_uploader(
+                    upload_drive.auth,
+                    make_temp_file,
+                    new_file,
+                    num_of_uploads=2,
+                    num_of_workers=1,
+                    timeout=0.1,
+                )
+            assert time.monotonic() - start < 1.0
+            assert started.wait(timeout=2)
     finally:
-        upload_release.set()
-        assert upload_finished.wait(timeout=2)
         for item in created_files:
             item.content = None
 
     download_drive, _ = mock_drive()
-    download_started = threading.Event()
-    download_release = threading.Event()
-    download_finished = threading.Event()
-
-    def stalled_download(self, *args, **kwargs):
-        download_started.set()
-        try:
-            download_release.wait()
-        finally:
-            download_finished.set()
-
-    monkeypatch.setattr(GoogleDriveFile, "GetContentFile", stalled_download)
-    start = time.monotonic()
-    try:
+    with _stalled_call() as (stalled_download, started):
+        monkeypatch.setattr(
+            GoogleDriveFile, "GetContentFile", stalled_download
+        )
+        start = time.monotonic()
         with pytest.raises(TimeoutError):
             _parallel_downloader(
                 download_drive.auth,
                 make_temp_file,
                 ["file-1", "file-2"],
                 num_of_workers=1,
-                timeout=0.05,
+                timeout=0.1,
             )
-        assert download_started.wait(timeout=2)
         assert time.monotonic() - start < 1.0
-    finally:
-        download_release.set()
-        assert download_finished.wait(timeout=2)
+        assert started.wait(timeout=2)

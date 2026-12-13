@@ -1856,6 +1856,14 @@ def test_service_credentials_json_uses_env_or_local_settings(
         == '{"client_email": "env@example.test"}'
     )
 
+    monkeypatch.delenv(test_util.GDRIVE_USER_CREDENTIALS_DATA)
+    (tmp_path / "key_dir").mkdir()
+    (tmp_path / "default.yaml").write_text(
+        "service_config:\n  client_json_dict: {}\n  client_json_file_path: key_dir\n"
+    )
+    with pytest.raises(RuntimeError, match="service-account JSON key"):
+        test_util.service_credentials_json()
+
 
 def test_settings_file_passed_by_path_is_used(tmp_path):
     path = tmp_path / "custom.yaml"
