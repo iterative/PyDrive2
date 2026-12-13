@@ -5,6 +5,10 @@ PyDrive2 2.0 requires Python 3.11 or newer, authenticates with google-auth,
 and uses Google Drive API v3. Drive file and folder IDs remain valid.
 The optional filesystem backend requires fsspec 2026.9.0 or newer.
 
+PyDrive2 2.0 raises minimum dependency versions to ``oauthlib>=3.2.2``,
+``requests>=2.32.4``, and ``cryptography>=42.0.4``. Update any pinned
+requirements or constraints files carried over from 1.x before upgrading.
+
 PyDrive2 no longer installs ``oauth2client`` or ``pyOpenSSL`` in the core
 package, or ``appdirs``, ``funcy`` or ``tqdm`` in the ``[fsspec]`` extra.
 If your project imports any of them, add them to your own dependencies. On
@@ -148,6 +152,11 @@ call ``fs.invalidate_cache("root/data")`` before checking the old path.
 
 Other filesystem behavior changes in 2.0:
 
+- ``GDriveFileSystem.cp_file(path1, path2, **kwargs)`` renames its required
+  parameters from ``(lpath, rpath)`` in 1.x to ``(path1, path2)`` to match
+  ``fsspec.AbstractFileSystem.cp_file``. Prefer the positional form
+  ``fs.cp_file(src, dst)`` for compatibility across versions, or update
+  keyword calls to ``path1`` and ``path2``.
 - ``GDriveFileSystem.ls()`` keeps ``detail=False`` by default (returning
   path strings), unlike standard fsspec filesystems and ``gdrive-fsspec``
   which default to ``detail=True``. Calling ``ls()`` on a file path or a
@@ -291,10 +300,14 @@ handle opened by ``SetContentFile()`` and sets ``file.content = None`` (and
 also clears ``file.content`` after importing into a Google Workspace MIME
 type).
 
-:class:`~pydrive2.files.IoBuffer` no longer takes an ``encoding`` argument:
-``IoBuffer()`` buffers raw bytes starting at ``b""``, and ``read()``
-returns the chunk and resets the buffer to ``b""``. Incremental text
-decoding is handled by :class:`~pydrive2.files.MediaIoReadable`.
+``pydrive2.files.IoBuffer`` is removed from the public API (it is now an
+internal helper, ``_IoBuffer``). Read file content with the supported
+public methods on :class:`~pydrive2.files.GoogleDriveFile`:
+:meth:`~pydrive2.files.GoogleDriveFile.GetContentIOBuffer` (which returns a
+:class:`~pydrive2.files.MediaIoReadable` for chunked reads and optional
+incremental text decoding via ``encoding``),
+:meth:`~pydrive2.files.GoogleDriveFile.GetContentString`, or
+:meth:`~pydrive2.files.GoogleDriveFile.GetContentFile`.
 
 PyDrive2 2.0 cannot load ``GoogleDriveFile`` objects pickled by 1.x.
 If you cached a listing this way, rebuild it in 2.0. To reopen individual
@@ -318,6 +331,10 @@ The following public names are also removed:
 - ``pydrive2.auth.CheckAuth`` and ``pydrive2.auth.CheckServiceAuth``
 - ``GoogleAuth.SERVICE_CONFIGS_LIST``
 - ``pydrive2.files.BLOCK_SIZE``
+- ``pydrive2.files.IoBuffer`` (now internal ``_IoBuffer``; use
+  :meth:`~pydrive2.files.GoogleDriveFile.GetContentIOBuffer`,
+  :meth:`~pydrive2.files.GoogleDriveFile.GetContentString`, or
+  :meth:`~pydrive2.files.GoogleDriveFile.GetContentFile`)
 
 The ``revoke_uri`` client setting is no longer read. A settings file that
 still has it keeps working.
