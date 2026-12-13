@@ -1522,16 +1522,24 @@ class GDriveFileSystem(AbstractFileSystem):
             self._alias_ids[folder_id] = item["id"]
         return self._alias_ids[folder_id]
 
-    def _get_item_id(self, path, create=False):
+    def _get_item_id(self, path):
         _, base = self._split_mounted_path(path)
-        if create and base:
-            match = self._resolver().directory(base, create=True)
-            return _select_item_id(path, match.folders)
-        if create and self.root not in _ROOT_ALIASES:
-            # Drive accepts new files in a trashed folder.
-            self._get_root_metadata(missing_error=PermissionError)
         match, _ = self._lookup_path(base)
         return _select_item_id(path, match.ids)
+
+    def _resolve_write_parents(self, parent_base):
+        """Resolve or create parent folders for a write, with cache generation."""
+        if parent_base:
+            resolver = self._resolver()
+            return (
+                resolver.directory(parent_base, create=True).folders,
+                resolver.generation,
+            )
+        dir_generation = self._dirs.generation
+        if self.root not in _ROOT_ALIASES:
+            # Drive accepts new files in a trashed folder.
+            self._get_root_metadata(missing_error=PermissionError)
+        return [self.root], dir_generation
 
     def _lookup_item(self, path):
         item_id, mime_type, _ = self._lookup_listed_item(path)
@@ -2349,11 +2357,7 @@ class GDriveFileSystem(AbstractFileSystem):
         """Write a file, replacing one this filesystem knows at the path."""
         parent, name = self._split_file_path(rpath)
         _, parent_base = self._split_mounted_path(parent)
-        parents = (
-            self._resolver().directory(parent_base, create=True).folders
-            if parent_base
-            else [self._get_item_id(parent, create=True)]
-        )
+        parents, _ = self._resolve_write_parents(parent_base)
         parent_id = min(parents)
         if callback:
             stream = _ReadProgress(stream, callback.relative_update)
@@ -2470,11 +2474,7 @@ class GDriveFileSystem(AbstractFileSystem):
             return
         parent, name = self._split_file_path(rpath)
         _, parent_base = self._split_mounted_path(parent)
-        parents = (
-            self._resolver().directory(parent_base, create=True).folders
-            if parent_base
-            else [self._get_item_id(parent, create=True)]
-        )
+        parents, _ = self._resolve_write_parents(parent_base)
         parent_id = min(parents)
         with self._writing_to(parent_id, base):
             replaced = None
