@@ -892,6 +892,56 @@ def test_get_content_string_refetches_after_uploaded_stream_is_closed(
     assert query(download)["alt"] == ["media"]
 
 
+def test_get_content_string_does_not_refetch_closed_pending_string_edit(
+    mock_drive,
+):
+    drive, requests = mock_drive(({"status": "200"}, b"old-remote"))
+    file = drive.CreateFile({"id": "file", "mimeType": "text/plain"})
+    file.SetContentString("new")
+    pending = file.content
+    pending.close()
+    with pytest.raises(ValueError, match="closed file"):
+        file.GetContentString()
+    assert requests == []
+    assert file._content_changed is True
+    assert file.content is pending
+
+
+def test_get_content_string_preserves_pending_file_edit(mock_drive, tmp_path):
+    source = tmp_path / "pending.txt"
+    source.write_text("new-from-file", encoding="utf-8")
+    drive, requests = mock_drive(
+        response({"id": "file", "mimeType": "text/plain"})
+    )
+    file = drive.CreateFile({"id": "file", "mimeType": "text/plain"})
+    file.SetContentFile(source)
+    assert file.GetContentString() == "new-from-file"
+    assert requests == []
+    assert file._content_changed is True
+    assert file.content.tell() == 0
+    file.Upload()
+    (update,) = requests
+    assert update[1] == "PATCH"
+    assert b"new-from-file" in update[2]
+
+
+def test_get_content_string_does_not_refetch_closed_pending_file_edit(
+    mock_drive, tmp_path
+):
+    source = tmp_path / "pending.txt"
+    source.write_text("new-from-file", encoding="utf-8")
+    drive, requests = mock_drive(({"status": "200"}, b"old-remote"))
+    file = drive.CreateFile({"id": "file", "mimeType": "text/plain"})
+    file.SetContentFile(source)
+    pending = file.content
+    pending.close()
+    with pytest.raises(ValueError, match="closed file"):
+        file.GetContentString()
+    assert requests == []
+    assert file._content_changed is True
+    assert file.content is pending
+
+
 @pytest.mark.parametrize(
     ("kwargs", "initial", "uploaded", "refetched", "expected"),
     [

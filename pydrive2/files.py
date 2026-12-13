@@ -631,16 +631,24 @@ class GoogleDriveFile(ApiResource):
         :returns: File content decoded with the requested encoding.
         :raises: ApiRequestError, FileNotUploadedError, FileNotDownloadableError
         """
-        stale = not self._content_changed and (
-            self.has_bom == remove_bom or self._export_mimetype != mimetype
-        )
-        if (
+        if not self._content_changed and (
             not isinstance(self.content, io.BytesIO)
             or self.content.closed
-            or stale
+            or self.has_bom == remove_bom
+            or self._export_mimetype != mimetype
         ):
             self.FetchContent(mimetype, remove_bom)
-        return self.content.getvalue().decode(encoding)
+        if isinstance(self.content, io.BytesIO):
+            data = self.content.getvalue()
+        else:
+            pos = self.content.tell()
+            try:
+                self.content.seek(0)
+                data = self.content.read()
+            finally:
+                with contextlib.suppress(OSError, ValueError):
+                    self.content.seek(pos)
+        return data.decode(encoding)
 
     def GetContentFile(
         self,
