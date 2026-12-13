@@ -8043,15 +8043,14 @@ def test_mv_folder_into_existing_descendant_folder_raises_einval(
         listing(dict(folder("sub", "S"), parents=["D"])),
     )
     fs = filesystem(drive)
+    before = None
     if warm:
         assert fs.exists("root/dir/sub")
         before = len(requests)
-    else:
-        before = 0
     with pytest.raises(OSError) as error:
         fs.mv("root/dir", "root/dir/sub")
     assert error.value.errno == errno.EINVAL
-    if warm:
+    if before is not None:
         assert len(requests) == before
     assert all(method == "GET" for _, method, *_ in requests)
 
