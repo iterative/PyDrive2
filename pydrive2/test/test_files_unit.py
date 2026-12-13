@@ -54,6 +54,83 @@ def test_request_for_a_file_carries_its_resource_key(
     assert request[3].get("X-Goog-Drive-Resource-Keys") == header
 
 
+def test_upload_with_resource_key_sends_header_and_omits_it_from_patch_body(
+    mock_drive,
+):
+    drive, requests = mock_drive(response({"id": "file", "name": "renamed"}))
+    file = drive.CreateFile(
+        {"id": "file", "resourceKey": "key", "name": "renamed"}
+    )
+    file.Upload()
+    (update,) = requests
+    assert update[1] == "PATCH"
+    assert urlsplit(update[0]).path == "/drive/v3/files/file"
+    assert update[3].get("X-Goog-Drive-Resource-Keys") == "file/key"
+    assert json.loads(update[2]) == {"name": "renamed"}
+    assert file["resourceKey"] == "key"
+    assert file.GetChanges() == {}
+
+
+def test_create_with_resource_key_omits_it_from_post_body_and_keeps_it_for_headers(
+    mock_drive,
+):
+    drive, requests = mock_drive(
+        response({"id": "new-file", "name": "new"}),
+        response({"id": "new-file", "name": "renamed"}),
+    )
+    file = drive.CreateFile({"name": "new", "resourceKey": "dummy"})
+    file.Upload()
+    assert file["resourceKey"] == "dummy"
+    assert file.GetChanges() == {}
+
+    file["name"] = "renamed"
+    file.Upload()
+
+    create, update = requests
+    assert create[1] == "POST"
+    assert urlsplit(create[0]).path == "/drive/v3/files"
+    assert json.loads(create[2]) == {"name": "new"}
+    assert update[1] == "PATCH"
+    assert urlsplit(update[0]).path == "/drive/v3/files/new-file"
+    assert update[3].get("X-Goog-Drive-Resource-Keys") == "new-file/dummy"
+    assert json.loads(update[2]) == {"name": "renamed"}
+    assert file["resourceKey"] == "dummy"
+    assert file.GetChanges() == {}
+
+
+def test_partial_fetch_metadata_keeps_resource_key_clean_for_upload(
+    mock_drive,
+):
+    drive, requests = mock_drive(
+        response({"id": "file", "name": "original"}),
+        response({"id": "file", "name": "renamed"}),
+    )
+    file = drive.CreateFile({"id": "file", "resourceKey": "key"})
+    file.FetchMetadata(fields="id,name")
+    assert file["resourceKey"] == "key"
+    assert file.GetChanges() == {}
+
+    file["name"] = "renamed"
+    assert file.GetChanges() == {"name": "renamed"}
+    file.Upload()
+
+    fetch, update = requests
+    assert fetch[3].get("X-Goog-Drive-Resource-Keys") == "file/key"
+    assert update[1] == "PATCH"
+    assert update[3].get("X-Goog-Drive-Resource-Keys") == "file/key"
+    assert json.loads(update[2]) == {"name": "renamed"}
+
+
+def test_fetch_metadata_prefers_server_resource_key(mock_drive):
+    drive, _ = mock_drive(
+        response({"id": "file", "name": "note", "resourceKey": "server-key"})
+    )
+    file = drive.CreateFile({"id": "file", "resourceKey": "old-key"})
+    file.FetchMetadata(fields="id,name,resourceKey")
+    assert file["resourceKey"] == "server-key"
+    assert file.GetChanges() == {}
+
+
 @pytest.mark.parametrize("kind", ["folder", "shortcut"])
 def test_get_content_of_non_downloadable_file(mock_drive, kind):
     drive, requests = mock_drive(
