@@ -916,6 +916,7 @@ class GoogleDriveFile(ApiResource):
         params = dict(param or {}, supportsAllDrives=True)
         params["fields"] = params.get("fields") or DEFAULT_FILE_FIELDS
         body = self.GetChanges()
+        body.pop("resourceKey", None)
         if len(body.get("parents", [])) > 1:
             raise ValueError("A Drive v3 file can have only one parent")
         file_id = self._FileId() if self.uploaded else self.get("id")
@@ -938,7 +939,6 @@ class GoogleDriveFile(ApiResource):
                 params["fields"] = _ensure_field(params["fields"], "mimeType")
         if file_id:
             body.pop("id", None)
-            body.pop("resourceKey", None)
             if "parents" in body:
                 self._MoveParents(body.pop("parents"), params)
             request = files.update(fileId=file_id, body=body, **params)

@@ -71,6 +71,33 @@ def test_upload_with_resource_key_sends_header_and_omits_it_from_patch_body(
     assert file.GetChanges() == {}
 
 
+def test_create_with_resource_key_omits_it_from_post_body_and_keeps_it_for_headers(
+    mock_drive,
+):
+    drive, requests = mock_drive(
+        response({"id": "new-file", "name": "new"}),
+        response({"id": "new-file", "name": "renamed"}),
+    )
+    file = drive.CreateFile({"name": "new", "resourceKey": "dummy"})
+    file.Upload()
+    assert file["resourceKey"] == "dummy"
+    assert file.GetChanges() == {}
+
+    file["name"] = "renamed"
+    file.Upload()
+
+    create, update = requests
+    assert create[1] == "POST"
+    assert urlsplit(create[0]).path == "/drive/v3/files"
+    assert json.loads(create[2]) == {"name": "new"}
+    assert update[1] == "PATCH"
+    assert urlsplit(update[0]).path == "/drive/v3/files/new-file"
+    assert update[3].get("X-Goog-Drive-Resource-Keys") == "new-file/dummy"
+    assert json.loads(update[2]) == {"name": "renamed"}
+    assert file["resourceKey"] == "dummy"
+    assert file.GetChanges() == {}
+
+
 def test_partial_fetch_metadata_keeps_resource_key_clean_for_upload(
     mock_drive,
 ):
