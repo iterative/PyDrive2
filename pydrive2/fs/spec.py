@@ -78,6 +78,7 @@ _MAX_QUERY_TERMS = 50
 _CONNECTION_RETRIES = 3
 _MAX_RETRY_BACKOFF = 20
 _MAX_RETRY_AFTER = 60
+_MAX_RETRY_AFTER_JITTER = 1.0
 # One request for IDs covers this many new files and folders.
 _NEW_ID_BATCH = 100
 # Writes replace only these latest files, about 350 bytes each.
@@ -918,11 +919,18 @@ def _retry_after_seconds(exc):
 def _retry_delay(retries, exc):
     # Equal jitter in [base / 2, base] breaks lockstep retries across threads.
     base = min(0.5 * 1.618**retries, _MAX_RETRY_BACKOFF)
-    delay = random.uniform(base * 0.5, base)
+    low = base * 0.5
+    high = base
     retry_after = _retry_after_seconds(exc)
     if retry_after is not None:
-        delay = max(delay, min(retry_after, _MAX_RETRY_AFTER))
-    return delay
+        minimum = min(retry_after, _MAX_RETRY_AFTER)
+        if minimum > low:
+            low = minimum
+            spread = min(minimum * 0.25, _MAX_RETRY_AFTER_JITTER)
+            high = max(high, min(minimum + spread, _MAX_RETRY_AFTER))
+    if low >= high:
+        return low
+    return random.uniform(low, high)
 
 
 def _gdrive_retry(

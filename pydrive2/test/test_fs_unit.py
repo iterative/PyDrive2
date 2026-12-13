@@ -7902,11 +7902,16 @@ def test_retry_backoff_uses_equal_jitter_within_bounds(mock_drive, mocker):
     [(429, "rateLimitExceeded"), (503, "backendError")],
 )
 @pytest.mark.parametrize(
-    ("header", "expected"),
-    [("5", 5.0), (" 12.5 ", 12.5), ("120", 60.0)],
+    ("header", "low", "high"),
+    [
+        ("5", 5.0, 6.0),
+        (" 12.5 ", 12.5, 13.5),
+        ("59.5", 59.5, 60.0),
+        ("120", 60.0, 60.0),
+    ],
 )
 def test_retry_honors_numeric_retry_after_header(
-    mock_drive, mocker, code, reason, header, expected
+    mock_drive, mocker, code, reason, header, low, high
 ):
     sleep = mocker.patch("time.sleep")
     drive, _ = mock_drive(
@@ -7914,7 +7919,61 @@ def test_retry_honors_numeric_retry_after_header(
         listing(NOTE),
     )
     assert filesystem(drive).info("root/note")["size"] == 4
-    assert [call.args[0] for call in sleep.call_args_list] == [expected]
+    (wait,) = [call.args[0] for call in sleep.call_args_list]
+    assert low <= wait <= high
+
+
+def test_shared_retry_after_spreads_worker_waits_above_minimum(
+    mock_drive, mocker
+):
+    draws = iter([0.1, 0.5, 0.9, 0.2, 0.8])
+    mocker.patch(
+        "pydrive2.fs.spec.random.uniform",
+        side_effect=lambda low, high: low + (high - low) * next(draws),
+    )
+    sleep = mocker.patch("time.sleep")
+
+    waits = []
+    for _ in range(3):
+        sleep.reset_mock()
+        drive, _ = mock_drive(
+            _error_with_headers(
+                429, "rateLimitExceeded", **{"Retry-After": "5"}
+            ),
+            listing(NOTE),
+        )
+        assert filesystem(drive).info("root/note")["size"] == 4
+        (wait,) = [call.args[0] for call in sleep.call_args_list]
+        waits.append(wait)
+
+    assert all(5.0 <= wait <= 6.0 for wait in waits)
+    assert len(set(waits)) == 3
+    assert waits == pytest.approx([5.1, 5.5, 5.9])
+
+    near_cap_waits = []
+    for _ in range(2):
+        sleep.reset_mock()
+        drive, _ = mock_drive(
+            _error_with_headers(
+                429, "rateLimitExceeded", **{"Retry-After": "59.5"}
+            ),
+            listing(NOTE),
+        )
+        assert filesystem(drive).info("root/note")["size"] == 4
+        (wait,) = [call.args[0] for call in sleep.call_args_list]
+        near_cap_waits.append(wait)
+
+    assert all(59.5 <= wait <= 60.0 for wait in near_cap_waits)
+    assert len(set(near_cap_waits)) == 2
+    assert near_cap_waits == pytest.approx([59.6, 59.9])
+
+    sleep.reset_mock()
+    drive, _ = mock_drive(
+        _error_with_headers(429, "rateLimitExceeded", **{"Retry-After": "60"}),
+        listing(NOTE),
+    )
+    assert filesystem(drive).info("root/note")["size"] == 4
+    assert [call.args[0] for call in sleep.call_args_list] == [60.0]
 
 
 def test_retry_after_below_backoff_preserves_jittered_floor(
@@ -7937,12 +7996,16 @@ def test_retry_after_below_backoff_preserves_jittered_floor(
     [(429, "rateLimitExceeded"), (503, "backendError")],
 )
 @pytest.mark.parametrize(
-    ("delta", "expected", "naive"),
-    [(15, 15.0, False), (120, 60.0, False), (10, 10.0, True)],
+    ("delta", "low", "high", "naive"),
+    [
+        (15, 15.0, 16.0, False),
+        (120, 60.0, 60.0, False),
+        (10, 10.0, 11.0, True),
+    ],
     ids=["future-gmt", "capped-future-gmt", "future-asctime"],
 )
 def test_retry_honors_http_date_retry_after_header(
-    mock_drive, mocker, code, reason, delta, expected, naive
+    mock_drive, mocker, code, reason, delta, low, high, naive
 ):
     now = 1_700_000_000.0
     mocker.patch("pydrive2.fs.spec.time.time", return_value=now)
@@ -7958,7 +8021,8 @@ def test_retry_honors_http_date_retry_after_header(
         listing(NOTE),
     )
     assert filesystem(drive).info("root/note")["size"] == 4
-    assert [call.args[0] for call in sleep.call_args_list] == [expected]
+    (wait,) = [call.args[0] for call in sleep.call_args_list]
+    assert low <= wait <= high
 
 
 @pytest.mark.parametrize(
