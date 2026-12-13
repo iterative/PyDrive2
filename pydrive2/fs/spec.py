@@ -13,7 +13,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections import defaultdict, deque
+from collections import deque
 from contextlib import closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -1889,39 +1889,23 @@ class GDriveFileSystem(AbstractFileSystem):
         unique_start = list(dict.fromkeys(start_ids))
         if not unique_start:
             return
-        # Pending display paths by depth: depth -> {path: (folder IDs, generation)}.
-        pending: dict[int, dict[str, tuple[list[str], int | None]]] = {
-            1: {start: (unique_start, generation)}
-        }
-        ready: dict[int, dict[str, None]] = defaultdict(dict)
-        seen: set[str] = set(unique_start)
-        # Buffered child lists per folder ID: (items, complete, generation).
-        children: dict[str, tuple[list[_ListedChild], bool, int | None]] = {}
+        # Display paths -> Drive folder IDs at the current and next depths.
+        current: dict[str, list[str]] = {start: unique_start}
+        following: dict[str, list[str]] = {}
+        depth = 1
+        seen = set(unique_start)
+        # Buffered (items, complete) for listed folder IDs not yet yielded.
+        children: dict[str, tuple[list[_ListedChild], bool]] = {}
 
-        def drain_ready(depth):
-            ready_paths = ready.pop(depth, None)
-            if not ready_paths:
-                return
-            level = pending[depth]
-            for parent_path in ready_paths:
-                ids, _ = level.pop(parent_path)
+        def drain(paths):
+            for parent_path in paths:
+                ids = current.pop(parent_path)
                 siblings: list[_ListedChild] = []
                 complete = True
-                child_generation: int | None = None
-                gen_valid = True
                 for parent in ids:
-                    items, parent_complete, parent_gen = children.pop(parent)
+                    items, parent_complete = children.pop(parent)
                     siblings.extend(items)
-                    if not parent_complete:
-                        complete = False
-                    if parent_gen is None:
-                        gen_valid = False
-                    elif child_generation is None:
-                        child_generation = parent_gen
-                    elif child_generation != parent_gen:
-                        gen_valid = False
-                if not gen_valid:
-                    child_generation = None
+                    complete = complete and parent_complete
                 if download_ancestors:
                     visible = []
                     for item in siblings:
@@ -1934,121 +1918,95 @@ class GDriveFileSystem(AbstractFileSystem):
                             visible.append(item)
                     siblings = visible
                 if depth != maxdepth:
-                    next_depth = depth + 1
-                    next_level = pending.get(next_depth)
                     for item in siblings:
                         if item.is_folder and item.id not in seen:
                             seen.add(item.id)
-                            child_path = posixpath.join(parent_path, item.name)
-                            if next_level is None:
-                                next_level = pending[next_depth] = {}
-                            entry = next_level.get(child_path)
-                            if entry is None:
-                                next_level[child_path] = (
-                                    [item.id],
-                                    child_generation,
-                                )
-                                if item.id in children:
-                                    ready[next_depth][child_path] = None
-                            else:
-                                entry_ids, entry_gen = entry
-                                entry_ids.append(item.id)
-                                if entry_gen != child_generation:
-                                    next_level[child_path] = (entry_ids, None)
-                                if item.id not in children:
-                                    ready[next_depth].pop(child_path, None)
+                            following.setdefault(
+                                posixpath.join(parent_path, item.name), []
+                            ).append(item.id)
                 yield parent_path, siblings, complete
-            if not level:
-                del pending[depth]
 
-        while pending:
-            min_depth = min(pending)
-            yield from drain_ready(min_depth)
-            if min_depth not in pending:
-                continue
+        while current:
+            ready = [
+                path
+                for path, ids in current.items()
+                if all(parent in children for parent in ids)
+            ]
+            yield from drain(ready)
+            while current:
+                wave_limit = _WARM_WAVE_LIMIT
+                to_list: dict[str, None] = {}
+                touched: list[str] = []
+                warm_groups: list[tuple[int, list[str]]] = []
 
-            wave_limit = _WARM_WAVE_LIMIT
-            wave_gen: int | None = None
-            has_wave_gen = False
-            to_list: dict[str, None] = {}
-            by_depth: dict[int, list[str]] = {}
-            touched: list[tuple[int, str]] = []
-            min_depth_complete = True
-
-            for entry_depth in sorted(pending):
-                if len(to_list) >= wave_limit:
-                    break
-                for parent_path, (ids, entry_gen) in pending[
-                    entry_depth
-                ].items():
-                    unlisted = [p for p in ids if p not in children]
-                    if not unlisted:
-                        continue
-                    if not has_wave_gen:
-                        wave_gen = entry_gen
-                        has_wave_gen = True
-                    elif entry_gen != wave_gen:
-                        if entry_depth == min_depth:
-                            min_depth_complete = False
-                        continue
-                    if len(to_list) >= wave_limit:
-                        if entry_depth == min_depth:
-                            min_depth_complete = False
-                        break
-                    take = unlisted[: wave_limit - len(to_list)]
-                    if len(take) < len(unlisted) and entry_depth == min_depth:
-                        min_depth_complete = False
-                    for parent in take:
-                        to_list[parent] = None
-                    touched.append((entry_depth, parent_path))
-                    if maxdepth is None or entry_depth < maxdepth:
-                        by_depth.setdefault(entry_depth, []).extend(take)
-
-            if (
-                len(to_list) < wave_limit
-                and wave_gen is not None
-                and min_depth_complete
-            ):
-                exclude = set(children) | seen
-                for entry_depth, group_roots in by_depth.items():
-                    if len(to_list) >= wave_limit:
-                        break
-                    remaining = (
-                        None
-                        if maxdepth is None
-                        else maxdepth - entry_depth + 1
-                    )
-                    extra_limit = wave_limit - len(to_list) + len(group_roots)
-                    warm = self._dirs.warm_parents(
-                        group_roots,
-                        remaining,
-                        wave_gen,
-                        limit=extra_limit,
-                        exclude=exclude,
-                    )
-                    for folder_id in warm:
-                        if folder_id not in to_list:
-                            to_list[folder_id] = None
-                            exclude.add(folder_id)
-
-            with self._dirs.listing(wave_gen, to_list) as listing:
-                wave_items: dict[str, list[_ListedChild]] = {
-                    parent: [] for parent in to_list
-                }
-                for item in self._list_children(
-                    listing, require_parent=True, fields=fields
+                for level_depth, level in (
+                    (depth, current),
+                    (depth + 1, following),
                 ):
-                    wave_items[item.parent].append(item)
-            for parent, items in wave_items.items():
-                children[parent] = (
-                    items,
-                    listing.complete,
-                    listing.generation,
+                    if len(to_list) >= wave_limit:
+                        break
+                    roots: list[str] = []
+                    for parent_path, ids in level.items():
+                        if len(to_list) >= wave_limit:
+                            break
+                        take = [p for p in ids if p not in children][
+                            : wave_limit - len(to_list)
+                        ]
+                        if not take:
+                            continue
+                        to_list.update(dict.fromkeys(take))
+                        if level_depth == depth:
+                            touched.append(parent_path)
+                        if maxdepth is None or level_depth < maxdepth:
+                            roots.extend(take)
+                    if roots:
+                        warm_groups.append((level_depth, roots))
+
+                if (
+                    len(to_list) < wave_limit
+                    and generation is not None
+                    and warm_groups
+                ):
+                    exclude = set(children) | seen | set(download_ancestors)
+                    for root_depth, group_roots in warm_groups:
+                        if len(to_list) >= wave_limit:
+                            break
+                        remaining = (
+                            None
+                            if maxdepth is None
+                            else maxdepth - root_depth + 1
+                        )
+                        warm = self._dirs.warm_parents(
+                            group_roots,
+                            remaining,
+                            generation,
+                            limit=wave_limit - len(to_list) + len(group_roots),
+                            exclude=exclude,
+                        )
+                        for folder_id in warm:
+                            if folder_id not in to_list:
+                                to_list[folder_id] = None
+                                exclude.add(folder_id)
+
+                with self._dirs.listing(generation, to_list) as listing:
+                    wave_items: dict[str, list[_ListedChild]] = {
+                        parent: [] for parent in to_list
+                    }
+                    for item in self._list_children(
+                        listing, require_parent=True, fields=fields
+                    ):
+                        wave_items[item.parent].append(item)
+                for parent, items in wave_items.items():
+                    children[parent] = (items, listing.complete)
+                yield from drain(
+                    [
+                        path
+                        for path in touched
+                        if all(parent in children for parent in current[path])
+                    ]
                 )
-            for entry_depth, parent_path in touched:
-                ids, _ = pending[entry_depth][parent_path]
-                if all(parent in children for parent in ids):
-                    ready[entry_depth][parent_path] = None
+            current, following = following, {}
+            depth += 1
 
     def _uses_default(self, name):
         method = getattr(self, name)

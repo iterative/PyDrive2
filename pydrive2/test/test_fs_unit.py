@@ -7958,6 +7958,12 @@ def test_warm_parents_respects_limit():
         "A",
         "B",
     ]
+    assert list(
+        cache.warm_parents(["A", "A", "B", "C"], None, gen, limit=2)
+    ) == ["A", "B"]
+    assert list(
+        cache.warm_parents(["root"], None, gen, limit=4, exclude={"A"})
+    ) == ["root", "B", "C", "B1"]
     assert list(cache.warm_parents(["root"], 2, gen, limit=10)) == [
         "root",
         "A",
@@ -7971,8 +7977,7 @@ def test_warm_parents_respects_limit():
 def test_warm_find_waves_preserve_output_and_batch_count(
     mock_drive, monkeypatch, maxdepth
 ):
-    # Tree: root -> A, B, C; A -> A1, A2; B -> B1, B2; C -> C1, C2 (10 folders)
-    # plus duplicate folder name "dup" under A (D1, D2) when maxdepth is None.
+    # Tree: root -> A, B, C; A -> A1, A2; B -> B1, B2; C -> C1, C2 (10 folders).
     tree = {
         "root": [
             folder("a", "A"),
@@ -8060,9 +8065,9 @@ def test_warm_find_wave_mutation_localizes_invalidation(
     fs = filesystem(drive)
 
     # Warm root -> A, B and A -> A1, A2; B -> B1, B2 (7 folders total).
-    # Wave 1 (limit 3): {root, A, B}
-    # Wave 2 (limit 3): {A1, A2, B1}
-    # Wave 3 (limit 3): {B2}
+    # Wave 1 (limit 3) lists {root, A, B} and discovers A_NEW under A;
+    # Wave 2 (limit 3) lists {A1, A2, A_NEW} (invalidated by file_added on A1);
+    # Wave 3 (limit 3) still publishes B2 -> B2_NEW cleanly.
     _publish_folders(fs._dirs, "root", [("a", "A"), ("b", "B")])
     _publish_folders(fs._dirs, "A", [("a1", "A1"), ("a2", "A2")])
     _publish_folders(fs._dirs, "B", [("b1", "B1"), ("b2", "B2")])
@@ -8245,3 +8250,109 @@ def test_directory_cache_eviction_batches_duplicate_siblings(monkeypatch):
     _assert_cache_invariants(cascading)
     assert set(cascading.parents) == {"K1", "K2", "K3"}
     assert cascading.incomplete == set()
+
+
+def test_warm_find_waves_merge_duplicate_folders_across_wave_boundary(
+    mock_drive, monkeypatch
+):
+    monkeypatch.setattr("pydrive2.fs.spec._WARM_WAVE_LIMIT", 2)
+    tree = {
+        "root": [
+            folder("dup", "D1"),
+            folder("dup", "D2"),
+            folder("dup", "D3"),
+        ],
+        "D1": [
+            dict(TEXT_FILE, id="F_Z", name="same.txt", size="99"),
+            folder("sub", "S1"),
+        ],
+        "D2": [dict(TEXT_FILE, id="F_M", name="same.txt", size="50")],
+        "D3": [
+            dict(TEXT_FILE, id="F_A", name="same.txt", size="10"),
+            dict(TEXT_FILE, id="F_D3", name="only_d3.txt", size="3"),
+        ],
+        "S1": [dict(TEXT_FILE, id="F_S1", name="deep.txt", size="7")],
+    }
+    drive, _ = mock_drive()
+    fs = filesystem(drive)
+    listing_sizes = []
+    orig_listing = fs._dirs.listing
+
+    def track_listing(generation, parents, *, name=None):
+        listing_sizes.append(len(parents))
+        return orig_listing(generation, parents, name=name)
+
+    def fake_query(parents, names=(), *, fields=None, trashed=False):
+        for parent in parents:
+            for item in tree.get(parent, ()):
+                yield dict(item, parents=[parent])
+
+    monkeypatch.setattr(fs._dirs, "listing", track_listing)
+    monkeypatch.setattr(fs, "_query_children", fake_query)
+
+    found = fs.find("root", withdirs=True, detail=True)
+    assert all(size <= 2 for size in listing_sizes)
+    assert found["root/dup/same.txt"]["size"] == 10
+    assert found["root/dup/only_d3.txt"]["size"] == 3
+    assert found["root/dup/sub/deep.txt"]["size"] == 7
+
+
+def test_directory_cache_eviction_invalidates_pending_read_older_than_evicted_move():
+    cache = DirectoryCache("root", file_limit=100, folder_limit=3)
+    _publish_folders(cache, "root", [("a", "A"), ("b", "B"), ("c", "C")])
+    gen = cache.generation
+
+    # Start three overlapping listings: C (oldest), root (middle), B (newest).
+    cm_c = cache.listing(gen, ["C"])
+    list_c = cm_c.__enter__()
+    cm_root = cache.listing(gen, ["root"])
+    list_root = cm_root.__enter__()
+    cm_b = cache.listing(gen, ["B"])
+    list_b = cm_b.__enter__()
+
+    # Newest listing observes A moved from root into B and publishes first.
+    list_b.observe([_ListedChild.from_drive("B", folder("a", "A"))])
+    cm_b.__exit__(None, None, None)
+    assert cache.parents["A"].parent == "B"
+
+    # Oldest listing (on unrelated C) publishes C1, evicting A (which holds
+    # the newer move revision). The middle listing on root must not then
+    # resurrect stale A under root.
+    list_c.observe([_ListedChild.from_drive("C", folder("c1", "C1"))])
+    cm_c.__exit__(None, None, None)
+    assert "A" not in cache.parents
+
+    list_root.observe(
+        [
+            _ListedChild.from_drive("root", folder("a", "A")),
+            _ListedChild.from_drive("root", folder("b", "B")),
+            _ListedChild.from_drive("root", folder("c", "C")),
+        ]
+    )
+    cm_root.__exit__(None, None, None)
+
+    assert "A" not in cache.parents
+    _assert_cache_invariants(cache)
+
+
+def test_directory_cache_eviction_discards_orphaned_empty_siblings():
+    cache = DirectoryCache("root", file_limit=100, folder_limit=4)
+    _publish_folders(cache, "root", [("d", "D1"), ("d", "D2")])
+    _publish_folders(cache, "D2", [("keep", "KEEP")])
+
+    for i in range(20):
+        # Keep D2/keep hot so D1's older children are evicted instead of D2.
+        assert cache.lookup(
+            ["D2"], "keep", cache.generation, folders_only=True
+        ) == ["KEEP"]
+        name = f"n{i}"
+        with cache.listing(
+            cache.generation, ["D1", "D2"], name=name
+        ) as listed:
+            listed.observe(
+                [_ListedChild.from_drive("D1", folder(name, f"N{i}"))]
+            )
+
+    _assert_cache_invariants(cache)
+    assert len(cache.parents) == 4
+    assert set(cache.children["D2"]) == {"keep", "n19"}

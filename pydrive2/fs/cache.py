@@ -2,7 +2,7 @@
 
 from collections import OrderedDict, defaultdict
 from contextlib import contextmanager
-from itertools import count, islice
+from itertools import count
 from threading import RLock
 from typing import NamedTuple
 
@@ -118,11 +118,33 @@ class DirectoryCache:
                 if front:
                     self._leaves.move_to_end(parent, last=False)
 
-    def _evict_excess(self) -> bool:
+    def _sibling_parents(self, parent: str) -> tuple[str, ...]:
+        parts: list[str] = []
+        current = parent
+        while current != self.root:
+            loc = self.parents.get(current)
+            if loc is None:
+                return ()
+            parts.append(loc.name)
+            current = loc.parent
+        return self._known_folder_parts(reversed(parts)) if parts else ()
+
+    def _discard_empty_for(self, parents, name):
+        """An empty sibling is useful only while another parent has this folder."""
+        if len(parents) > 1 and not any(
+            self.children.get(parent, {}).get(name) for parent in parents
+        ):
+            for parent in parents:
+                self._remove_name(parent, name)
+
+    def _evict_excess(self) -> int | None:
         evicted: defaultdict[tuple[str, str], set[str]] = defaultdict(set)
+        max_rev: int | None = None
         while len(self.parents) > self.folder_limit and self._leaves:
             folder_id, _ = self._leaves.popitem(last=False)
             old = self.parents.pop(folder_id)
+            if max_rev is None or old.revision > max_rev:
+                max_rev = old.revision
             evicted[old.parent, old.name].add(folder_id)
             self._adjust_child_count(old.parent, -1, front=True)
             self._listed_parents.pop(old.parent, None)
@@ -133,7 +155,8 @@ class DirectoryCache:
                 self.incomplete.discard((folder_id, name))
                 self.file_collisions.discard((folder_id, name))
         if not evicted:
-            return False
+            return None
+        emptied: list[tuple[str, str]] = []
         for (parent, name), leaving in evicted.items():
             names = self.children.get(parent)
             if not names or name not in names:
@@ -141,7 +164,18 @@ class DirectoryCache:
             self._unlink(parent, name, leaving, adjust_count=False)
             if self.children.get(parent, {}).get(name):
                 self.incomplete.add((parent, name))
-        return True
+            elif parent in self.parents:
+                emptied.append((parent, name))
+        if emptied:
+            sibling_cache: dict[str, tuple[str, ...]] = {}
+            for parent, name in emptied:
+                siblings = sibling_cache.get(parent)
+                if siblings is None:
+                    siblings = sibling_cache[parent] = self._sibling_parents(
+                        parent
+                    )
+                self._discard_empty_for(siblings, name)
+        return max_rev
 
     def _folders(self, parents, name, *, folders_only):
         result: list[str] = []
@@ -201,12 +235,13 @@ class DirectoryCache:
         with self.lock:
             if limit is not None and limit <= 0:
                 return {}
-            parents = dict.fromkeys(
-                islice(roots, limit) if limit is not None else roots
-            )
-            if generation != self.generation or (
-                limit is not None and len(parents) >= limit
-            ):
+            parents: dict[str, None] = {}
+            for root in roots:
+                if root not in parents:
+                    parents[root] = None
+                    if limit is not None and len(parents) >= limit:
+                        return parents
+            if generation != self.generation:
                 return parents
             frontier = list(parents)
             depth = 1
@@ -267,9 +302,9 @@ class DirectoryCache:
                 self.file_collisions.discard((parent, name))
                 pending.extend(ids)
 
-    def _known_folder_ids(self, path, *, verified=False) -> tuple[str, ...]:
+    def _known_folder_parts(self, parts, *, verified=False) -> tuple[str, ...]:
         ids: tuple[str, ...] = (self.root,)
-        for part in path.split("/") if path else ():
+        for part in parts:
             if len(ids) == 1:
                 if verified and (ids[0], part) in self.incomplete:
                     return ()
@@ -284,6 +319,11 @@ class DirectoryCache:
             if not ids:
                 break
         return ids
+
+    def _known_folder_ids(self, path, *, verified=False) -> tuple[str, ...]:
+        return self._known_folder_parts(
+            path.split("/") if path else (), verified=verified
+        )
 
     def has_directory(self, path, mount, *, folders_only=True):
         # One known folder suffices for exists and makedirs. Operations that
@@ -316,10 +356,7 @@ class DirectoryCache:
                         folder_revisions.update(
                             self.parents[i].revision for i in ids
                         )
-                if (
-                    bool(folder_revisions)
-                    and missing_revisions <= folder_revisions
-                ):
+                if folder_revisions and missing_revisions <= folder_revisions:
                     self._touch(found_ids)
                     return True
                 return False
@@ -395,13 +432,8 @@ class DirectoryCache:
             self._recheck_name(parent, name)
 
     def _discard_empty_siblings(self, path):
-        """An empty sibling is useful only while another parent has this folder."""
         parents, name = self._parents_of_path(path)
-        if len(parents) > 1 and not any(
-            self.children.get(parent, {}).get(name) for parent in parents
-        ):
-            for parent in parents:
-                self._remove_name(parent, name)
+        self._discard_empty_for(parents, name)
 
     def moved(
         self,
@@ -541,14 +573,25 @@ class DirectoryCache:
                 else:
                     self.file_collisions.discard(edge)
         self._drop_subtrees(retired)
-        evicted = self._evict_excess()
+        evicted_rev = self._evict_excess()
         # Retired or evicted IDs have no reverse entry left to check against an
-        # older result. Only reads started before this observation need that barrier.
-        for older in self._pending:
-            if older is listing:
-                break
-            if retired or evicted or older.overlaps(listing.folders, name):
-                older.generation = None
+        # older result. Any pending read older than an evicted entry or before
+        # this observation (when retiring/overlapping) needs that barrier.
+        barrier = (
+            max(evicted_rev, listing.revision)
+            if evicted_rev is not None
+            else None
+        )
+        for pending in self._pending:
+            if pending is listing:
+                if barrier is None:
+                    break
+                continue
+            if (barrier is not None and pending.revision < barrier) or (
+                pending.revision < listing.revision
+                and (retired or pending.overlaps(listing.folders, name))
+            ):
+                pending.generation = None
 
     def _rooted_moves(self, moves):
         """Check proposed parent changes together, following each link once."""
