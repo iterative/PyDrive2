@@ -326,7 +326,7 @@ def run_in_parallel(tasks, *, max_workers, timeout):
                 return
             try:
                 value = task()
-            except BaseException as exc:  # noqa: BLE001 - re-raised in caller
+            except Exception as exc:  # noqa: BLE001 - re-raised in caller
                 done.put((index, None, exc))
             else:
                 done.put((index, value, None))
