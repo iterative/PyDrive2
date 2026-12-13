@@ -22,6 +22,7 @@ from glob import has_magic
 from http.client import HTTPException, IncompleteRead
 from itertools import count, islice, pairwise
 from operator import attrgetter
+from typing import Any
 from weakref import WeakValueDictionary
 
 from fsspec.callbacks import DEFAULT_CALLBACK
@@ -659,6 +660,7 @@ class _ListedItems:
         # A folder's Drive ID identifies it even when display paths collide.
         self._unreachable: set[str] = set()
         self.complete = True
+        self.anchor: str | None = None
 
     def record(self, path: str, item: _ListedChild) -> None:
         if not self.complete:
@@ -690,12 +692,49 @@ class _ListedItems:
         return self.ids.get(path)
 
 
+_ABSTRACT_COPY = AbstractFileSystem.copy
+
+
+@dataclass(slots=True)
+class _FallbackCopyProgress:
+    fs: "GDriveFileSystem"
+    callback: Any
+    initial_size: Any
+    initial_value: Any
+    counted: list[str] = field(default_factory=list)
+    delegated_handled: bool = False
+
+    def before_copy(self, source: str, received_callback: Any) -> None:
+        if received_callback is not self.callback or self.delegated_handled:
+            return
+        if not self.counted and (
+            self.callback.size != self.initial_size
+            or self.callback.value != self.initial_value
+        ):
+            self.delegated_handled = True
+            return
+        self.counted.append(source)
+        self.callback.relative_update(1)
+
+    def finish(self) -> None:
+        if (
+            self.counted
+            and not self.delegated_handled
+            and self.callback.size == self.initial_size
+            and self.initial_size is None
+        ):
+            self.callback.set_size(len(self.counted))
+
+
 _TRANSFER_LISTING: ContextVar[
     tuple["GDriveFileSystem", _ListedItems] | None
 ] = ContextVar("_transfer_listing", default=None)
 _TRANSFER_ITEM: ContextVar[
     tuple["GDriveFileSystem", str, _ListedChild] | None
 ] = ContextVar("_transfer_item", default=None)
+_FALLBACK_COPY_PROGRESS: ContextVar[_FallbackCopyProgress | None] = ContextVar(
+    "_fallback_copy_progress", default=None
+)
 
 
 def _check_replaceable(path, mime_type):
@@ -2191,20 +2230,39 @@ class GDriveFileSystem(AbstractFileSystem):
                     return True
                 return self.isdir(path) if known is None else known.is_folder
 
-            paths = [p for p in paths if not trailing_sep(p) and not isdir(p)]
+            filtered = [
+                p for p in paths if not trailing_sep(p) and not isdir(p)
+            ]
+            if recursive and target in paths and target not in filtered:
+                listed.anchor = target
+            paths = filtered
         return paths, listed
 
     @staticmethod
-    def _transfer_destinations(source, sources, destination, *, dest_is_dir):
+    def _transfer_destinations(
+        source, sources, destination, *, dest_is_dir, anchor=None
+    ):
         raw = os.fspath(source) if isinstance(source, os.PathLike) else source
         if isinstance(raw, str):
             exists = (has_magic(raw) and len(sources) == 1) or (
                 not has_magic(raw) and dest_is_dir and not trailing_sep(raw)
             )
             flatten = False
+            if anchor is None and not has_magic(raw) and sources:
+                candidate = raw.rstrip("/")
+                prefix = candidate + "/"
+                if candidate and all(s.startswith(prefix) for s in sources):
+                    anchor = candidate
         else:
             exists = False
             flatten = True
+        if anchor is not None and isinstance(destination, str):
+            return other_paths(
+                [anchor, *sources],
+                destination,
+                exists=exists,
+                flatten=flatten,
+            )[1:]
         return other_paths(
             sources,
             destination,
@@ -2264,7 +2322,7 @@ class GDriveFileSystem(AbstractFileSystem):
             trailing_sep(lpath) or LocalFileSystem().isdir(lpath)
         )
         lpaths = self._transfer_destinations(
-            rpath, rpaths, lpath, dest_is_dir=dest_is_dir
+            rpath, rpaths, lpath, dest_is_dir=dest_is_dir, anchor=listed.anchor
         )
         if isinstance(lpath, str):
             check_contained(lpath, lpaths)
@@ -2303,7 +2361,36 @@ class GDriveFileSystem(AbstractFileSystem):
             path1, recursive, maxdepth, download=False, **kwargs
         )
         if plan is None:
-            return super().copy(
+            if getattr(super().copy, "__func__", None) is not _ABSTRACT_COPY:
+                if callback is DEFAULT_CALLBACK:
+                    return super().copy(
+                        path1,
+                        path2,
+                        recursive=recursive,
+                        maxdepth=maxdepth,
+                        on_error=on_error,
+                        callback=callback,
+                        **kwargs,
+                    )
+                progress = _FallbackCopyProgress(
+                    self, callback, callback.size, callback.value
+                )
+                token = _FALLBACK_COPY_PROGRESS.set(progress)
+                try:
+                    result = super().copy(
+                        path1,
+                        path2,
+                        recursive=recursive,
+                        maxdepth=maxdepth,
+                        on_error=on_error,
+                        callback=callback,
+                        **kwargs,
+                    )
+                    progress.finish()
+                    return result
+                finally:
+                    _FALLBACK_COPY_PROGRESS.reset(token)
+            return self._copy_fallback(
                 path1,
                 path2,
                 recursive=recursive,
@@ -2323,7 +2410,7 @@ class GDriveFileSystem(AbstractFileSystem):
             trailing_sep(path2) or self.isdir(path2)
         )
         paths2 = self._transfer_destinations(
-            path1, paths1, path2, dest_is_dir=dest_is_dir
+            path1, paths1, path2, dest_is_dir=dest_is_dir, anchor=listed.anchor
         )
         callback.set_size(len(paths2))
         for p1, p2 in callback.wrap(zip(paths1, paths2, strict=True)):
@@ -2334,6 +2421,50 @@ class GDriveFileSystem(AbstractFileSystem):
                 if on_error == "raise":
                     raise
         return None
+
+    def _copy_fallback(
+        self,
+        path1,
+        path2,
+        *,
+        recursive,
+        maxdepth,
+        on_error,
+        callback,
+        **kwargs,
+    ):
+        if on_error is None:
+            on_error = "ignore" if recursive else "raise"
+        if isinstance(path1, list) and isinstance(path2, list):
+            paths1 = path1
+            paths2 = path2
+        else:
+            if isinstance(path2, os.PathLike):
+                path2 = os.fspath(path2)
+            source_is_str = isinstance(path1, str)
+            paths1 = self.expand_path(
+                path1, recursive=recursive, maxdepth=maxdepth, **kwargs
+            )
+            if source_is_str and (not recursive or maxdepth is not None):
+                paths1 = [
+                    p for p in paths1 if not (trailing_sep(p) or self.isdir(p))
+                ]
+                if not paths1:
+                    return
+            dest_is_dir = isinstance(path2, str) and (
+                trailing_sep(path2) or self.isdir(path2)
+            )
+            paths2 = self._transfer_destinations(
+                path1, paths1, path2, dest_is_dir=dest_is_dir
+            )
+        pairs = list(zip(paths1, paths2))
+        callback.set_size(len(pairs))
+        for p1, p2 in callback.wrap(pairs):
+            try:
+                self.cp_file(p1, p2, **kwargs)
+            except FileNotFoundError:
+                if on_error == "raise":
+                    raise
 
     def _write_target(self, parents, candidates, parent_base, name):
         known_files = self._dirs.known_files
@@ -2477,6 +2608,9 @@ class GDriveFileSystem(AbstractFileSystem):
 
     def cp_file(self, lpath, rpath, **kwargs):
         """Copy a file on Drive, replacing a file this filesystem knows there."""
+        progress = _FALLBACK_COPY_PROGRESS.get()
+        if progress is not None and progress.fs is self:
+            progress.before_copy(lpath, kwargs.get("callback"))
         _, base = self._split_mounted_path(rpath)
         source_id, mime_type = self._lookup_item(lpath)
         if mime_type == FOLDER_MIME_TYPE:
