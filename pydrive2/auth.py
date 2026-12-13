@@ -93,22 +93,21 @@ def _refresh_failure(exc):
     return f"Access token refresh failed: ({code}) {description}"
 
 
-def _sanitized_refresh_cause(exc):
-    """Build a GoogleRefreshError without raw token response payloads."""
-    return GoogleRefreshError(
-        _refresh_failure(exc),
-        retryable=bool(getattr(exc, "retryable", False)),
-    )
-
-
-def _service_account_key_error(source, exc):
-    """Describe a service-account key error without quoting key material."""
-    if isinstance(exc, json.JSONDecodeError):
-        return InvalidConfigError(
-            f"Invalid service account key {source}: "
-            f"{exc.msg}: line {exc.lineno} column {exc.colno}"
+def _call_refresh(call, *args, **kwargs):
+    """Run a refreshable call, scrubbing raw token payloads from RefreshError."""
+    try:
+        return call(*args, **kwargs)
+    except GoogleRefreshError as exc:
+        cause = GoogleRefreshError(
+            _refresh_failure(exc),
+            retryable=bool(getattr(exc, "retryable", False)),
         )
-    return InvalidConfigError(f"Invalid service account key {source}")
+    raise RefreshError(str(cause)) from cause
+
+
+def _json_error(exc):
+    """Describe a JSONDecodeError without attaching its raw document."""
+    return f"{exc.msg}: line {exc.lineno} column {exc.colno}"
 
 
 class _DownloadSession(AuthorizedSession):
@@ -135,11 +134,7 @@ class _DownloadSession(AuthorizedSession):
         super().close()
 
     def request(self, *args, **kwargs):
-        try:
-            return super().request(*args, **kwargs)
-        except GoogleRefreshError as exc:
-            cause = _sanitized_refresh_cause(exc)
-        raise RefreshError(str(cause)) from cause
+        return _call_refresh(super().request, *args, **kwargs)
 
 
 class _AuthorizedHttp(AuthorizedHttp):
@@ -148,11 +143,7 @@ class _AuthorizedHttp(AuthorizedHttp):
     def request(self, *args, **kwargs):
         # google-auth refreshes the token inside a request when it expires
         # or when Drive answers 401.
-        try:
-            return super().request(*args, **kwargs)
-        except GoogleRefreshError as exc:
-            cause = _sanitized_refresh_cause(exc)
-        raise RefreshError(str(cause)) from cause
+        return _call_refresh(super().request, *args, **kwargs)
 
 
 _auth_creation_lock = threading.Lock()
@@ -402,12 +393,12 @@ class GoogleAuth(ApiAttributeMixin):
                     raise
                 continue
             except WSGITimeoutError:
-                raise AuthenticationError(
+                oauth_error: AuthError = AuthenticationError(
                     f"No sign-in response reached {self.flow.redirect_uri}. "
                     "Check that the browser can open that address."
-                ) from None
+                )
             except AccessDeniedError:
-                oauth_error: AuthError = AuthenticationRejected(
+                oauth_error = AuthenticationRejected(
                     "User rejected authentication"
                 )
             except (OAuth2Error, Warning):
@@ -476,7 +467,10 @@ class GoogleAuth(ApiAttributeMixin):
                         )
                     )
                 except (TypeError, ValueError) as exc:
-                    key_error = _service_account_key_error(source, exc)
+                    message = f"Invalid service account key {source}"
+                    if isinstance(exc, json.JSONDecodeError):
+                        message = f"{message}: {_json_error(exc)}"
+                    key_error = InvalidConfigError(message)
                 if key_error is not None:
                     raise key_error from None
         self._refresh_if_expired()
@@ -690,16 +684,23 @@ class GoogleAuth(ApiAttributeMixin):
                 "token_uri": info["token_uri"],
                 "redirect_uri": redirect_uris[0],
             }
-        except (OSError, KeyError, IndexError, TypeError, ValueError) as exc:
-            if isinstance(exc, OSError):
-                reason = exc.strerror or str(exc)
-            elif isinstance(exc, KeyError):
-                reason = f"missing {exc}"
-            else:
-                reason = str(exc)
+        except OSError as exc:
+            reason = exc.strerror or str(exc)
             raise InvalidConfigError(
                 f"Invalid client secrets file {client_config_file}: {reason}"
             ) from exc
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            if isinstance(exc, KeyError):
+                reason = f"missing {exc}"
+            elif isinstance(exc, json.JSONDecodeError):
+                reason = _json_error(exc)
+            elif isinstance(exc, UnicodeDecodeError):
+                reason = "invalid UTF-8"
+            else:
+                reason = str(exc)
+        raise InvalidConfigError(
+            f"Invalid client secrets file {client_config_file}: {reason}"
+        ) from None
 
     def LoadServiceConfigSettings(self):
         """Loads client configuration from settings.
@@ -828,13 +829,7 @@ class GoogleAuth(ApiAttributeMixin):
                 if isinstance(self.http, AuthorizedHttp)
                 else self.http
             )
-            refresh_cause = None
-            try:
-                self.credentials.refresh(Request(http))
-            except GoogleRefreshError as exc:
-                refresh_cause = _sanitized_refresh_cause(exc)
-            if refresh_cause is not None:
-                raise RefreshError(str(refresh_cause)) from refresh_cause
+            _call_refresh(self.credentials.refresh, Request(http))
             if (
                 user
                 and self.settings.get("save_credentials")
@@ -875,10 +870,10 @@ class GoogleAuth(ApiAttributeMixin):
             self.GetFlow()
         try:
             self.flow.fetch_token(code=code)
-            self._use_flow_credentials(self.flow.credentials)
         except (OAuth2Error, Warning):
             pass
         else:
+            self._use_flow_credentials(self.flow.credentials)
             return
         raise AuthenticationError("OAuth2 code exchange failed") from None
 

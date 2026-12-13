@@ -42,16 +42,16 @@ class CredentialStore:
         return "file" if isinstance(self.destination, Path) else "dictionary"
 
     def load(self) -> "StoredUserCredentials | None":
-        if isinstance(self.destination, Path):
-            serialized = _read_file(self.destination, self.lock)
-        else:
-            dictionary, key = self.destination
-            with self.lock:
-                serialized = dictionary.get(key)
-        if not serialized:
-            return None
-
         try:
+            if isinstance(self.destination, Path):
+                serialized = _read_file(self.destination, self.lock)
+            else:
+                dictionary, key = self.destination
+                with self.lock:
+                    serialized = dictionary.get(key)
+            if not serialized:
+                return None
+
             info = json.loads(serialized)
             if isinstance(info, dict) and (
                 "_class" in info or "_module" in info
@@ -79,18 +79,20 @@ class CredentialStore:
                 "_pydrive2_session"
             ) or _token_identity(credentials)
         except (AttributeError, TypeError, ValueError) as exc:
-            if isinstance(self.destination, Path):
-                where = f"in {self.destination}"
-                advice = "Use a new credential file and sign in again."
-            else:
-                where = f"under save_credentials_key {self.destination[1]!r}"
-                advice = "Choose a new save_credentials_key and sign in again."
-            reason = str(exc).rstrip(".")
-            raise InvalidCredentialsError(
-                f"Cannot use the user credentials {where}: {reason}. {advice}"
-            ) from exc
-        credentials.store = self
-        return credentials
+            reason = _credential_error_reason(exc)
+        else:
+            credentials.store = self
+            return credentials
+
+        if isinstance(self.destination, Path):
+            where = f"in {self.destination}"
+            advice = "Use a new credential file and sign in again."
+        else:
+            where = f"under save_credentials_key {self.destination[1]!r}"
+            advice = "Choose a new save_credentials_key and sign in again."
+        raise InvalidCredentialsError(
+            f"Cannot use the user credentials {where}: {reason}. {advice}"
+        ) from ValueError(reason)
 
     def save(self, credentials: Credentials):
         if credentials.refresh_token:
@@ -116,6 +118,23 @@ class CredentialStore:
             else:
                 dictionary, key = self.destination
                 dictionary[key] = serialized
+
+
+def _credential_error_reason(exc):
+    if isinstance(exc, json.JSONDecodeError):
+        return f"{exc.msg}: line {exc.lineno} column {exc.colno}"
+    if isinstance(exc, UnicodeDecodeError):
+        return "invalid UTF-8"
+    if isinstance(exc, ValueError):
+        text = str(exc).rstrip(".")
+        if text.startswith(
+            (
+                "they ",
+                "Authorized user info was not in the expected format",
+            )
+        ):
+            return text
+    return "invalid credential data"
 
 
 def _token_identity(credentials):

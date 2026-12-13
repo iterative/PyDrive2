@@ -231,6 +231,65 @@ def test_refresh_retries_failed_cache_write(tmp_path, mocker, token_endpoint):
     assert json.loads(path.read_text())["token"] == "fresh"
 
 
+def _assert_error_chain_clean(err, *secrets):
+    shown = "".join(traceback.format_exception(err))
+    for secret in secrets:
+        assert secret not in shown
+    seen = set()
+    pending = [err]
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        for secret in secrets:
+            assert secret not in str(current)
+            assert secret not in repr(current)
+            assert secret not in repr(current.args)
+            assert secret not in repr(vars(current))
+        pending.extend((current.__cause__, current.__context__))
+
+
+def _assert_detached_error(err, *secrets, message=None):
+    if message is not None:
+        assert str(err) == message
+        assert err.args == (message,)
+    assert err.__cause__ is None
+    assert err.__context__ is None
+    assert err.__suppress_context__ is True
+    assert vars(err) == {}
+    _assert_error_chain_clean(err, *secrets)
+
+
+def _assert_scrubbed_refresh_error(
+    err, *secrets, message=None, retryable=None
+):
+    if message is not None:
+        assert str(err) == message
+    assert isinstance(err.__cause__, GoogleRefreshError)
+    if retryable is not None:
+        assert err.__cause__.retryable is retryable
+    assert err.__context__ is None
+    _assert_error_chain_clean(err, *secrets)
+
+
+def _scope_change_warning():
+    warning = Warning(
+        'Scope has changed from "https://www.googleapis.com/auth/drive" '
+        'to "https://www.googleapis.com/auth/drive.readonly" '
+        "(secret-warning-value)."
+    )
+    warning.token = {
+        "access_token": "secret-access-token",
+        "refresh_token": "secret-refresh-token",
+        "id_token": "secret-id-token",
+        "scope": "https://www.googleapis.com/auth/drive.readonly",
+    }
+    warning.old_scope = ["https://www.googleapis.com/auth/drive"]
+    warning.new_scope = ["https://www.googleapis.com/auth/drive.readonly"]
+    return warning
+
+
 @pytest.mark.parametrize(
     ("status", "response", "message"),
     [
@@ -286,12 +345,9 @@ def test_refresh_after_a_failed_token_response_reports_only_its_oauth_error(
     )
     with pytest.raises(RefreshError) as error:
         auth.Refresh()
-    assert str(error.value) == message
-    assert isinstance(error.value.__cause__, GoogleRefreshError)
-    assert error.value.__context__ is None
-    assert "secret-value" not in repr(error.value.__cause__)
-    shown = "".join(traceback.format_exception(error.value))
-    assert "secret-value" not in shown
+    _assert_scrubbed_refresh_error(
+        error.value, "secret-value", message=message
+    )
 
 
 def test_http_and_download_refresh_errors_scrub_raw_token_payloads(
@@ -324,16 +380,11 @@ def test_http_and_download_refresh_errors_scrub_raw_token_payloads(
     monkeypatch.setattr(http.http, "request", http_request)
     with pytest.raises(RefreshError) as http_error:
         http.request("https://example.test/drive")
-    assert isinstance(http_error.value.__cause__, GoogleRefreshError)
-    assert http_error.value.__context__ is None
-    assert "secret-value" not in str(http_error.value)
-    assert "secret-value" not in repr(http_error.value.__cause__)
-    assert "secret-value" not in "".join(
-        traceback.format_exception(http_error.value)
+    _assert_scrubbed_refresh_error(
+        http_error.value, "secret-value", retryable=False
     )
 
-    session = auth._download_session()
-    try:
+    with auth._download_session() as session:
         mocker.patch.object(
             auth.credentials,
             "before_request",
@@ -345,15 +396,8 @@ def test_http_and_download_refresh_errors_scrub_raw_token_payloads(
         )
         with pytest.raises(RefreshError) as download_error:
             session.get("https://example.test/file")
-    finally:
-        session.close()
-    assert isinstance(download_error.value.__cause__, GoogleRefreshError)
-    assert download_error.value.__cause__.retryable is True
-    assert download_error.value.__context__ is None
-    assert "secret-value" not in str(download_error.value)
-    assert "secret-value" not in repr(download_error.value.__cause__)
-    assert "secret-value" not in "".join(
-        traceback.format_exception(download_error.value)
+    _assert_scrubbed_refresh_error(
+        download_error.value, "secret-value", retryable=True
     )
 
 
@@ -501,51 +545,88 @@ def test_concurrent_login_refreshes_and_saves_once(mocker, token_endpoint):
     assert json.loads(saved["user"])["token"] == "fresh"
 
 
+_SCOPE_WARNING_SECRETS = (
+    "secret-warning-value",
+    "secret-access-token",
+    "secret-refresh-token",
+    "secret-id-token",
+    "Scope has changed",
+)
+
+
 @pytest.mark.parametrize(
-    ("flow_kind", "expected_message"),
+    (
+        "flow_kind",
+        "make_error",
+        "expected_type",
+        "expected_message",
+        "secrets",
+    ),
     [
         pytest.param(
             "local-server",
+            _scope_change_warning,
+            AuthenticationError,
             "OAuth2 authorization failed",
-            id="local-server",
+            _SCOPE_WARNING_SECRETS,
+            id="local-server-scope-change",
         ),
         pytest.param(
             "command-line",
+            _scope_change_warning,
+            AuthenticationError,
             "OAuth2 authorization failed",
-            id="command-line",
+            _SCOPE_WARNING_SECRETS,
+            id="command-line-scope-change",
         ),
         pytest.param(
             "authenticate",
+            _scope_change_warning,
+            AuthenticationError,
             "OAuth2 code exchange failed",
-            id="authenticate",
+            _SCOPE_WARNING_SECRETS,
+            id="authenticate-scope-change",
+        ),
+        pytest.param(
+            "local-server",
+            lambda: OAuth2Error(
+                description="token exchange failed: secret-value"
+            ),
+            AuthenticationError,
+            "OAuth2 authorization failed",
+            ("secret-value",),
+            id="local-server-oauth2-error",
+        ),
+        pytest.param(
+            "local-server",
+            lambda: AccessDeniedError(description="denied: secret-value"),
+            AuthenticationRejected,
+            "User rejected authentication",
+            ("secret-value",),
+            id="local-server-access-denied",
+        ),
+        pytest.param(
+            "authenticate",
+            lambda: OAuth2Error(description="invalid_grant: secret-value"),
+            AuthenticationError,
+            "OAuth2 code exchange failed",
+            ("secret-value",),
+            id="authenticate-oauth2-error",
         ),
     ],
 )
-def test_scope_change_raises_scrubbed_authentication_error(
-    mocker, flow_kind, expected_message
+def test_oauth_flow_errors_raise_scrubbed_auth_errors(
+    mocker, flow_kind, make_error, expected_type, expected_message, secrets
 ):
     auth = GoogleAuth(settings_file=None)
     auth.flow = mocker.Mock()
-    warning = Warning(
-        'Scope has changed from "https://www.googleapis.com/auth/drive" '
-        'to "https://www.googleapis.com/auth/drive.readonly" '
-        "(secret-warning-value)."
-    )
-    warning.token = {
-        "access_token": "secret-access-token",
-        "refresh_token": "secret-refresh-token",
-        "id_token": "secret-id-token",
-        "scope": "https://www.googleapis.com/auth/drive.readonly",
-    }
-    warning.old_scope = ["https://www.googleapis.com/auth/drive"]
-    warning.new_scope = ["https://www.googleapis.com/auth/drive.readonly"]
-
+    error = make_error()
     if flow_kind == "authenticate":
-        auth.flow.fetch_token.side_effect = warning
+        auth.flow.fetch_token.side_effect = error
     else:
-        auth.flow.run_local_server.side_effect = warning
+        auth.flow.run_local_server.side_effect = error
 
-    with pytest.raises(AuthenticationError) as raised:
+    with pytest.raises(expected_type) as raised:
         if flow_kind == "local-server":
             auth.LocalWebserverAuth(launch_browser=False)
         elif flow_kind == "command-line":
@@ -553,40 +634,14 @@ def test_scope_change_raises_scrubbed_authentication_error(
         else:
             auth.Authenticate("code")
 
-    err = raised.value
-    assert str(err) == expected_message
-    assert err.args == (expected_message,)
-    assert err.__cause__ is None
-    assert err.__context__ is None
-    assert err.__suppress_context__ is True
-    assert vars(err) == {}
-    assert not hasattr(err, "token")
-    assert not hasattr(err, "old_scope")
-    assert not hasattr(err, "new_scope")
-    shown = "".join(traceback.format_exception(err))
-    for secret in (
-        "secret-warning-value",
-        "secret-access-token",
-        "secret-refresh-token",
-        "secret-id-token",
-        "Scope has changed",
-    ):
-        assert secret not in str(err)
-        assert secret not in repr(err)
-        assert secret not in shown
+    _assert_detached_error(raised.value, *secrets, message=expected_message)
 
 
-def test_authenticate_scope_change_from_token_response_does_not_leak_tokens(
-    monkeypatch,
-):
-    monkeypatch.delenv("OAUTHLIB_RELAX_TOKEN_SCOPE", raising=False)
-    flow_auth = GoogleAuth(settings=dict(CLIENT_SETTINGS))
-
-    def scope_changed_response(session, request, **kwargs):
-        response = requests.Response()
-        response.request = request
-        response.status_code = 200
-        response._content = json.dumps(
+@pytest.mark.parametrize(
+    ("status_code", "payload", "secrets"),
+    [
+        pytest.param(
+            200,
             {
                 "access_token": "secret-access-token",
                 "refresh_token": "secret-refresh-token",
@@ -594,107 +649,46 @@ def test_authenticate_scope_change_from_token_response_does_not_leak_tokens(
                 "token_type": "Bearer",
                 "expires_in": 3600,
                 "scope": "https://www.googleapis.com/auth/drive.readonly",
-            }
-        ).encode()
-        return response
-
-    monkeypatch.setattr(requests.Session, "send", scope_changed_response)
-    with pytest.raises(AuthenticationError) as raised:
-        flow_auth.Authenticate("code")
-
-    err = raised.value
-    assert str(err) == "OAuth2 code exchange failed"
-    assert err.args == ("OAuth2 code exchange failed",)
-    assert err.__cause__ is None
-    assert err.__context__ is None
-    assert err.__suppress_context__ is True
-    assert vars(err) == {}
-    assert not hasattr(err, "token")
-    shown = "".join(traceback.format_exception(err))
-    for secret in (
-        "secret-access-token",
-        "secret-refresh-token",
-        "secret-id-token",
-        "Scope has changed",
-    ):
-        assert secret not in str(err)
-        assert secret not in repr(err)
-        assert secret not in shown
-
-
-def test_authenticate_oauth_error_does_not_leak_response_secrets(
-    monkeypatch, mocker
-):
-    auth = GoogleAuth(settings_file=None)
-    auth.flow = mocker.Mock()
-    auth.flow.fetch_token.side_effect = OAuth2Error(
-        description="invalid_grant: secret-value"
-    )
-    with pytest.raises(AuthenticationError) as error:
-        auth.Authenticate("code")
-    assert str(error.value) == "OAuth2 code exchange failed"
-    assert error.value.__cause__ is None
-    assert error.value.__context__ is None
-    assert "secret-value" not in "".join(
-        traceback.format_exception(error.value)
-    )
-
-    flow_auth = GoogleAuth(settings=dict(CLIENT_SETTINGS))
-
-    def token_error_response(session, request, **kwargs):
-        response = requests.Response()
-        response.request = request
-        response.status_code = 400
-        response._content = json.dumps(
+            },
+            (
+                "secret-access-token",
+                "secret-refresh-token",
+                "secret-id-token",
+                "Scope has changed",
+            ),
+            id="scope-changed",
+        ),
+        pytest.param(
+            400,
             {
                 "error": "invalid_grant",
                 "error_description": "secret-value",
                 "access_token": "secret-access-token",
-            }
-        ).encode()
-        return response
-
-    monkeypatch.setattr(requests.Session, "send", token_error_response)
-    with pytest.raises(AuthenticationError) as exchange_error:
-        flow_auth.Authenticate("code")
-    assert str(exchange_error.value) == "OAuth2 code exchange failed"
-    assert exchange_error.value.__cause__ is None
-    assert exchange_error.value.__context__ is None
-    shown = "".join(traceback.format_exception(exchange_error.value))
-    assert "secret-value" not in shown
-    assert "secret-access-token" not in shown
-
-
-@pytest.mark.parametrize(
-    ("flow_error", "expected_type", "expected_message"),
-    [
-        pytest.param(
-            OAuth2Error(description="token exchange failed: secret-value"),
-            AuthenticationError,
-            "OAuth2 authorization failed",
-            id="oauth2-error",
-        ),
-        pytest.param(
-            AccessDeniedError(description="denied: secret-value"),
-            AuthenticationRejected,
-            "User rejected authentication",
-            id="access-denied",
+            },
+            ("secret-value", "secret-access-token"),
+            id="oauth-error",
         ),
     ],
 )
-def test_local_webserver_auth_oauth_error_does_not_leak_secrets(
-    mocker, flow_error, expected_type, expected_message
+def test_authenticate_token_response_errors_do_not_leak_secrets(
+    monkeypatch, status_code, payload, secrets
 ):
-    auth = GoogleAuth(settings_file=None)
-    auth.flow = mocker.Mock()
-    auth.flow.run_local_server.side_effect = flow_error
-    with pytest.raises(expected_type) as error:
-        auth.LocalWebserverAuth(launch_browser=False)
-    assert str(error.value) == expected_message
-    assert error.value.__cause__ is None
-    assert error.value.__context__ is None
-    assert "secret-value" not in "".join(
-        traceback.format_exception(error.value)
+    monkeypatch.delenv("OAUTHLIB_RELAX_TOKEN_SCOPE", raising=False)
+    flow_auth = GoogleAuth(settings=dict(CLIENT_SETTINGS))
+
+    def token_response(session, request, **kwargs):
+        response = requests.Response()
+        response.request = request
+        response.status_code = status_code
+        response._content = json.dumps(payload).encode()
+        return response
+
+    monkeypatch.setattr(requests.Session, "send", token_response)
+    with pytest.raises(AuthenticationError) as raised:
+        flow_auth.Authenticate("code")
+
+    _assert_detached_error(
+        raised.value, *secrets, message="OAuth2 code exchange failed"
     )
 
 
@@ -710,6 +704,11 @@ def test_local_webserver_auth_oauth_error_does_not_leak_secrets(
             "client_json_file_path",
             '{"type": "service_account", "private_key": "secret-key-material",',
             id="malformed-json-file",
+        ),
+        pytest.param(
+            "client_json_file_path",
+            b'{"private_key": "secret-key-material"\xff',
+            id="invalid-utf8-file",
         ),
         pytest.param(
             "client_json_dict",
@@ -738,7 +737,10 @@ def test_service_auth_invalid_key_does_not_leak_key_material(
 ):
     if kind == "client_json_file_path":
         key_file = tmp_path / "service_account.json"
-        key_file.write_text(payload)
+        if isinstance(payload, bytes):
+            key_file.write_bytes(payload)
+        else:
+            key_file.write_text(payload)
         service_config = {kind: str(key_file)}
     else:
         service_config = {kind: payload}
@@ -752,30 +754,120 @@ def test_service_auth_invalid_key_does_not_leak_key_material(
         InvalidConfigError, match="Invalid service account key"
     ) as error:
         auth.ServiceAuth()
-    assert error.value.__cause__ is None
-    assert error.value.__context__ is None
-    assert "secret-key-material" not in str(error.value)
-    assert "secret-key-material" not in "".join(
-        traceback.format_exception(error.value)
-    )
+    _assert_detached_error(error.value, "secret-key-material")
 
 
-def test_filesystem_service_auth_invalid_key_does_not_leak_key_material():
-    bad_key = json.dumps(
-        {
-            "type": "service_account",
-            "client_email": EMAIL,
-            "private_key": ["secret-key-material"],
-        }
-    )
+@pytest.mark.parametrize(
+    "bad_key",
+    [
+        pytest.param(
+            json.dumps(
+                {
+                    "type": "service_account",
+                    "client_email": EMAIL,
+                    "private_key": ["secret-key-material"],
+                }
+            ),
+            id="non-string-private-key",
+        ),
+        pytest.param(
+            '{"type": "service_account", "private_key": "secret-key-material",',
+            id="malformed-json",
+        ),
+    ],
+)
+def test_filesystem_service_auth_invalid_key_does_not_leak_key_material(
+    bad_key,
+):
     with pytest.raises(
         GDriveAuthError, match="Invalid service account key in client_json"
     ) as error:
         GDriveFileSystem("root", use_service_account=True, client_json=bad_key)
-    assert "secret-key-material" not in str(error.value)
-    assert "secret-key-material" not in "".join(
-        traceback.format_exception(error.value)
-    )
+    assert isinstance(error.value.__cause__, InvalidConfigError)
+    _assert_detached_error(error.value.__cause__, "secret-key-material")
+    _assert_error_chain_clean(error.value, "secret-key-material")
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param(
+            b'{"installed": {"client_secret": "secret-client-secret",',
+            id="malformed-json",
+        ),
+        pytest.param(
+            b'{"installed": {"client_secret": "secret-client-secret"\xff',
+            id="invalid-utf8",
+        ),
+    ],
+)
+def test_client_secrets_file_parse_error_does_not_leak_secrets(
+    tmp_path, content
+):
+    path = tmp_path / "client_secrets.json"
+    path.write_bytes(content)
+    auth = GoogleAuth(settings_file=None)
+    with pytest.raises(InvalidConfigError) as error:
+        auth.LoadClientConfigFile(path)
+    _assert_detached_error(error.value, "secret-client-secret")
+
+
+@pytest.mark.parametrize(
+    ("source", "payload"),
+    [
+        pytest.param(
+            "file",
+            b'{"token": "secret-token-value", "refresh_token": "secret-token-value",',
+            id="malformed-json-file",
+        ),
+        pytest.param(
+            "file",
+            b'{"token": "secret-token-value"\xff',
+            id="invalid-utf8-file",
+        ),
+        pytest.param(
+            "file",
+            json.dumps(
+                {"token": "tok", "expiry": "secret-token-value"}
+            ).encode(),
+            id="bad-expiry-file",
+        ),
+        pytest.param(
+            "filesystem",
+            '{"token": "secret-token-value", "refresh_token": "secret-token-value",',
+            id="malformed-client-json",
+        ),
+        pytest.param(
+            "filesystem",
+            json.dumps({"token": "tok", "expiry": "secret-token-value"}),
+            id="bad-expiry-client-json",
+        ),
+    ],
+)
+def test_user_credentials_parse_error_does_not_leak_secrets(
+    tmp_path, source, payload
+):
+    if source == "file":
+        path = tmp_path / "credentials.json"
+        path.write_bytes(payload)
+        auth = GoogleAuth(settings_file=None)
+        with pytest.raises(InvalidCredentialsError) as error:
+            auth.LoadCredentialsFile(path)
+        cred_err = error.value
+    else:
+        with pytest.raises(GDriveAuthError) as error:
+            GDriveFileSystem(
+                "root",
+                client_id="id",
+                client_secret="secret",
+                client_json=payload,
+                skip_instance_cache=True,
+            )
+        cred_err = error.value.__cause__
+        assert isinstance(cred_err, InvalidCredentialsError)
+        assert "in client_json" in str(error.value)
+    assert cred_err.__context__ is None
+    _assert_error_chain_clean(error.value, "secret-token-value")
 
 
 @pytest.mark.parametrize(
@@ -1189,15 +1281,10 @@ def test_filesystem_refresh_error_leaves_out_the_token_response(
             use_service_account=True,
             client_json=json.dumps(service_info),
         )
-    assert "secret-value" not in str(error.value)
     refresh_err = error.value.__cause__
     assert isinstance(refresh_err, RefreshError)
-    assert isinstance(refresh_err.__cause__, GoogleRefreshError)
-    assert refresh_err.__context__ is None
-    assert "secret-value" not in repr(refresh_err.__cause__)
-    assert "secret-value" not in "".join(
-        traceback.format_exception(error.value)
-    )
+    _assert_scrubbed_refresh_error(refresh_err, "secret-value")
+    _assert_error_chain_clean(error.value, "secret-value")
 
 
 @pytest.fixture
@@ -2228,8 +2315,7 @@ def test_settings_file_error_does_not_quote_the_file(tmp_path, line):
     with pytest.raises(SettingsError, match="invalid YAML") as error:
         GoogleAuth(path)
     assert str(path) in str(error.value)
-    shown = "".join(traceback.format_exception(error.value))
-    assert "secret-value" not in shown
+    _assert_detached_error(error.value, "secret-value")
 
 
 def test_settings_file_with_an_invalid_date_raises_with_its_path(tmp_path):
