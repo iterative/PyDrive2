@@ -7978,8 +7978,8 @@ def test_copy_with_url_glob(mock_drive):
 )
 @pytest.mark.parametrize(
     ("recursive", "maxdepth"),
-    [(False, None), (True, None), (True, 1)],
-    ids=["non-recursive", "recursive", "bounded"],
+    [(False, None), (True, None), (True, 1), (True, 2)],
+    ids=["non-recursive", "recursive", "bounded", "bounded-deep"],
 )
 def test_rm_trailing_slash_glob_does_not_mutate_regular_files(
     mock_drive, target, recursive, maxdepth
@@ -8024,3 +8024,46 @@ def test_expand_path_and_rm_trailing_slash_glob_match_only_directories(
         if method != "GET"
     ]
     assert mutations == [("PATCH", "/drive/v3/files/S")]
+
+
+def test_expand_path_recursive_trailing_slash_glob_and_assume_literal(
+    mock_drive,
+):
+    # Recursive expansion traverses matched directories in deterministic
+    # sorted order without including sibling files.
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        listing(
+            dict(TEXT_FILE, parents=["D"]),
+            dict(folder("sub2", "S2"), parents=["D"]),
+            dict(folder("sub1", "S1"), parents=["D"]),
+        ),
+        listing(dict(TEXT_FILE, id="F1", name="one.txt", parents=["S1"])),
+        listing(dict(TEXT_FILE, id="F2", name="two.txt", parents=["S2"])),
+    )
+    fs = filesystem(drive)
+    assert fs.expand_path("gdrive:///dir/*/", recursive=True) == [
+        "root/dir/sub1",
+        "root/dir/sub1/one.txt",
+        "root/dir/sub2",
+        "root/dir/sub2/two.txt",
+    ]
+    assert [query(req)["q"][0] for req in requests[-2:]] == [
+        "('S1' in parents) and trashed=false",
+        "('S2' in parents) and trashed=false",
+    ]
+
+    # An unmatched trailing-slash glob does not abort sibling items, and
+    # assume_literal=True works for a single string with glob characters.
+    drive2, _ = mock_drive(
+        listing(folder("dir", "D")),
+        listing(dict(TEXT_FILE, parents=["D"])),
+        listing(dict(TEXT_FILE, parents=["D"])),
+    )
+    fs2 = filesystem(drive2)
+    assert fs2.expand_path(
+        ["gdrive:///dir/*/", "root/dir/a.txt"], recursive=True
+    ) == ["root/dir/a.txt"]
+    assert fs2.expand_path("root/dir/a[1].txt", assume_literal=True) == [
+        "root/dir/a[1].txt"
+    ]
