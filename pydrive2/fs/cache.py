@@ -214,30 +214,7 @@ class DirectoryCache:
             parent_path, _, name = path.rpartition("/")
             parents = self._known_folder_ids(parent_path, verified=True)
             if not folders_only:
-                if len(parents) == 1:
-                    return bool(
-                        self._folders(parents, name, folders_only=False)
-                    )
-                # A full listing only records file names that collided with a
-                # folder in that same listing. A separately listed sibling
-                # might contain a file even if its folder map lacks this name.
-                folder_revisions: set[int] = set()
-                missing_revisions: set[int | None] = set()
-                for parent in parents:
-                    edge = (parent, name)
-                    if edge in self.file_collisions or edge in self.incomplete:
-                        return False
-                    ids = self.children.get(parent, {}).get(name)
-                    if ids is None:
-                        missing_revisions.add(self._listed_parents.get(parent))
-                    else:
-                        folder_revisions.update(
-                            self.parents[i].revision for i in ids
-                        )
-                return (
-                    bool(folder_revisions)
-                    and missing_revisions <= folder_revisions
-                )
+                return self.has_verified_child_folder(parents, name)
             return any(
                 (parent, name) not in self.incomplete
                 and self.children.get(parent, {}).get(name)
@@ -258,53 +235,31 @@ class DirectoryCache:
                 default=None,
             )
 
-    def cached_child_folder(self, parents, name) -> tuple[str | None, bool]:
-        """Return ``(lowest_folder_id, needs_lookup)`` for a child name.
-
-        A genuinely unknown destination returns ``(None, False)`` so callers
-        can skip a Drive lookup. A cached folder whose sibling set is marked
-        incomplete, has a file collision, or leaves another parent unverified
-        returns ``(None, True)`` so the caller rechecks that name first.
-        """
+    def has_verified_child_folder(self, parents, name) -> bool:
+        """Return whether a cached child folder has no unverified collisions."""
         with self.lock:
-            has_folder = False
-            has_incomplete = False
-            has_collision = False
+            if len(parents) == 1:
+                return bool(self._folders(parents, name, folders_only=False))
+            # A full listing only records file names that collided with a
+            # folder in that same listing. A separately listed sibling
+            # might contain a file even if its folder map lacks this name.
             folder_revisions: set[int] = set()
             missing_revisions: set[int | None] = set()
-            lowest: str | None = None
             for parent in parents:
                 edge = (parent, name)
+                if edge in self.file_collisions or edge in self.incomplete:
+                    return False
                 ids = self.children.get(parent, {}).get(name)
-                if ids:
-                    has_folder = True
-                    parent_min = min(ids)
-                    if lowest is None or parent_min < lowest:
-                        lowest = parent_min
+                if ids is None:
+                    missing_revisions.add(self._listed_parents.get(parent))
+                else:
                     folder_revisions.update(
                         self.parents[i].revision for i in ids
                     )
-                if edge in self.incomplete:
-                    has_incomplete = True
-                elif ids is not None:
-                    if edge in self.file_collisions:
-                        has_collision = True
-                else:
-                    missing_revisions.add(self._listed_parents.get(parent))
-            if has_incomplete or (
-                has_folder
-                and (
-                    has_collision
-                    or (
-                        len(parents) > 1
-                        and not (missing_revisions <= folder_revisions)
-                    )
-                )
-            ):
-                return None, True
-            if not has_folder:
-                return None, False
-            return lowest, False
+            return (
+                bool(folder_revisions)
+                and missing_revisions <= folder_revisions
+            )
 
     def _parents_of_path(self, path):
         parent, _, name = path.rpartition("/")

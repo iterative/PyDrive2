@@ -2482,15 +2482,20 @@ class GDriveFileSystem(AbstractFileSystem):
         with self._writing_to(parent_id, base):
             replaced = None
             match = _PathMatch([])
-            observed = self._dirs.known_files.removal_state
-            folder = None
-            needs_lookup = (
-                self._dirs.known_files.get(parents, name) is not None
-            )
-            if not needs_lookup:
-                folder, needs_lookup = self._dirs.cached_child_folder(
-                    parents, name
+            with self._dirs.lock:
+                observed = self._dirs.known_files.removal_state
+                folder = None
+                needs_lookup = (
+                    self._dirs.known_files.get(parents, name) is not None
                 )
+                if not needs_lookup:
+                    folder = self._dirs.first_child_folder(parents, name)
+                    needs_lookup = (
+                        folder is not None
+                        and not self._dirs.has_verified_child_folder(
+                            parents, name
+                        )
+                    )
             if needs_lookup:
                 # Look again, so only a file still at the path is removed.
                 match, observed = self._lookup_replacement(base)
