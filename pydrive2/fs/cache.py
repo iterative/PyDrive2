@@ -119,22 +119,29 @@ class DirectoryCache:
                     self._leaves.move_to_end(parent, last=False)
 
     def _evict_excess(self) -> bool:
-        evicted = False
+        evicted: defaultdict[tuple[str, str], set[str]] = defaultdict(set)
         while len(self.parents) > self.folder_limit and self._leaves:
             folder_id, _ = self._leaves.popitem(last=False)
             old = self.parents.pop(folder_id)
-            self._unlink(old.parent, old.name, (folder_id,), front=True)
+            evicted[old.parent, old.name].add(folder_id)
+            self._adjust_child_count(old.parent, -1, front=True)
             self._listed_parents.pop(old.parent, None)
-            if self.children.get(old.parent, {}).get(old.name):
-                self.incomplete.add((old.parent, old.name))
             self.known_files.forget_children(folder_id)
             self._listed_parents.pop(folder_id, None)
             self._child_counts.pop(folder_id, None)
             for name in self.children.pop(folder_id, ()):
                 self.incomplete.discard((folder_id, name))
                 self.file_collisions.discard((folder_id, name))
-            evicted = True
-        return evicted
+        if not evicted:
+            return False
+        for (parent, name), leaving in evicted.items():
+            names = self.children.get(parent)
+            if not names or name not in names:
+                continue
+            self._unlink(parent, name, leaving, adjust_count=False)
+            if self.children.get(parent, {}).get(name):
+                self.incomplete.add((parent, name))
+        return True
 
     def _folders(self, parents, name, *, folders_only):
         result: list[str] = []
@@ -230,7 +237,7 @@ class DirectoryCache:
             self._adjust_child_count(parent, -len(ids))
         return ids
 
-    def _unlink(self, parent, name, leaving, *, front: bool = False):
+    def _unlink(self, parent, name, leaving, *, adjust_count: bool = True):
         ids = self.children[parent][name]
         remaining = tuple(i for i in ids if i not in leaving)
         removed = len(ids) - len(remaining)
@@ -243,8 +250,8 @@ class DirectoryCache:
                 del self.children[parent]
         else:
             self.children[parent][name] = remaining
-        if removed:
-            self._adjust_child_count(parent, -removed, front=front)
+        if adjust_count and removed:
+            self._adjust_child_count(parent, -removed)
 
     def _drop_subtrees(self, roots):
         pending = list(roots)

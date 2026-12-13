@@ -8207,3 +8207,41 @@ def test_filesystem_folder_cache_eviction_falls_back_to_drive(
     assert len(requests) == before + 1
     assert len(fs._dirs.parents) == 3
     _assert_cache_invariants(fs._dirs)
+
+
+def test_directory_cache_eviction_batches_duplicate_siblings(monkeypatch):
+    total = 4000
+    limit = total // 2
+    cache = DirectoryCache("root", file_limit=100, folder_limit=limit)
+    unlink_calls: list[tuple[str, str, int]] = []
+    real_unlink = cache._unlink
+
+    def record_unlink(parent, name, leaving, *, adjust_count=True):
+        unlink_calls.append((parent, name, len(leaving)))
+        return real_unlink(parent, name, leaving, adjust_count=adjust_count)
+
+    monkeypatch.setattr(cache, "_unlink", record_unlink)
+    _publish_folders(cache, "root", [("dup", f"D{i}") for i in range(total)])
+
+    _assert_cache_invariants(cache)
+    assert unlink_calls == [("root", "dup", total - limit)]
+    assert len(cache.parents) == limit
+    assert cache.children["root"]["dup"] == tuple(
+        f"D{i}" for i in range(total - limit, total)
+    )
+    assert ("root", "dup") in cache.incomplete
+    assert (
+        cache.lookup(["root"], "dup", cache.generation, folders_only=True)
+        is None
+    )
+
+    # Cascading eviction when all duplicate children and their parent leave.
+    cascading = DirectoryCache("root", file_limit=100, folder_limit=3)
+    _publish_folders(cascading, "root", [("drop", "P")])
+    _publish_folders(cascading, "P", [("dup", "C1"), ("dup", "C2")])
+    _publish_folders(
+        cascading, "root", [("k1", "K1"), ("k2", "K2"), ("k3", "K3")]
+    )
+    _assert_cache_invariants(cascading)
+    assert set(cascading.parents) == {"K1", "K2", "K3"}
+    assert cascading.incomplete == set()
