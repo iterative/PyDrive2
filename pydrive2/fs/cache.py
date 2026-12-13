@@ -555,18 +555,14 @@ class KnownFiles:
     def recheck(self, parents, path, observed):
         """Request a fresh lookup on parents that have not been detached."""
         with self._dirs.lock:
-            targets = self._attached_parents(parents, observed)
-            if targets:
-                self.require_lookup(targets, path)
-
-    def _attached_parents(self, parents, observed):
-        if observed is None or observed[0] != self._dirs.generation:
-            return tuple(
-                p
-                for p in parents
-                if p == self._dirs.root or p in self._dirs.parents
-            )
-        return tuple(parents)
+            if observed is None or observed[0] != self._dirs.generation:
+                parents = [
+                    p
+                    for p in parents
+                    if p == self._dirs.root or p in self._dirs.parents
+                ]
+            if parents:
+                self.require_lookup(parents, path)
 
     def found(self, path, match, generation, revision):
         """Publish a lookup unless a folder change or file removal overtook it."""
@@ -665,7 +661,17 @@ class KnownFiles:
     @property
     def removal_state(self):
         """Identify the last invalidation and removal seen by a replacement."""
-        return self._dirs.generation, self._last_removal
+        with self._dirs.lock:
+            return self._dirs.generation, self._last_removal
+
+    def observed_at(self, generation):
+        """Return removal_state if generation is still current, else None."""
+        with self._dirs.lock:
+            return (
+                self.removal_state
+                if generation == self._dirs.generation
+                else None
+            )
 
     def _is_current_removal(self, parent, name, file_id, observed):
         if observed is None or observed != self.removal_state:

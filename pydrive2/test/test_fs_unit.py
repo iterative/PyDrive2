@@ -8348,6 +8348,10 @@ def test_replacement_cleanup_coordinates_with_concurrent_move_of_old_target(
 
     assert fs._get_item_id("root/dir/saved") == "A"
     assert fs._get_item_id("root/dir/dst") == expected_dst_id
+    assert not fs._moving_items
+    assert not fs._moved_items
+    assert not fs._removing_items
+    assert not fs._removed_items
 
 
 @pytest.mark.parametrize("trash_only", [True, False])
@@ -8377,10 +8381,10 @@ def test_concurrent_move_waits_for_in_flight_cleanup_and_moves_replacement(
             claim_reached.wait(timeout=5)
         return real_delete(item_id, empty_directory=empty_directory)
 
-    def sync_move_claim(item_id, source_seq):
+    def sync_move_claim(item_id, source_seq, destination):
         if item_id == "A":
             claim_reached.wait(timeout=5)
-        return real_claim(item_id, source_seq)
+        return real_claim(item_id, source_seq, destination)
 
     monkeypatch.setattr(fs, "_gdrive_delete_file", pause_in_cleanup)
     monkeypatch.setattr(fs, "_claim_move_source", sync_move_claim)
@@ -8405,3 +8409,160 @@ def test_concurrent_move_waits_for_in_flight_cleanup_and_moves_replacement(
     assert http.items["B"]["name"] == "saved"
     assert fs._get_item_id("root/dir/saved") == "B"
     assert not fs.exists("root/dir/dst")
+
+
+@pytest.mark.parametrize("operation", ["mv", "cp_file"])
+@pytest.mark.parametrize("trash_only", [True, False])
+def test_move_claiming_old_target_before_replacement_starts_survives_cleanup(
+    mock_drive, monkeypatch, operation, trash_only
+):
+    http = _StatefulDriveHttp(
+        {
+            "D": dict(folder("dir", "D"), parents=["root"]),
+            "A": dict(WRITTEN_FILE, name="dst", id="A", parents=["D"]),
+            "B": dict(WRITTEN_FILE, name="src", id="B", parents=["D"]),
+        },
+        copy_id="C",
+    )
+    drive, _ = mock_drive()
+    drive.auth.thread_local.http = http
+    fs = filesystem(drive, trash_only=trash_only)
+    assert fs.exists("root/dir/dst")
+
+    move_in_flight = Event()
+    lookup_done = Event()
+    real_request = http.request
+    real_lookup_replacement = fs._lookup_replacement
+
+    def pause_move_patch(uri, method="GET", *args, **kwargs):
+        if method == "PATCH" and urlsplit(uri).path.endswith("/files/A"):
+            move_in_flight.set()
+            assert lookup_done.wait(timeout=5)
+        return real_request(uri, method, *args, **kwargs)
+
+    def release_after_lookup(path):
+        result = real_lookup_replacement(path)
+        if path == "dir/dst":
+            lookup_done.set()
+        return result
+
+    monkeypatch.setattr(http, "request", pause_move_patch)
+    monkeypatch.setattr(fs, "_lookup_replacement", release_after_lookup)
+
+    def move_old_target():
+        drive.auth.thread_local.http = http
+        fs.mv("root/dir/dst", "root/dir/saved")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(move_old_target)
+        assert move_in_flight.wait(timeout=5)
+        getattr(fs, operation)("root/dir/src", "root/dir/dst")
+        future.result(timeout=5)
+
+    expected_dst_id = "B" if operation == "mv" else "C"
+    assert "A" in http.items
+    assert not http.items["A"].get("trashed")
+    assert http.items["A"]["name"] == "saved"
+    assert not http.items[expected_dst_id].get("trashed")
+    assert http.items[expected_dst_id]["name"] == "dst"
+    assert fs._get_item_id("root/dir/saved") == "A"
+    assert fs._get_item_id("root/dir/dst") == expected_dst_id
+    assert not fs._moving_items
+    assert not fs._moved_items
+    assert not fs._removing_items
+    assert not fs._removed_items
+
+
+@pytest.mark.parametrize("operation", ["mv", "cp_file"])
+@pytest.mark.parametrize("trash_only", [True, False])
+def test_replacement_cleans_up_file_moved_into_destination_before_lookup(
+    mock_drive, monkeypatch, operation, trash_only
+):
+    http = _StatefulDriveHttp(
+        {
+            "D": dict(folder("dir", "D"), parents=["root"]),
+            "O": dict(WRITTEN_FILE, name="dst", id="O", parents=["D"]),
+            "A": dict(WRITTEN_FILE, name="incoming", id="A", parents=["D"]),
+            "S": dict(WRITTEN_FILE, name="src", id="S", parents=["D"]),
+        },
+        copy_id="C",
+    )
+    drive, _ = mock_drive()
+    drive.auth.thread_local.http = http
+    fs = filesystem(drive, trash_only=trash_only)
+    assert fs.exists("root/dir/dst")
+
+    before_lookup = Event()
+    moved_in = Event()
+    real_lookup_replacement = fs._lookup_replacement
+
+    def pause_first_dst_lookup(path):
+        if path == "dir/dst" and not before_lookup.is_set():
+            before_lookup.set()
+            assert moved_in.wait(timeout=5)
+        return real_lookup_replacement(path)
+
+    monkeypatch.setattr(fs, "_lookup_replacement", pause_first_dst_lookup)
+
+    def move_into_dst():
+        drive.auth.thread_local.http = http
+        assert before_lookup.wait(timeout=5)
+        try:
+            fs.mv("root/dir/incoming", "root/dir/dst")
+        finally:
+            moved_in.set()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(move_into_dst)
+        getattr(fs, operation)("root/dir/src", "root/dir/dst")
+        future.result(timeout=5)
+
+    expected_dst_id = "S" if operation == "mv" else "C"
+    if trash_only:
+        assert http.items["A"].get("trashed") is True
+    else:
+        assert "A" not in http.items
+    assert not http.items[expected_dst_id].get("trashed")
+    assert http.items[expected_dst_id]["name"] == "dst"
+    assert fs._get_item_id("root/dir/dst") == expected_dst_id
+
+
+def test_stale_write_404_during_recursive_rm_does_not_resurrect_unplaced(
+    mock_drive,
+):
+    first = dict(WRITTEN_FILE, id="A", parents=["D"])
+    survivor = dict(WRITTEN_FILE, id="B", parents=["D"])
+    remover, _ = mock_drive(
+        response({"capabilities": {"canTrash": True}}),
+        listing(),
+        response({"trashed": True}),
+    )
+    drive, _ = mock_drive(
+        listing(folder("dir", "D")),
+        listing(first),
+        error_response(404, "notFound"),
+        listing(survivor),
+        response(survivor),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/dir/item")
+    threads = drive.auth.thread_local
+    writer_http = threads.http
+
+    def remove_dir_during_patch(request):
+        if request[1] == "PATCH" and urlsplit(request[0]).path.endswith(
+            "/files/A"
+        ):
+            writer_http.on_request = None
+            threads.http = remover.auth.thread_local.http
+            try:
+                fs.rm("root/dir", recursive=True)
+            finally:
+                threads.http = writer_http
+
+    writer_http.on_request = remove_dir_during_patch
+    fs.pipe_file("root/dir/item", b"new")
+    known = fs._dirs.known_files
+    assert known.get(["D"], "item") is None
+    assert not known._unplaced
+    assert "D" not in known._by_parent
