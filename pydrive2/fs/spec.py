@@ -2895,61 +2895,52 @@ class GDriveFileSystem(AbstractFileSystem):
         compression=None,
         **kwargs,
     ):
-        if "b" not in mode and "r" not in mode:
-            text_kwargs = {
-                k: kwargs.pop(k)
-                for k in ("encoding", "errors", "newline")
-                if k in kwargs
-            }
-            binary = self.open(
+        if "r" in mode:
+            return super().open(
                 path,
-                mode.replace("t", "") + "b",
+                mode=mode,
                 block_size=block_size,
                 cache_options=cache_options,
                 compression=compression,
                 **kwargs,
             )
-            try:
-                return _GDriveTextWriter(binary, **text_kwargs)
-            except BaseException:
-                discard = getattr(binary, "discard", None)
-                if discard is not None:
-                    discard()
-                else:
-                    binary.close()
-                raise
-        if "r" not in mode and compression is not None:
-            raw = super().open(
-                path,
-                mode=mode,
-                block_size=block_size,
-                cache_options=cache_options,
-                compression=None,
-                **kwargs,
-            )
-            try:
-                resolved = get_compression(
-                    self._strip_protocol(path), compression
-                )
-                compressed = compr[resolved](raw, mode=mode[0])
-                if compressed is raw:
-                    return raw
-                return _GDriveCompressedWriter(compressed, raw)
-            except BaseException:
-                discard = getattr(raw, "discard", None)
-                if discard is not None:
-                    discard()
-                else:
-                    raw.close()
-                raise
-        return super().open(
+        path = self._strip_protocol(path)
+        text_mode = "b" not in mode
+        text_kwargs = (
+            {
+                k: kwargs.pop(k)
+                for k in ("encoding", "errors", "newline")
+                if k in kwargs
+            }
+            if text_mode
+            else {}
+        )
+        binary_mode = mode.replace("t", "") + "b" if text_mode else mode
+        autocommit = kwargs.pop("autocommit", not self._intrans)
+        writer = self._open(
             path,
-            mode=mode,
+            mode=binary_mode,
             block_size=block_size,
+            autocommit=autocommit,
             cache_options=cache_options,
-            compression=compression,
             **kwargs,
         )
+        ready = False
+        try:
+            if compression is not None:
+                resolved = get_compression(path, compression)
+                compressed = compr[resolved](writer, mode=binary_mode[0])
+                if compressed is not writer:
+                    writer = _GDriveCompressedWriter(compressed, writer)
+            if text_mode:
+                writer = _GDriveTextWriter(writer, **text_kwargs)
+            if not autocommit:
+                self.transaction.files.append(writer)
+            ready = True
+            return writer
+        finally:
+            if not ready:
+                getattr(writer, "discard", writer.close)()
 
     def _open(self, path, mode, block_size=None, **kwargs):
         if mode not in {"rb", "wb"}:
@@ -3436,17 +3427,18 @@ def _exiting_open_file_with_exception(writer):
         while frame is not None:
             code = frame.f_code
             if code.co_name == "__exit__":
-                caller = frame.f_locals.get("self")
+                frame_locals = frame.f_locals
+                caller = frame_locals.get("self")
                 if isinstance(caller, OpenFile) and any(
                     obj is writer for obj in getattr(caller, "fobjects", ())
                 ):
                     if code.co_argcount >= 2:
                         return (
-                            frame.f_locals.get(code.co_varnames[1]) is not None
+                            frame_locals.get(code.co_varnames[1]) is not None
                         )
                     if code.co_flags & inspect.CO_VARARGS:
                         varargs_idx = code.co_argcount + code.co_kwonlyargcount
-                        varargs = frame.f_locals.get(
+                        varargs = frame_locals.get(
                             code.co_varnames[varargs_idx]
                         )
                         return bool(varargs and varargs[0] is not None)
@@ -3495,65 +3487,60 @@ class _GDriveCompressedWriter(io.BufferedIOBase):
         self._checkClosed()
         return self._compressed.write(data)
 
-    def writelines(self, lines):
-        self._checkClosed()
-        return self._compressed.writelines(lines)
-
     def flush(self):
         self._checkClosed()
+        if self._raw.closed:
+            return
         if not self._compressed.closed:
             self._compressed.flush()
         if not self._raw.closed:
             self._raw.flush()
 
-    def commit(self):
-        if not self.closed:
-            try:
-                if not self._compressed.closed:
-                    self._compressed.close()
-            except BaseException:
-                self.discard()
-                raise
+    def _finish(self, finalize):
         try:
-            self._raw.commit()
+            if (
+                not self.closed
+                and not self._compressed.closed
+                and not self._raw.closed
+            ):
+                closed = False
+                try:
+                    self._compressed.close()
+                    closed = True
+                finally:
+                    if not closed:
+                        self._raw.discard()
+            finalize()
         finally:
             if not self.closed:
                 super().close()
 
+    def commit(self):
+        self._finish(self._raw.commit)
+
     def discard(self):
-        if getattr(self, "_raw", None) is None:
+        raw = getattr(self, "_raw", None)
+        if raw is None:
             return
-        self._raw.autocommit = False
+        raw.autocommit = False
         try:
+            compressed = getattr(self, "_compressed", None)
             if (
-                getattr(self, "_compressed", None) is not None
-                and not self._compressed.closed
-                and not self._raw.closed
+                compressed is not None
+                and not compressed.closed
+                and not raw.closed
             ):
                 with suppress(Exception):
-                    self._compressed.close()
+                    compressed.close()
         finally:
-            self._raw.discard()
+            raw.discard()
             if not self.closed:
                 super().close()
 
     def close(self):
         if self.closed:
             return
-        if _exiting_open_file_with_exception(self):
-            self.discard()
-            return
-        try:
-            if not self._compressed.closed:
-                self._compressed.close()
-        except BaseException:
-            self.discard()
-            raise
-        try:
-            self._raw.close()
-        finally:
-            if not self.closed:
-                super().close()
+        self._finish(self._raw.close)
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         if exc_type is not None:
@@ -3567,9 +3554,26 @@ class _GDriveCompressedWriter(io.BufferedIOBase):
 
 
 class _GDriveTextWriter(io.TextIOWrapper):
-    """Text wrapper that discards the underlying writer on error or GC."""
+    """Text wrapper that commits or discards the underlying writer."""
 
-    def _discard(self):
+    def commit(self):
+        try:
+            buffer = self.buffer
+        except ValueError:
+            return
+        if not self.closed:
+            closed = False
+            try:
+                super().close()
+                closed = True
+            finally:
+                if not closed:
+                    self.discard()
+        commit = getattr(buffer, "commit", None)
+        if commit is not None:
+            commit()
+
+    def discard(self):
         try:
             buffer = self.buffer
         except ValueError:
@@ -3582,7 +3586,7 @@ class _GDriveTextWriter(io.TextIOWrapper):
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         if exc_type is not None:
-            self._discard()
+            self.discard()
             return None
         return super().__exit__(exc_type, exc_val, exc_tb)
 
@@ -3592,7 +3596,7 @@ class _GDriveTextWriter(io.TextIOWrapper):
         except ValueError:
             return
         if not closed:
-            self._discard()
+            self.discard()
 
 
 class GDriveBufferedWriter(io.BufferedIOBase):

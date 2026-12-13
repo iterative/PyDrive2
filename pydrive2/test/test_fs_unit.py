@@ -35,6 +35,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from fsspec.callbacks import Callback
+from fsspec.compression import compr
 from fsspec.core import OpenFile
 from fsspec.spec import AbstractFileSystem
 from google.auth.exceptions import RefreshError as GoogleRefreshError
@@ -5225,10 +5226,7 @@ def test_large_write_after_close_does_not_open_a_tempfile(mock_drive, mocker):
     backing_file.assert_not_called()
 
 
-@pytest.mark.parametrize("mode", ["wb", "w", "wt"])
-def test_writer_discards_without_uploading_on_context_error(
-    mock_drive, monkeypatch, mode
-):
+def _recording_fs(mock_drive, monkeypatch):
     drive, _ = mock_drive()
     fs = filesystem(drive)
     uploads = []
@@ -5237,8 +5235,23 @@ def test_writer_discards_without_uploading_on_context_error(
         "upload_fobj",
         lambda body, path: uploads.append((path, body.read())),
     )
+    return fs, uploads
+
+
+def _writer_spool(writer):
+    obj = writer.buffer if isinstance(writer, io.TextIOWrapper) else writer
+    if hasattr(obj, "_raw"):
+        obj = obj._raw
+    return obj.buffer
+
+
+@pytest.mark.parametrize("mode", ["wb", "w", "wt"])
+def test_writer_discards_without_uploading_on_context_error(
+    mock_drive, monkeypatch, mode
+):
+    fs, uploads = _recording_fs(mock_drive, monkeypatch)
     writer = fs.open("root/file", mode)
-    spool = writer.buffer if mode == "wb" else writer.buffer.buffer
+    spool = _writer_spool(writer)
     errors = []
     try:
         with writer:
@@ -5257,16 +5270,9 @@ def test_writer_discards_without_uploading_on_context_error(
 def test_writer_garbage_collection_discards_without_uploading(
     mock_drive, monkeypatch, mode
 ):
-    drive, _ = mock_drive()
-    fs = filesystem(drive)
-    uploads = []
-    monkeypatch.setattr(
-        fs,
-        "upload_fobj",
-        lambda body, path: uploads.append((path, body.read())),
-    )
+    fs, uploads = _recording_fs(mock_drive, monkeypatch)
     writer = fs.open("root/file", mode)
-    spool = writer.buffer if mode == "wb" else writer.buffer.buffer
+    spool = _writer_spool(writer)
     writer.write(b"partial" if mode == "wb" else "partial")
     del writer
     gc.collect()
@@ -5274,51 +5280,58 @@ def test_writer_garbage_collection_discards_without_uploading(
     assert not uploads
 
 
+@pytest.mark.parametrize(
+    ("mode", "compression"),
+    [
+        ("wb", None),
+        ("wt", None),
+        ("wb", "gzip"),
+        ("wt", "gzip"),
+    ],
+)
 def test_writer_autocommit_false_defers_upload_until_commit_or_discard(
-    mock_drive, monkeypatch
+    mock_drive, monkeypatch, mode, compression
 ):
-    drive, _ = mock_drive()
-    fs = filesystem(drive)
-    uploads = []
-    monkeypatch.setattr(
-        fs,
-        "upload_fobj",
-        lambda body, path: uploads.append((path, body.read())),
-    )
+    fs, uploads = _recording_fs(mock_drive, monkeypatch)
+    staged = b"staged" if "b" in mode else "staged"
+    unused = b"unused" if "b" in mode else "unused"
 
-    with fs.open("root/committed", "wb", autocommit=False) as committed:
-        committed.write(b"staged")
+    with fs.open(
+        "root/committed", mode, compression=compression, autocommit=False
+    ) as committed:
+        committed.write(staged)
+        committed_spool = _writer_spool(committed)
     assert committed.closed
-    assert not committed.buffer.closed
+    assert not committed_spool.closed
     assert not uploads
     with pytest.raises(ValueError, match="closed"):
-        committed.write(b"more")
+        committed.write(staged)
     committed.commit()
-    assert committed.buffer.closed
-    assert uploads == [("root/committed", b"staged")]
+    assert committed_spool.closed
+    assert len(uploads) == 1
+    path, uploaded = uploads[0]
+    assert path == "root/committed"
+    decoded = gzip.decompress(uploaded) if compression == "gzip" else uploaded
+    assert decoded == b"staged"
     committed.commit()
     committed.discard()
-    assert uploads == [("root/committed", b"staged")]
+    assert len(uploads) == 1
 
-    with fs.open("root/discarded", "wb", autocommit=False) as discarded:
-        discarded.write(b"unused")
+    with fs.open(
+        "root/discarded", mode, compression=compression, autocommit=False
+    ) as discarded:
+        discarded.write(unused)
+        discarded_spool = _writer_spool(discarded)
     assert discarded.closed
-    assert not discarded.buffer.closed
+    assert not discarded_spool.closed
     discarded.discard()
-    assert discarded.buffer.closed
+    assert discarded_spool.closed
     discarded.commit()
-    assert uploads == [("root/committed", b"staged")]
+    assert len(uploads) == 1
 
 
 def test_transaction_commits_on_clean_exit(mock_drive, monkeypatch):
-    drive, _ = mock_drive()
-    fs = filesystem(drive)
-    uploads = []
-    monkeypatch.setattr(
-        fs,
-        "upload_fobj",
-        lambda body, path: uploads.append((path, body.read())),
-    )
+    fs, uploads = _recording_fs(mock_drive, monkeypatch)
     with fs.transaction:
         with fs.open("root/bin", "wb") as f:
             f.write(b"bin-data")
@@ -5330,46 +5343,30 @@ def test_transaction_commits_on_clean_exit(mock_drive, monkeypatch):
 
 
 def test_transaction_discards_all_files_on_exception(mock_drive, monkeypatch):
-    drive, _ = mock_drive()
-    fs = filesystem(drive)
-    uploads = []
-    monkeypatch.setattr(
-        fs,
-        "upload_fobj",
-        lambda body, path: uploads.append((path, body.read())),
-    )
+    fs, uploads = _recording_fs(mock_drive, monkeypatch)
     spools = []
     errors = []
     try:
         with fs.transaction:
             with fs.open("root/bin", "wb") as f:
                 f.write(b"bin-data")
-                spools.append(f.buffer)
+                spools.append(_writer_spool(f))
             with fs.open("root/txt", "w", encoding="utf-8") as f:
                 f.write("txt-data")
-                spools.append(f.buffer.buffer)
+                spools.append(_writer_spool(f))
             raise RuntimeError("abort")
     except RuntimeError as exc:
         errors.append(str(exc))
     assert errors == ["abort"]
-    bin_spool, txt_spool = spools
     assert not uploads
-    assert bin_spool.closed
-    assert txt_spool.closed
+    assert all(spool.closed for spool in spools)
     assert not fs._intrans
 
 
 def test_transaction_skips_writer_discarded_by_caught_inner_error(
     mock_drive, monkeypatch
 ):
-    drive, _ = mock_drive()
-    fs = filesystem(drive)
-    uploads = []
-    monkeypatch.setattr(
-        fs,
-        "upload_fobj",
-        lambda body, path: uploads.append((path, body.read())),
-    )
+    fs, uploads = _recording_fs(mock_drive, monkeypatch)
     with fs.transaction:
         try:
             with fs.open("root/bad.txt", "w", encoding="utf-8") as f:
@@ -5382,19 +5379,66 @@ def test_transaction_skips_writer_discarded_by_caught_inner_error(
     assert uploads == [("root/good.txt", b"complete")]
 
 
+def test_transaction_finalizes_unclosed_text_and_compressed_writers(
+    mock_drive, monkeypatch
+):
+    fs, uploads = _recording_fs(mock_drive, monkeypatch)
+    unraisables = []
+    monkeypatch.setattr(sys, "unraisablehook", unraisables.append)
+
+    with fs.transaction:
+        txt = fs.open("root/open.txt", "w", encoding="utf-8")
+        txt.write("unclosed-txt")
+        gz = fs.open("root/open.gz", "wb", compression="gzip")
+        gz.write(b"unclosed-gz")
+        xz_txt = fs.open(
+            "root/open.txt.xz", "wt", compression="xz", encoding="utf-8"
+        )
+        xz_txt.write("unclosed-xz-txt")
+        assert not uploads
+    assert [path for path, _ in uploads] == [
+        "root/open.txt",
+        "root/open.gz",
+        "root/open.txt.xz",
+    ]
+    assert uploads[0][1] == b"unclosed-txt"
+    assert gzip.decompress(uploads[1][1]) == b"unclosed-gz"
+    assert lzma.decompress(uploads[2][1]) == b"unclosed-xz-txt"
+    assert txt.closed and gz.closed and xz_txt.closed
+    del txt, gz, xz_txt
+    gc.collect()
+    assert not unraisables
+
+    uploads.clear()
+    spools = []
+    errors = []
+    try:
+        with fs.transaction:
+            open_txt = fs.open("root/abort.txt", "w", encoding="utf-8")
+            open_txt.write("aborted-txt")
+            spools.append(_writer_spool(open_txt))
+            open_gz = fs.open("root/abort.gz", "wb", compression="gzip")
+            open_gz.write(b"aborted-gz")
+            spools.append(_writer_spool(open_gz))
+            raise RuntimeError("abort")
+    except RuntimeError as exc:
+        errors.append(str(exc))
+    assert errors == ["abort"]
+    assert not uploads
+    assert all(spool.closed for spool in spools)
+    del open_txt, open_gz
+    gc.collect()
+    assert not unraisables
+
+
 def test_open_text_invalid_encoding_discards_buffered_writer(
     mock_drive, monkeypatch
 ):
-    drive, _ = mock_drive()
-    fs = filesystem(drive)
-    uploads = []
-    monkeypatch.setattr(
-        fs,
-        "upload_fobj",
-        lambda body, path: uploads.append((path, body.read())),
-    )
-    with pytest.raises(LookupError):
-        fs.open("root/file.txt", "w", encoding="no-such-encoding")
+    fs, uploads = _recording_fs(mock_drive, monkeypatch)
+    with fs.transaction:
+        with pytest.raises(LookupError):
+            fs.open("root/file.txt", "w", encoding="no-such-encoding")
+        assert not fs.transaction.files
     gc.collect()
     assert not uploads
 
@@ -5410,14 +5454,7 @@ def test_open_text_invalid_encoding_discards_buffered_writer(
 def test_compressed_writer_uploads_once_and_decompresses(
     mock_drive, monkeypatch, compression, decompress
 ):
-    drive, _ = mock_drive()
-    fs = filesystem(drive)
-    uploads = []
-    monkeypatch.setattr(
-        fs,
-        "upload_fobj",
-        lambda body, path: uploads.append((path, body.read())),
-    )
+    fs, uploads = _recording_fs(mock_drive, monkeypatch)
     payload = b"compressed payload " * 64
     with fs.open("root/data.bin", "wb", compression=compression) as writer:
         writer.write(payload)
@@ -5433,14 +5470,7 @@ def test_compressed_writer_uploads_once_and_decompresses(
 def test_compressed_text_and_inferred_writer_uploads_once(
     mock_drive, monkeypatch
 ):
-    drive, _ = mock_drive()
-    fs = filesystem(drive)
-    uploads = []
-    monkeypatch.setattr(
-        fs,
-        "upload_fobj",
-        lambda body, path: uploads.append((path, body.read())),
-    )
+    fs, uploads = _recording_fs(mock_drive, monkeypatch)
     with fs.open(
         "root/notes.txt.gz", "wt", compression="infer", encoding="utf-8"
     ) as writer:
@@ -5455,16 +5485,9 @@ def test_compressed_text_and_inferred_writer_uploads_once(
 def test_compressed_writer_discards_on_error_and_gc(
     mock_drive, monkeypatch, compression
 ):
-    drive, _ = mock_drive()
-    fs = filesystem(drive)
-    uploads = []
-    monkeypatch.setattr(
-        fs,
-        "upload_fobj",
-        lambda body, path: uploads.append((path, body.read())),
-    )
+    fs, uploads = _recording_fs(mock_drive, monkeypatch)
     writer = fs.open("root/data.bin", "wb", compression=compression)
-    spool = writer._raw.buffer
+    spool = _writer_spool(writer)
     errors = []
     try:
         with writer:
@@ -5479,7 +5502,7 @@ def test_compressed_writer_discards_on_error_and_gc(
     assert not uploads
 
     abandoned = fs.open("root/abandoned.bin", "wb", compression=compression)
-    abandoned_spool = abandoned._raw.buffer
+    abandoned_spool = _writer_spool(abandoned)
     abandoned.write(b"partial")
     del abandoned
     gc.collect()
@@ -5490,16 +5513,9 @@ def test_compressed_writer_discards_on_error_and_gc(
 def test_compressed_text_writer_discards_on_error_and_invalid_codec(
     mock_drive, monkeypatch
 ):
-    drive, _ = mock_drive()
-    fs = filesystem(drive)
-    uploads = []
-    monkeypatch.setattr(
-        fs,
-        "upload_fobj",
-        lambda body, path: uploads.append((path, body.read())),
-    )
+    fs, uploads = _recording_fs(mock_drive, monkeypatch)
     writer = fs.open("root/bad.txt.gz", "wt", compression="gzip")
-    spool = writer.buffer._raw.buffer
+    spool = _writer_spool(writer)
     errors = []
     try:
         with writer:
@@ -5512,21 +5528,65 @@ def test_compressed_text_writer_discards_on_error_and_invalid_codec(
     assert spool.closed
     assert not uploads
 
-    with pytest.raises(ValueError, match="not supported"):
-        fs.open("root/file.bin", "wb", compression="no-such-codec")
+    with fs.transaction:
+        with pytest.raises(ValueError, match="not supported"):
+            fs.open("root/file.bin", "wb", compression="no-such-codec")
+        assert not fs.transaction.files
     gc.collect()
     assert not uploads
 
 
+def test_compressed_writer_handles_failing_compressor_close(
+    mock_drive, monkeypatch
+):
+    class FailingCloseCompressor:
+        closed = False
+
+        def __init__(self, raw, mode="w"):
+            self._raw = raw
+            self.close_calls = 0
+            self.flush_calls = 0
+
+        def writable(self):
+            return True
+
+        def write(self, data):
+            return self._raw.write(data)
+
+        def flush(self):
+            self.flush_calls += 1
+            self._raw.flush()
+
+        def close(self):
+            self.close_calls += 1
+            raise OSError("codec close failed")
+
+    fs, uploads = _recording_fs(mock_drive, monkeypatch)
+    monkeypatch.setitem(compr, "failing-close", FailingCloseCompressor)
+
+    discarded = fs.open("root/discard", "wb", compression="failing-close")
+    discarded.write(b"partial")
+    discarded.discard()
+    assert discarded.closed
+    assert discarded._raw.closed
+    assert _writer_spool(discarded).closed
+    assert discarded._compressed.close_calls == 1
+    assert discarded._compressed.flush_calls == 0
+
+    closed = fs.open("root/close", "wb", compression="failing-close")
+    closed.write(b"partial")
+    with pytest.raises(OSError, match="codec close failed"):
+        closed.close()
+    assert closed.closed
+    assert closed._raw.closed
+    assert _writer_spool(closed).closed
+    assert closed._compressed.close_calls == 1
+    assert closed._compressed.flush_calls == 0
+    assert not uploads
+
+
 def test_compressed_writer_respects_transactions(mock_drive, monkeypatch):
-    drive, _ = mock_drive()
-    fs = filesystem(drive)
-    uploads = []
-    monkeypatch.setattr(
-        fs,
-        "upload_fobj",
-        lambda body, path: uploads.append((path, body.read())),
-    )
+    fs, uploads = _recording_fs(mock_drive, monkeypatch)
     with fs.transaction:
         with fs.open("root/a.gz", "wb", compression="gzip") as f:
             f.write(b"tx-bin")
@@ -5548,7 +5608,7 @@ def test_compressed_writer_respects_transactions(mock_drive, monkeypatch):
         with fs.transaction:
             with fs.open("root/abort.bz2", "wb", compression="bz2") as f:
                 f.write(b"aborted")
-                spools.append(f._raw.buffer)
+                spools.append(_writer_spool(f))
             raise RuntimeError("abort")
     except RuntimeError as exc:
         errors.append(str(exc))
@@ -5569,14 +5629,7 @@ def test_compressed_writer_respects_transactions(mock_drive, monkeypatch):
 def test_open_file_wrapper_uploads_on_clean_exit(
     mock_drive, monkeypatch, mode, compression
 ):
-    drive, _ = mock_drive()
-    fs = filesystem(drive)
-    uploads = []
-    monkeypatch.setattr(
-        fs,
-        "upload_fobj",
-        lambda body, path: uploads.append((path, body.read())),
-    )
+    fs, uploads = _recording_fs(mock_drive, monkeypatch)
     with OpenFile(
         fs, "root/wrapped", mode=mode, compression=compression
     ) as writer:
@@ -5657,14 +5710,7 @@ def test_open_file_wrapper_error_leaves_existing_drive_file_unchanged(
 def test_open_file_wrapper_inside_except_handler_and_transaction(
     mock_drive, monkeypatch
 ):
-    drive, _ = mock_drive()
-    fs = filesystem(drive)
-    uploads = []
-    monkeypatch.setattr(
-        fs,
-        "upload_fobj",
-        lambda body, path: uploads.append((path, body.read())),
-    )
+    fs, uploads = _recording_fs(mock_drive, monkeypatch)
     try:
         raise ValueError("outer")
     except ValueError:
