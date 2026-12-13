@@ -153,6 +153,9 @@ def ValidateSettings(data):
     _ValidateSettingsStruct(data, SETTINGS_STRUCT)
 
 
+_MISSING = object()
+
+
 def _ValidateSettingsStruct(data, struct):
     """Validates if provided data fits provided structure.
 
@@ -162,13 +165,24 @@ def _ValidateSettingsStruct(data, struct):
     :type struct: dict.
     :raises: InvalidConfigError
     """
+    validated: set[str] = set()
     # Validate required elements and any optional elements that are provided.
     for key in struct:
-        if struct[key]["required"] or (key in data and data[key] is not None):
-            _ValidateSettingsElement(data, struct, key)
+        if key in validated:
+            continue
+        if struct[key]["required"]:
+            _ValidateSettingsElement(data, struct, key, validated)
+        elif key in data:
+            value = data[key]
+            if value is not None:
+                _ValidateSettingsElement(
+                    data, struct, key, validated, value=value
+                )
 
 
-def _ValidateSettingsElement(data, struct, key):
+def _ValidateSettingsElement(
+    data, struct, key, validated=None, value=_MISSING
+):
     """Validates if provided element of settings data fits provided structure.
 
     :param data: dictionary containing settings.
@@ -177,10 +191,18 @@ def _ValidateSettingsElement(data, struct, key):
     :type struct: dict.
     :param key: key of the settings element to validate.
     :type key: str.
+    :param validated: keys already validated for this mapping.
+    :type validated: set[str] | None.
+    :param value: pre-fetched value for key when already read from data.
     :raises: InvalidConfigError
     """
+    if validated is not None:
+        if key in validated:
+            return
+        validated.add(key)
     # Check if data exists. If not, check if default value exists.
-    value = data.get(key)
+    if value is _MISSING:
+        value = data.get(key)
     data_type = struct[key]["type"]
     if value is None:
         try:
@@ -201,10 +223,10 @@ def _ValidateSettingsElement(data, struct, key):
         raise InvalidConfigError(f"Setting {key} cannot be empty")
     # If type of this data is dict, check if structure of the data is valid.
     if data_type is dict:
-        _ValidateSettingsStruct(data[key], struct[key]["struct"])
+        _ValidateSettingsStruct(value, struct[key]["struct"])
     # If type of this data is list, check if all values in the list is valid.
     elif data_type is list:
-        for element in data[key]:
+        for element in value:
             if not isinstance(element, struct[key]["struct"]):
                 raise InvalidConfigError(
                     f"Setting {key} should be list of {struct[key]['struct']}"
@@ -215,4 +237,7 @@ def _ValidateSettingsElement(data, struct, key):
         for dependency in dependencies:
             if value == dependency["value"]:
                 for reqkey in dependency["attribute"]:
-                    _ValidateSettingsElement(data, struct, reqkey)
+                    if validated is None or reqkey not in validated:
+                        _ValidateSettingsElement(
+                            data, struct, reqkey, validated
+                        )

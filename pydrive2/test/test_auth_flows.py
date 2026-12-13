@@ -46,6 +46,7 @@ from pydrive2.settings import (
     InvalidConfigError,
     SettingsError,
     ValidateSettings,
+    _ValidateSettingsElement,
 )
 from pydrive2.test import test_util
 from pydrive2.test.test_util import pydrive_retry
@@ -2164,6 +2165,89 @@ def test_client_config_defaults_to_google_oauth2_token_uri():
         }
     )
     assert auth.settings["client_config"]["token_uri"] == TOKEN_URI
+
+
+def test_validate_settings_visits_each_supplied_key_once(monkeypatch):
+    class _CountingDict(dict):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.reads = []
+
+        def __getitem__(self, key):
+            self.reads.append(key)
+            return super().__getitem__(key)
+
+        def get(self, key, default=None):
+            self.reads.append(key)
+            return super().get(key, default)
+
+    visits = []
+    orig_validate_element = _ValidateSettingsElement
+
+    def tracked_validate_element(data, struct, key, *args, **kwargs):
+        visits.append((id(data), key))
+        return orig_validate_element(data, struct, key, *args, **kwargs)
+
+    monkeypatch.setattr(
+        "pydrive2.settings._ValidateSettingsElement", tracked_validate_element
+    )
+
+    nested_client = _CountingDict(
+        {"client_id": "id", "client_secret": "secret"}
+    )
+    settings = _CountingDict(
+        {
+            "client_config_backend": "settings",
+            "client_config": nested_client,
+            "save_credentials": True,
+            "save_credentials_backend": "dictionary",
+            "save_credentials_dict": {},
+            "save_credentials_key": "user",
+            "get_refresh_token": True,
+        }
+    )
+
+    ValidateSettings(settings)
+
+    top_visits = [
+        key for mapping_id, key in visits if mapping_id == id(settings)
+    ]
+    nested_visits = [
+        key for mapping_id, key in visits if mapping_id == id(nested_client)
+    ]
+    assert len(top_visits) == len(set(top_visits))
+    assert set(top_visits) == {
+        "client_config_backend",
+        "client_config",
+        "save_credentials",
+        "save_credentials_backend",
+        "save_credentials_dict",
+        "save_credentials_key",
+        "get_refresh_token",
+        "oauth_scope",
+    }
+    assert len(nested_visits) == len(set(nested_visits))
+    assert set(nested_visits) == {
+        "client_id",
+        "client_secret",
+        "auth_uri",
+        "token_uri",
+        "redirect_uri",
+    }
+    for key in (
+        "client_config_backend",
+        "client_config",
+        "save_credentials",
+        "save_credentials_backend",
+        "save_credentials_dict",
+        "save_credentials_key",
+        "get_refresh_token",
+    ):
+        assert settings.reads.count(key) == 1
+    for key in ("client_id", "client_secret"):
+        assert nested_client.reads.count(key) == 1
+    assert settings["oauth_scope"] == [DRIVE_SCOPE]
+    assert nested_client["token_uri"] == TOKEN_URI
 
 
 CLIENT_SETTINGS = {
