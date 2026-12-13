@@ -1181,7 +1181,9 @@ class GDriveFileSystem(AbstractFileSystem):
         self._creation_locks: WeakValueDictionary = WeakValueDictionary()
         self._move_targets: dict[str, _MoveTarget] = {}
         self._alias_ids: dict[str, str] = {}
-        self._forget_new_ids()
+        self._new_ids: dict[
+            int, dict[str, tuple[deque[str], threading.Lock]]
+        ] = {}
 
         if not google_auth:
             if use_service_account:
@@ -1647,51 +1649,40 @@ class GDriveFileSystem(AbstractFileSystem):
             logger.warning("Skipping %s: %s", download.path, message)
             raise _SkippedDownload from exc
 
-    def _forget_new_ids(self):
-        self._new_ids: dict[str, deque[str]] = {
-            "files": deque(),
-            "shortcuts": deque(),
-        }
-        self._new_ids_lock = threading.Lock()
-        self._new_ids_refill_locks: dict[str, threading.Lock] = {
-            "files": threading.Lock(),
-            "shortcuts": threading.Lock(),
-        }
-        self._new_ids_pid = os.getpid()
-
-    def _reset_new_ids_if_forked(self):
-        if self._new_ids_pid != os.getpid():
+    def _new_id_pool(self, kind):
+        pid = os.getpid()
+        by_kind = self._new_ids.get(pid)
+        if by_kind is None:
             # A forked child must not reuse IDs or locks inherited from a parent.
-            self._forget_new_ids()
-
-    def _take_new_id(self, kind):
-        self._reset_new_ids_if_forked()
-        with self._new_ids_lock:
-            ids = self._new_ids[kind]
-            if ids:
-                return ids.popleft()
-        return None
+            created = {
+                "files": (deque[str](), threading.Lock()),
+                "shortcuts": (deque[str](), threading.Lock()),
+            }
+            by_kind = self._new_ids.setdefault(pid, created)
+            if by_kind is created:
+                for old_pid in tuple(self._new_ids):
+                    if old_pid != pid:
+                        self._new_ids.pop(old_pid, None)
+        return by_kind[kind]
 
     def _new_id(self, kind):
         """Take one of the IDs Drive generated for items created here."""
-        if (new_id := self._take_new_id(kind)) is not None:
-            return new_id
+        ids, lock = self._new_id_pool(kind)
+        with lock:
+            if ids:
+                return ids.popleft()
         space = self._list_params.get("spaces", "drive")
 
         @_gdrive_retry_repeatable
         def refill():
-            self._reset_new_ids_if_forked()
-            with self._new_ids_refill_locks[kind]:
-                if (new_id := self._take_new_id(kind)) is not None:
-                    return new_id
-                generated = self.client._GenerateIds(
-                    _NEW_ID_BATCH, space, kind
-                )
-                self._reset_new_ids_if_forked()
-                with self._new_ids_lock:
-                    ids = self._new_ids[kind]
-                    ids.extend(generated)
+            ids, lock = self._new_id_pool(kind)
+            with lock:
+                if ids:
                     return ids.popleft()
+                ids.extend(
+                    self.client._GenerateIds(_NEW_ID_BATCH, space, kind)
+                )
+                return ids.popleft()
 
         return refill()
 

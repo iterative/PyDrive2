@@ -22,7 +22,7 @@ from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import pairwise
 from pathlib import PurePosixPath
-from threading import Event, Thread
+from threading import Barrier, Event, Thread
 from urllib.parse import urlsplit
 
 import certifi
@@ -6560,107 +6560,100 @@ def test_one_request_for_ids_covers_many_new_folders(mock_drive):
 
 def test_generate_ids_requests_batch_of_1000_with_ids_field(mock_drive):
     id_requests = []
-    drive, _ = mock_drive(
-        on_request=lambda request: (
-            id_requests.append(request)
-            if urlsplit(request[0]).path.endswith("/generateIds")
-            else None
-        ),
-    )
+    drive, _ = mock_drive(on_request=id_requests.append)
     fs = filesystem(drive)
-    ids = [fs._new_id("files") for _ in range(105)]
-    assert len(set(ids)) == 105
+    ids = [fs._new_id("files") for _ in range(1000)]
+    assert len(set(ids)) == 1000
     assert len(id_requests) == 1
+    assert urlsplit(id_requests[0][0]).path.endswith("/generateIds")
     params = query(id_requests[0])
     assert params["count"] == ["1000"]
     assert params["fields"] == ["ids"]
     assert params["type"] == ["files"]
     assert params["space"] == ["drive"]
+    assert fs._new_id("files") == "new-1001"
+    assert len(id_requests) == 2
 
 
 @pytest.mark.parametrize(
     "held",
-    ["none", "ids_lock", "refill_lock", "both"],
+    [(), ("files",), ("shortcuts",), ("files", "shortcuts")],
 )
 def test_post_fork_new_id_resets_inherited_locks_and_queues(
     mock_drive, monkeypatch, held
 ):
     id_requests = []
-    drive, _ = mock_drive(
-        on_request=lambda request: (
-            id_requests.append(request)
-            if urlsplit(request[0]).path.endswith("/generateIds")
-            else None
-        ),
-    )
+    drive, _ = mock_drive(on_request=id_requests.append)
     fs = filesystem(drive)
     parent_pid = os.getpid()
-    parent_id = fs._new_id("files")
-    assert parent_id == "new-1"
-    fs._new_ids["shortcuts"].append("parent-shortcut")
+    assert fs._new_id("files") == "new-1"
+    parent_pools = fs._new_ids[parent_pid]
+    parent_pools["shortcuts"][0].append("parent-shortcut")
 
-    old_ids_lock = fs._new_ids_lock
-    old_refill_locks = dict(fs._new_ids_refill_locks)
     acquired = []
-    if held in ("ids_lock", "both"):
-        old_ids_lock.acquire()
-        acquired.append(old_ids_lock)
-    if held in ("refill_lock", "both"):
-        old_refill_locks["files"].acquire()
-        acquired.append(old_refill_locks["files"])
-        old_refill_locks["shortcuts"].acquire()
-        acquired.append(old_refill_locks["shortcuts"])
+    for kind in held:
+        lock = parent_pools[kind][1]
+        lock.acquire()
+        acquired.append(lock)
 
     child_pid = parent_pid + 1
     monkeypatch.setattr(os, "getpid", lambda: child_pid)
     http = drive.auth.thread_local.http
-    result = []
+    barrier = Barrier(4)
+    results = []
 
     def child_call():
         drive.auth.thread_local.http = http
-        result.append(fs._new_id("files"))
+        barrier.wait(timeout=2)
+        results.append(fs._new_id("files"))
 
-    worker = Thread(target=child_call, daemon=True)
+    workers = [Thread(target=child_call, daemon=True) for _ in range(4)]
     try:
-        worker.start()
-        worker.join(timeout=2)
-        assert not worker.is_alive(), (
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=2)
+        assert all(not worker.is_alive() for worker in workers), (
             f"_new_id blocked on inherited lock ({held})"
         )
     finally:
+        barrier.abort()
         for lock in acquired:
             lock.release()
-        worker.join(timeout=2)
+        for worker in workers:
+            worker.join(timeout=2)
 
-    assert result == ["new-1001"]
-    assert fs._new_ids_pid == child_pid
-    assert fs._new_ids_lock is not old_ids_lock
-    assert fs._new_ids_refill_locks["files"] is not old_refill_locks["files"]
-    assert (
-        fs._new_ids_refill_locks["shortcuts"]
-        is not old_refill_locks["shortcuts"]
-    )
-    assert list(fs._new_ids["shortcuts"]) == []
+    assert set(results) == {"new-1001", "new-1002", "new-1003", "new-1004"}
+    assert list(fs._new_ids) == [child_pid]
+    child_pools = fs._new_ids[child_pid]
+    assert child_pools["files"][1] is not parent_pools["files"][1]
+    assert child_pools["shortcuts"][1] is not parent_pools["shortcuts"][1]
+    assert list(child_pools["shortcuts"][0]) == []
     assert len(id_requests) == 2
 
 
+@pytest.mark.parametrize("refill_during_sleep", [False, True])
 def test_new_id_releases_locks_during_list_params_and_retry_sleep(
-    mock_drive, mocker
+    mock_drive, mocker, refill_during_sleep
 ):
     lock_states = []
     drive, _ = mock_drive(response({"mimeType": FOLDER_MIME_TYPE}))
     fs = filesystem(drive, "folder-id")
 
+    def snapshot(stage):
+        pools = fs._new_ids[os.getpid()]
+        lock_states.append(
+            (
+                stage,
+                pools["files"][1].locked(),
+                pools["shortcuts"][1].locked(),
+            )
+        )
+
     orig_root_meta = fs._get_root_metadata
 
     def check_root_meta(*args, **kwargs):
-        lock_states.append(
-            (
-                "list_params",
-                fs._new_ids_lock.locked(),
-                fs._new_ids_refill_locks["files"].locked(),
-            )
-        )
+        snapshot("list_params")
         return orig_root_meta(*args, **kwargs)
 
     mocker.patch.object(fs, "_get_root_metadata", side_effect=check_root_meta)
@@ -6670,7 +6663,7 @@ def test_new_id_releases_locks_during_list_params_and_retry_sleep(
 
     def flaky_generate(count, space, kind):
         attempts.append(kind)
-        assert not fs._new_ids_lock.locked()
+        snapshot("generate")
         if len(attempts) == 1:
             raise TimeoutError("transient generateIds timeout")
         return orig_generate(count, space, kind)
@@ -6678,21 +6671,21 @@ def test_new_id_releases_locks_during_list_params_and_retry_sleep(
     mocker.patch.object(fs.client, "_GenerateIds", side_effect=flaky_generate)
 
     def check_sleep(_seconds):
-        lock_states.append(
-            (
-                "sleep",
-                fs._new_ids_lock.locked(),
-                fs._new_ids_refill_locks["files"].locked(),
-            )
-        )
+        snapshot("sleep")
+        if refill_during_sleep:
+            assert fs._new_id("files") == "new-1"
 
     mocker.patch("time.sleep", side_effect=check_sleep)
 
-    assert fs._new_id("files") == "new-1"
+    expected = "new-2" if refill_during_sleep else "new-1"
+    assert fs._new_id("files") == expected
     assert len(attempts) == 2
     assert lock_states == [
         ("list_params", False, False),
+        ("generate", True, False),
         ("sleep", False, False),
+        *([("list_params", False, False)] if refill_during_sleep else []),
+        ("generate", True, False),
     ]
 
 
@@ -6703,10 +6696,11 @@ def test_new_id_allows_concurrent_kinds_and_deduplicates_same_kind_refill(
     fs = filesystem(drive)
 
     files_started = Event()
+    second_started = Event()
     release_files = Event()
     calls = []
 
-    def generate(count, space, kind):
+    def generate(_count, _space, kind):
         calls.append(kind)
         if kind == "files":
             files_started.set()
@@ -6716,13 +6710,18 @@ def test_new_id_allows_concurrent_kinds_and_deduplicates_same_kind_refill(
 
     mocker.patch.object(fs.client, "_GenerateIds", side_effect=generate)
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    def second_file_call():
+        second_started.set()
+        return fs._new_id("files")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
         first_file = pool.submit(fs._new_id, "files")
         assert files_started.wait(5)
-        second_file = pool.submit(fs._new_id, "files")
-        # Shortcut refill must not block on the in-flight files refill.
-        shortcut_id = fs._new_id("shortcuts")
-        assert shortcut_id == "shortcut-0"
+        second_file = pool.submit(second_file_call)
+        assert second_started.wait(5)
+        # Shortcut refill and cached pops must not block on files refill.
+        assert fs._new_id("shortcuts") == "shortcut-0"
+        assert fs._new_id("shortcuts") == "shortcut-1"
         release_files.set()
         got_files = {
             first_file.result(timeout=5),
