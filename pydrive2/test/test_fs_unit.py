@@ -446,8 +446,17 @@ def test_find_deduplicates_names_to_match_detailed_keys(
     mixed_file = dict(file_a, name="mixed", id="M1", parents=["root"])
     mixed_dir = dict(folder("mixed", mixed_dir_id), parents=["root"])
     inside = dict(file_a, name="inside.txt", id="I1", parents=[mixed_dir_id])
+    slash_file = dict(file_a, name="dir/same.txt", id="SL", parents=["root"])
 
-    root_items = [file_a, file_b, dir_1, dir_2, mixed_file, mixed_dir]
+    root_items = [
+        file_a,
+        file_b,
+        dir_1,
+        dir_2,
+        mixed_file,
+        mixed_dir,
+        slash_file,
+    ]
     level_1 = [nested_1, nested_2, sub_1, sub_2, inside]
     cold_pages = [listing(*root_items), listing(*level_1), listing()]
     warm_pages = [listing(*root_items, *level_1)]

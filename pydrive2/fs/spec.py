@@ -2151,8 +2151,8 @@ class GDriveFileSystem(AbstractFileSystem):
             contents.sort(key=lambda entry: entry["name"])
             return {entry["name"]: entry for entry in _drain(contents)}
         contents.sort()
-        # Deduplicate only at the result boundary so transfer/removal planners
-        # still observe distinct Drive IDs sharing one display name.
+        # Deduplicate after sorting; the walk above still records every Drive ID
+        # in transfer listings and the directory cache without a per-folder sort.
         return [name for name, _ in groupby(contents)]
 
     def _plan_transfer(
