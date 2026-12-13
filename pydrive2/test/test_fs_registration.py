@@ -33,18 +33,27 @@ def test_fsspec_discovers_backend_without_eager_import():
     )
 
 
-def test_fs_import_defers_cold_path_dependencies():
+def test_fs_import_defers_cold_path_dependencies(tmp_path):
     subprocess.run(
         [
             sys.executable,
             "-c",
             (
-                "import sys\n"
+                "import os, sys\n"
                 "import pydrive2.fs\n"
                 "from pydrive2.auth import GoogleAuth\n"
+                "from pydrive2.settings import LoadSettingsFile, SettingsError\n"
                 "assert 'pydrive2.auth' in sys.modules\n"
                 "assert 'pydrive2.settings' in sys.modules\n"
+                "os.chdir(sys.argv[1])\n"
                 "GoogleAuth(settings_file=None)\n"
+                "GoogleAuth()\n"
+                "try:\n"
+                "    LoadSettingsFile('missing.yaml')\n"
+                "except SettingsError:\n"
+                "    pass\n"
+                "else:\n"
+                "    raise AssertionError('expected SettingsError')\n"
                 "for module in (\n"
                 "    'cryptography.hazmat.primitives.serialization.pkcs12',\n"
                 "    'google_auth_oauthlib',\n"
@@ -54,9 +63,36 @@ def test_fs_import_defers_cold_path_dependencies():
                 "):\n"
                 "    assert module not in sys.modules, module"
             ),
+            str(tmp_path),
         ],
         check=True,
     )
+
+
+def test_load_settings_file_passes_stream_to_yaml(tmp_path, monkeypatch):
+    import yaml
+
+    from pydrive2.settings import LoadSettingsFile
+
+    path = tmp_path / "settings.yaml"
+    path.write_text("get_refresh_token: true\n", encoding="utf-8")
+
+    observed = []
+    real_load = yaml.load
+
+    def spy_load(stream, *, Loader):
+        observed.append((stream, stream.closed))
+        return real_load(stream, Loader=Loader)
+
+    monkeypatch.setattr(yaml, "load", spy_load)
+
+    data = LoadSettingsFile(path)
+    assert data == {"get_refresh_token": True}
+    assert len(observed) == 1
+    stream, was_closed = observed[0]
+    assert isinstance(stream, io.IOBase)
+    assert not was_closed
+    assert stream.closed
 
 
 @pytest.mark.parametrize(

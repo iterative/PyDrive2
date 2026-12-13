@@ -107,26 +107,28 @@ def LoadSettingsFile(filename=SETTINGS_FILE):
     """
     try:
         with open(filename, "rb") as stream:
-            content = stream.read()
+            import yaml
+
+            loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+            try:
+                data = yaml.load(stream, Loader=loader)
+            except (yaml.YAMLError, ValueError) as exc:
+                # The parser's own message can quote the file, which may hold secrets.
+                problem = type(exc).__name__
+                mark = getattr(exc, "problem_mark", None)
+                if mark is not None:
+                    problem += (
+                        f" at line {mark.line + 1}, column {mark.column + 1}"
+                    )
+                raise SettingsError(
+                    f"Cannot read settings file {filename}: invalid YAML ({problem})"
+                ) from None
+    except SettingsError:
+        raise
     except OSError as exc:
         raise SettingsError(
             f"Cannot read settings file {filename}: {exc.strerror or exc}"
         ) from exc
-
-    import yaml
-
-    loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
-    try:
-        data = yaml.load(content, Loader=loader)
-    except (yaml.YAMLError, ValueError) as exc:
-        # The parser's own message can quote the file, which may hold secrets.
-        problem = type(exc).__name__
-        mark = getattr(exc, "problem_mark", None)
-        if mark is not None:
-            problem += f" at line {mark.line + 1}, column {mark.column + 1}"
-        raise SettingsError(
-            f"Cannot read settings file {filename}: invalid YAML ({problem})"
-        ) from None
     if data is not None and not isinstance(data, dict):
         raise SettingsError(
             f"Settings file {filename} must hold a mapping of settings"
