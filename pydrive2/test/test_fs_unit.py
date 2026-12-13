@@ -5625,16 +5625,13 @@ def test_makedirs_rejects_invalid_parent_id_before_creation(
     assert [request[1] for request in requests] == ["GET"]
 
 
-def test_makedirs_rechecks_mount_after_cache_invalidation_before_creating(
-    mock_drive,
-):
+def test_makedirs_checks_a_previously_valid_mount_before_creating(mock_drive):
     root = {"mimeType": FOLDER_MIME_TYPE}
     drive, requests = mock_drive(
         response(root), response(dict(root, trashed=True))
     )
     fs = filesystem(drive, "FolderID")
     fs.makedirs("FolderID", exist_ok=True)
-    fs.invalidate_cache("FolderID")
     with pytest.raises(FileNotFoundError):
         fs.makedirs("FolderID/sub")
     assert [request[1] for request in requests] == ["GET", "GET"]
@@ -7871,59 +7868,76 @@ def test_rm_refreshes_a_glob_expanded_mount_before_deleting_children(
     assert all(method == "GET" for _, method, *_ in requests)
 
 
-def test_mkdir_reuses_warm_folder_id_mount_while_bare_root_refreshes(
-    mock_drive,
-):
+def test_mkdir_refreshes_warm_folder_id_mount_before_creating(mock_drive):
     root = {"driveId": "shared", "mimeType": FOLDER_MIME_TYPE}
     drive, requests = mock_drive(
+        response(root),
+        response(dict(root, trashed=True)),
+        listing(),
+        response({"id": "new"}),
+    )
+    fs = filesystem(drive, "D")
+    fs.makedirs("D", exist_ok=True)
+    assert len(requests) == 1
+    assert urlsplit(requests[0][0]).path.endswith("/files/D")
+
+    with pytest.raises(FileNotFoundError):
+        fs.mkdir("D/new")
+
+    assert len(requests) == 2
+    assert all(
+        req[1] == "GET" and urlsplit(req[0]).path.endswith("/files/D")
+        for req in requests
+    )
+    assert not any(req[1] == "POST" for req in requests)
+
+
+@pytest.mark.parametrize("alias", ["root", "appDataFolder"])
+def test_mkdir_skips_root_metadata_get_for_alias_roots(mock_drive, alias):
+    drive, requests = mock_drive(listing(), response({"id": "new"}))
+    fs = filesystem(drive, alias)
+    fs.mkdir(f"{alias}/new")
+    assert not any(
+        urlsplit(req[0]).path.endswith(f"/files/{alias}") for req in requests
+    )
+    assert [req[1] for req in requests] == ["GET", "POST"]
+
+
+def test_mkdir_checks_mount_once_per_call_and_skips_cached_dirs(mock_drive):
+    root = {"driveId": "shared", "mimeType": FOLDER_MIME_TYPE}
+    drive, requests = mock_drive(
+        response(root),
         response(root),
         listing(),
         response({"id": "A"}),
         listing(),
         response({"id": "B"}),
-        listing(),
-        response({"id": "C"}),
-        listing(),
-        response({"id": "D"}),
-        response(root),
-        response(dict(root, trashed=True)),
     )
     fs = filesystem(drive, "FolderID")
     fs.makedirs("FolderID", exist_ok=True)
     after_warm = len(requests)
-    assert after_warm == 1
-    assert urlsplit(requests[0][0]).path.endswith("/files/FolderID")
 
     fs.makedirs("FolderID/a/b")
-    fs.mkdir("FolderID/a/c")
-    fs.mkdir("FolderID/d")
-    child_requests = requests[after_warm:]
-    assert not any(
-        urlsplit(req[0]).path.endswith("/files/FolderID")
-        for req in child_requests
-    )
-    assert [req[1] for req in child_requests] == [
+    mkdir_requests = requests[after_warm:]
+    root_gets = [
+        req
+        for req in mkdir_requests
+        if urlsplit(req[0]).path.endswith("/files/FolderID")
+    ]
+    assert len(root_gets) == 1
+    assert [req[1] for req in mkdir_requests] == [
         "GET",
-        "POST",
-        "GET",
-        "POST",
         "GET",
         "POST",
         "GET",
         "POST",
     ]
 
-    before_bare = len(requests)
+    after_create = len(requests)
+    fs.makedirs("FolderID/a/b", exist_ok=True)
     with pytest.raises(FileExistsError):
-        fs.mkdir("FolderID")
-    with pytest.raises(FileNotFoundError):
-        fs.mkdir("FolderID")
-    bare_requests = requests[before_bare:]
-    assert len(bare_requests) == 2
-    assert all(
-        req[1] == "GET" and urlsplit(req[0]).path.endswith("/files/FolderID")
-        for req in bare_requests
-    )
+        fs.mkdir("FolderID/a/b")
+    assert len(requests) == after_create
 
 
 def test_concurrent_fresh_root_checks_do_not_serialize_on_root_lock(
@@ -8070,5 +8084,6 @@ def test_concurrent_fresh_root_check_still_invalidates_trashed_mount(
             first_done.set()
 
     http_1.on_request = None
+    assert not fs._root_metadata
     with pytest.raises(FileNotFoundError):
         fs.makedirs("FolderID/sub")
