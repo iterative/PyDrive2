@@ -91,12 +91,11 @@ def upload_in_parts(monkeypatch, part_size):
     uploads = []
 
     def media(*args, **kwargs):
-        kwargs["chunksize"] = part_size
-        upload = MediaIoBaseUpload(*args, **kwargs)
+        upload = MediaIoBaseUpload(*args, **kwargs, chunksize=part_size)
         uploads.append(upload)
         return upload
 
-    # PyDrive2 has no option for the part size, which is 8 MiB.
+    # PyDrive2 has no option for the part size, which is 100 MiB.
     monkeypatch.setattr("pydrive2.files.MediaIoBaseUpload", media)
     return uploads
 

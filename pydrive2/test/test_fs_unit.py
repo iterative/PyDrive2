@@ -45,15 +45,15 @@ from requests.exceptions import SSLError as RequestsSSLError
 
 from pydrive2.auth import GoogleAuth, RefreshError
 from pydrive2.files import (
-    DEFAULT_CHUNK_SIZE,
     SHORTCUT_MIME_TYPE,
     ApiRequestError,
     FileNotDownloadableError,
 )
 from pydrive2.fs import GDriveFileSystem
-from pydrive2.fs.spec import _SESSION_RESTARTS, FOLDER_MIME_TYPE
+from pydrive2.fs.spec import FOLDER_MIME_TYPE
 from pydrive2.fs.utils import IterStream
 from pydrive2.test.http_mock import error_response, query, response
+from pydrive2.test.test_util import upload_in_parts
 
 
 def filesystem(drive, root="root", **kwargs):
@@ -4167,474 +4167,255 @@ def test_upload_progress_goes_up_to_the_file_size(
     assert [r[1] for r in requests].count("POST") == 1
 
 
-@pytest.mark.parametrize(
-    "failure_kind", ["503", "429", "connection"], ids=["503", "429", "reset"]
-)
-def test_resumable_upload_resumes_existing_session_on_chunk_2_failure(
-    mock_drive, mocker, tmp_path, failure_kind
-):
-    sleep = mocker.patch("time.sleep")
-    chunk_size = DEFAULT_CHUNK_SIZE
-    first_part = b"A" * chunk_size
-    second_part = b"B" * 1024
-    size = len(first_part) + len(second_part)
-    source = tmp_path / "large"
-    source.write_bytes(first_part + second_part)
+PART = 1024 * 1024
+SESSION = ({"status": "200", "location": "https://example.test/session"}, "")
+ACK = ({"status": "308", "range": f"bytes=0-{PART - 1}"}, "")
+UPLOADED = response({"id": "new-1", "name": "large", "parents": ["root"]})
 
-    sent_chunks = []
-    drop_chunk_2 = failure_kind == "connection"
 
-    def on_request(request):
-        nonlocal drop_chunk_2
-        _, method, body, headers = request
-        if method == "PUT" and hasattr(body, "read"):
-            data = body.read()
-            sent_chunks.append((headers["Content-Range"], data))
-            if drop_chunk_2 and len(sent_chunks) == 2:
-                drop_chunk_2 = False
-                raise ConnectionResetError("connection lost on chunk 2")
-
-    session = (
-        {"status": "200", "location": "https://example.test/session-1"},
-        "",
-    )
-    chunk_1_ack = ({"status": "308", "range": f"bytes=0-{chunk_size - 1}"}, "")
-    http_failure = {
-        "503": [error_response(503, "backendError")],
-        "429": [error_response(429, "rateLimitExceeded")],
-        "connection": [],
-    }[failure_kind]
-    drive, requests = mock_drive(
-        session,
-        chunk_1_ack,
-        *http_failure,
-        chunk_1_ack,
-        response({"id": "new-1", "name": "large", "parents": ["root"]}),
-        on_request=on_request,
-    )
-    progress = ProgressSteps()
-    filesystem(drive).put_file(str(source), "root/large", callback=progress)
-
-    # Session was opened once; chunk 1 was never re-uploaded.
-    assert [r[1] for r in requests if r[1] == "POST"] == ["POST"]
-    status_queries = [
-        r
-        for r in requests
-        if r[1] == "PUT" and r[3].get("Content-Range") == f"bytes */{size}"
-    ]
-    assert len(status_queries) == 1
-    assert status_queries[0][0] == "https://example.test/session-1"
-    assert [cr for cr, _ in sent_chunks] == [
-        f"bytes 0-{chunk_size - 1}/{size}",
-        f"bytes {chunk_size}-{size - 1}/{size}",
-        f"bytes {chunk_size}-{size - 1}/{size}",
-    ]
-    assert sent_chunks[0][1] == first_part
-    assert sent_chunks[1][1] == second_part
-    assert sent_chunks[2][1] == second_part
-    assert progress.values == sorted(progress.values)
-    assert (progress.size, progress.value) == (size, size)
-    assert sleep.call_count == 1
+@pytest.fixture
+def upload_stream(monkeypatch):
+    upload_in_parts(monkeypatch, PART)
+    return io.BytesIO(b"A" * PART + b"tail")
 
 
 @pytest.mark.parametrize(
-    ("code", "reason"), [(404, "notFound"), (410, "gone")]
+    ("code", "reason"), [(429, "rateLimitExceeded"), (503, "backendError")]
 )
-def test_resumable_upload_restarts_session_when_session_expires(
-    mock_drive, mocker, tmp_path, code, reason
+@pytest.mark.parametrize("replace", [False, True])
+def test_upload_resumes_at_the_offset_drive_reports(
+    mock_drive, mocker, upload_stream, code, reason, replace
 ):
     sleep = mocker.patch("time.sleep")
-    chunk_size = DEFAULT_CHUNK_SIZE
-    size = chunk_size + 512
-    source = tmp_path / "large"
-    source.write_bytes(b"X" * chunk_size + b"Y" * 512)
+    data = []
 
-    def drain(request):
-        body = request[2]
-        if hasattr(body, "read"):
-            body.read()
+    def read(request):
+        if hasattr(request[2], "read"):
+            data.append(request[2].read())
 
-    session_1 = (
-        {"status": "200", "location": "https://example.test/session-1"},
-        "",
-    )
-    session_2 = (
-        {"status": "200", "location": "https://example.test/session-2"},
-        "",
-    )
-    chunk_1_ack = ({"status": "308", "range": f"bytes=0-{chunk_size - 1}"}, "")
+    saved = dict(TEXT_FILE, parents=["RealRoot"])
     drive, requests = mock_drive(
-        session_1,
-        chunk_1_ack,
+        *([listing(TEXT_FILE)] if replace else []),
+        SESSION,
+        ACK,
         error_response(code, reason),
-        session_2,
-        chunk_1_ack,
-        response({"id": "new-1", "name": "large", "parents": ["root"]}),
-        on_request=drain,
-    )
-    progress = ProgressSteps()
-    filesystem(drive).put_file(str(source), "root/large", callback=progress)
-
-    posts = [r for r in requests if r[1] == "POST"]
-    assert len(posts) == 2
-    assert json.loads(posts[0][2])["id"] == json.loads(posts[1][2])["id"]
-    puts = [r[0] for r in requests if r[1] == "PUT"]
-    assert puts == [
-        "https://example.test/session-1",
-        "https://example.test/session-1",
-        "https://example.test/session-2",
-        "https://example.test/session-2",
-    ]
-    assert progress.values == sorted(progress.values)
-    assert (progress.size, progress.value) == (size, size)
-    assert sleep.call_count == 1
-
-
-def test_resumable_upload_replace_known_resumes_session_on_chunk_2_503(
-    mock_drive, mocker, tmp_path
-):
-    mocker.patch("time.sleep")
-    chunk_size = DEFAULT_CHUNK_SIZE
-    size = chunk_size + 256
-    source = tmp_path / "updated"
-    source.write_bytes(b"1" * chunk_size + b"2" * 256)
-
-    session = (
-        {"status": "200", "location": "https://example.test/replace-session"},
-        "",
-    )
-    chunk_1_ack = ({"status": "308", "range": f"bytes=0-{chunk_size - 1}"}, "")
-    drive, requests = mock_drive(
-        listing(TEXT_FILE),
-        session,
-        chunk_1_ack,
-        error_response(503, "backendError"),
-        chunk_1_ack,
-        response(
-            {
-                "id": "A",
-                "name": "a.txt",
-                "parents": ["RealRoot"],
-                "mimeType": "text/plain",
-            }
+        ({"status": "308", "range": f"bytes=0-{PART + 1}"}, ""),
+        *(
+            [response(saved), response({"id": "RealRoot"})]
+            if replace
+            else [UPLOADED]
         ),
-        response({"id": "RealRoot"}),
+        on_request=read,
     )
     fs = filesystem(drive)
-    assert fs.exists("root/a.txt")
-    fs.put_file(str(source), "root/a.txt")
-
-    patches = [r for r in requests if r[1] == "PATCH"]
-    assert len(patches) == 1
-    assert urlsplit(patches[0][0]).path == "/upload/drive/v3/files/A"
-    put_ranges = [r[3]["Content-Range"] for r in requests if r[1] == "PUT"]
-    assert put_ranges == [
-        f"bytes 0-{chunk_size - 1}/{size}",
-        f"bytes {chunk_size}-{size - 1}/{size}",
+    if replace:
+        assert fs.exists("root/a.txt")
+    progress = ProgressSteps()
+    fs.upload_fobj(
+        upload_stream,
+        "root/a.txt" if replace else "root/large",
+        callback=progress,
+    )
+    assert [m for _, m, *_ in requests if m != "GET"] == [
+        "PATCH" if replace else "POST",
+        "PUT",
+        "PUT",
+        "PUT",
+        "PUT",
+    ]
+    size = PART + 4
+    assert [h["Content-Range"] for _, m, _, h in requests if m == "PUT"] == [
+        f"bytes 0-{PART - 1}/{size}",
+        f"bytes {PART}-{size - 1}/{size}",
         f"bytes */{size}",
-        f"bytes {chunk_size}-{size - 1}/{size}",
+        f"bytes {PART + 2}-{size - 1}/{size}",
+    ]
+    assert data == [b"A" * PART, b"tail", b"il"]
+    assert progress.values == sorted(progress.values)
+    assert progress.value == size
+    sleep.assert_called_once()
+
+
+def test_upload_checks_for_completion_after_losing_the_final_response(
+    mock_drive, mocker, upload_stream
+):
+    mocker.patch("time.sleep")
+
+    def drop_final(request):
+        if request[3].get("Content-Range", "").startswith(f"bytes {PART}-"):
+            raise ConnectionResetError
+
+    drive, requests = mock_drive(SESSION, ACK, UPLOADED, on_request=drop_final)
+    filesystem(drive).upload_fobj(upload_stream, "root/large")
+    assert [r[1] for r in requests] == ["POST", "PUT", "PUT"]
+    assert requests[-1][3]["Content-Range"] == f"bytes */{PART + 4}"
+
+
+@pytest.mark.parametrize("code", [404, 410])
+def test_expired_upload_restarts_only_with_the_same_file_id(
+    mock_drive, mocker, upload_stream, code
+):
+    mocker.patch("time.sleep")
+    fresh = ({"status": "200", "location": "https://example.test/fresh"}, "")
+    drive, requests = mock_drive(
+        SESSION,
+        ACK,
+        error_response(code, "gone"),
+        fresh,
+        ACK,
+        UPLOADED,
+    )
+    filesystem(drive).upload_fobj(upload_stream, "root/large")
+    assert [
+        json.loads(body)["id"] for _, m, body, _ in requests if m == "POST"
+    ] == ["new-1", "new-1"]
+    assert [path for m, path in sent(requests) if m == "PUT"] == [
+        "session",
+        "session",
+        "fresh",
+        "fresh",
     ]
 
 
-def test_resumable_upload_recovers_when_final_chunk_response_was_lost(
-    mock_drive, mocker, tmp_path
+@pytest.mark.parametrize("advance", [False, True])
+def test_expired_upload_stops_after_three_restarts(
+    mock_drive, mocker, upload_stream, advance
 ):
     sleep = mocker.patch("time.sleep")
-    chunk_size = DEFAULT_CHUNK_SIZE
-    size = chunk_size + 256
-    source = tmp_path / "large"
-    source.write_bytes(b"A" * chunk_size + b"B" * 256)
+    responses = []
+    for attempt in range(4):
+        responses += [SESSION, ACK]
+        if advance:
+            for n in range(2, attempt + 2):
+                responses.append(
+                    ({"status": "308", "range": f"bytes=0-{n * PART - 1}"}, "")
+                )
+        responses.append(error_response(410, "gone"))
+    drive, requests = mock_drive(*responses)
+    stream = io.BytesIO(bytes(5 * PART)) if advance else upload_stream
+    with pytest.raises(ApiRequestError) as caught:
+        filesystem(drive).upload_fobj(stream, "root/large")
+    assert caught.value.error["code"] == 410
+    assert [r[1] for r in requests].count("POST") == 4
+    assert sleep.call_count == 3
+    if not advance:
+        first, second, third = [call.args[0] for call in sleep.call_args_list]
+        assert first < second < third
 
-    puts_with_body = []
 
-    def on_request(request):
-        _, method, body, headers = request
-        if method == "PUT" and hasattr(body, "read"):
-            body.read()
-            puts_with_body.append(headers["Content-Range"])
-            if len(puts_with_body) == 2:
-                raise ConnectionResetError("answer lost after final chunk")
-
-    session = (
-        {"status": "200", "location": "https://example.test/session-final"},
-        "",
-    )
-    chunk_1_ack = ({"status": "308", "range": f"bytes=0-{chunk_size - 1}"}, "")
+def test_upload_only_resets_retries_after_new_progress(
+    mock_drive, mocker, upload_stream
+):
+    sleep = mocker.patch("time.sleep")
+    failure = error_response(503, "backendError")
     drive, requests = mock_drive(
-        session,
-        chunk_1_ack,
-        response({"id": "new-1", "name": "large", "parents": ["root"]}),
-        on_request=on_request,
+        SESSION,
+        failure,
+        ACK,
+        failure,
+        ACK,
+        error_response(410, "gone"),
+        SESSION,
+        ACK,
+        failure,
+        ACK,
+        UPLOADED,
     )
-    filesystem(drive).put_file(str(source), "root/large")
-
-    # Final chunk was NOT re-sent; the status query received 200 directly.
-    assert puts_with_body == [
-        f"bytes 0-{chunk_size - 1}/{size}",
-        f"bytes {chunk_size}-{size - 1}/{size}",
+    filesystem(drive).upload_fobj(upload_stream, "root/large")
+    assert [r[1] for r in requests].count("POST") == 2
+    initial, advanced, expired, repeated = [
+        c.args[0] for c in sleep.call_args_list
     ]
-    assert requests[-1][3]["Content-Range"] == f"bytes */{size}"
-    assert [r[1] for r in requests].count("POST") == 1
-    assert sleep.call_count == 1
+    assert initial == advanced < expired < repeated
 
 
-def test_resumable_upload_stops_after_retry_budget_on_persistent_chunk_error(
-    mock_drive, mocker, tmp_path
+def test_upload_exhausting_chunk_retries_does_not_restart(
+    mock_drive, mocker, upload_stream
 ):
     sleep = mocker.patch("time.sleep")
-    chunk_size = DEFAULT_CHUNK_SIZE
-    source = tmp_path / "large"
-    source.write_bytes(b"A" * chunk_size + b"B" * 256)
-
-    session = (
-        {"status": "200", "location": "https://example.test/session-stuck"},
-        "",
-    )
-    chunk_1_ack = ({"status": "308", "range": f"bytes=0-{chunk_size - 1}"}, "")
     drive, requests = mock_drive(
-        session,
-        chunk_1_ack,
-        *[error_response(503, "backendError")] * 16,
+        SESSION, ACK, *[error_response(503, "backendError")] * 16
     )
     with pytest.raises(ApiRequestError) as caught:
-        filesystem(drive).put_file(str(source), "root/large")
+        filesystem(drive).upload_fobj(upload_stream, "root/large")
     assert caught.value.error["code"] == 503
     assert [r[1] for r in requests].count("POST") == 1
     assert sleep.call_count == 15
-    assert [r[1] for r in requests].count("PUT") == 17
 
 
-@pytest.mark.parametrize(
-    ("code", "reason"), [(404, "notFound"), (410, "gone")]
-)
-def test_resumable_upload_stops_after_repeated_session_expiry_at_same_offset(
-    mock_drive, mocker, tmp_path, code, reason
-):
-    sleep = mocker.patch("time.sleep")
-    chunk_size = DEFAULT_CHUNK_SIZE
-    source = tmp_path / "large"
-    source.write_bytes(b"A" * chunk_size + b"B" * 512)
-
-    chunk_1_ack = ({"status": "308", "range": f"bytes=0-{chunk_size - 1}"}, "")
-    responses = []
-    for session_num in range(1, _SESSION_RESTARTS + 4):
-        responses.extend(
-            [
-                (
-                    {
-                        "status": "200",
-                        "location": f"https://example.test/session-{session_num}",
-                    },
-                    "",
-                ),
-                chunk_1_ack,
-                error_response(code, reason),
-            ]
-        )
-
-    drive, requests = mock_drive(*responses)
-    with pytest.raises(ApiRequestError) as caught:
-        filesystem(drive).put_file(str(source), "root/large")
-
-    assert caught.value.error["code"] == code
-    assert [r[1] for r in requests].count("POST") == 1 + _SESSION_RESTARTS
-    waits = [call.args[0] for call in sleep.call_args_list]
-    assert waits == [min(0.5 * 1.618**i, 20) for i in range(_SESSION_RESTARTS)]
-
-
-def test_resumable_upload_bounds_session_restarts_even_with_forward_progress(
-    mock_drive, mocker, monkeypatch, tmp_path
-):
-    sleep = mocker.patch("time.sleep")
-    chunk_size = 256 * 1024
-    monkeypatch.setattr(
-        "pydrive2.files._DEFAULT_UPLOAD_CHUNK_SIZE", chunk_size
-    )
-    chunks = _SESSION_RESTARTS + 2
-    source = tmp_path / "advancing"
-    source.write_bytes(b"X" * (chunk_size * chunks))
-
-    responses = []
-    for session_num in range(1, _SESSION_RESTARTS + 3):
-        responses.append(
-            (
-                {
-                    "status": "200",
-                    "location": f"https://example.test/session-{session_num}",
-                },
-                "",
-            )
-        )
-        for chunk_idx in range(1, session_num + 1):
-            end = chunk_idx * chunk_size - 1
-            responses.append(
-                ({"status": "308", "range": f"bytes=0-{end}"}, "")
-            )
-        responses.append(error_response(410, "gone"))
-
-    drive, requests = mock_drive(*responses)
-    with pytest.raises(ApiRequestError) as caught:
-        filesystem(drive).put_file(str(source), "root/advancing")
-
-    assert caught.value.error["code"] == 410
-    assert [r[1] for r in requests].count("POST") == 1 + _SESSION_RESTARTS
-    assert sleep.call_count == _SESSION_RESTARTS
-
-
-def test_resumable_upload_does_not_replenish_budget_by_resending_prefix(
-    mock_drive, mocker, tmp_path
-):
-    sleep = mocker.patch("time.sleep")
-    chunk_size = DEFAULT_CHUNK_SIZE
-    source = tmp_path / "large"
-    source.write_bytes(b"A" * chunk_size + b"B" * 256)
-
-    session_1 = (
-        {"status": "200", "location": "https://example.test/session-1"},
-        "",
-    )
-    session_2 = (
-        {"status": "200", "location": "https://example.test/session-2"},
-        "",
-    )
-    chunk_1_ack = ({"status": "308", "range": f"bytes=0-{chunk_size - 1}"}, "")
-    drive, requests = mock_drive(
-        session_1,
-        chunk_1_ack,
-        error_response(503, "backendError"),
-        chunk_1_ack,
-        error_response(410, "gone"),
-        session_2,
-        chunk_1_ack,
-        error_response(503, "backendError"),
-        chunk_1_ack,
-        response({"id": "new-1", "name": "large", "parents": ["root"]}),
-    )
-    filesystem(drive).put_file(str(source), "root/large")
-
-    assert [r[1] for r in requests].count("POST") == 2
-    waits = [call.args[0] for call in sleep.call_args_list]
-    assert waits == [0.5, 0.5 * 1.618, 0.5 * 1.618**2]
-
-
-def test_resumable_upload_resets_retry_budget_after_chunk_progress(
-    mock_drive, mocker, tmp_path
-):
-    sleep = mocker.patch("time.sleep")
-    chunk_size = DEFAULT_CHUNK_SIZE
-    source = tmp_path / "large"
-    source.write_bytes(b"A" * chunk_size + b"B" * 256)
-
-    chunk_1_drops = 2
-    chunk_2_drops = 2
-
-    def on_request(request):
-        nonlocal chunk_1_drops, chunk_2_drops
-        _, method, body, headers = request
-        if method == "PUT" and hasattr(body, "read"):
-            body.read()
-            if (
-                headers["Content-Range"].startswith("bytes 0-")
-                and chunk_1_drops
-            ):
-                chunk_1_drops -= 1
-                raise ConnectionResetError("drop on chunk 1")
-            if (
-                headers["Content-Range"].startswith(f"bytes {chunk_size}-")
-                and chunk_2_drops
-            ):
-                chunk_2_drops -= 1
-                raise ConnectionResetError("drop on chunk 2")
-
-    session = (
-        {"status": "200", "location": "https://example.test/session-reset"},
-        "",
-    )
-    chunk_1_ack = ({"status": "308", "range": f"bytes=0-{chunk_size - 1}"}, "")
-    drive, requests = mock_drive(
-        session,
-        ({"status": "308"}, ""),
-        ({"status": "308"}, ""),
-        chunk_1_ack,
-        chunk_1_ack,
-        chunk_1_ack,
-        response({"id": "new-1", "name": "large", "parents": ["root"]}),
-        on_request=on_request,
-    )
-    filesystem(drive).put_file(str(source), "root/large")
-
-    # 4 total connection drops survived (exceeding single-chunk limit of 3) on 1 session.
-    assert [r[1] for r in requests].count("POST") == 1
-    assert sleep.call_count == 4
-    assert chunk_1_drops == 0 and chunk_2_drops == 0
-
-
-def test_resumable_upload_expired_session_recovers_on_409_file_id_in_use(
-    mock_drive, mocker, tmp_path
+def test_upload_without_a_generated_id_can_resume_but_cannot_restart(
+    mock_drive, mocker, upload_stream
 ):
     mocker.patch("time.sleep")
-    chunk_size = DEFAULT_CHUNK_SIZE
-    source = tmp_path / "large"
-    source.write_bytes(b"A" * chunk_size + b"B" * 256)
-
-    session = (
-        {"status": "200", "location": "https://example.test/session-1"},
-        "",
-    )
-    chunk_1_ack = ({"status": "308", "range": f"bytes=0-{chunk_size - 1}"}, "")
     drive, requests = mock_drive(
-        session,
-        chunk_1_ack,
+        error_response(403, "generatedIdNotSupported"),
+        SESSION,
+        ACK,
+        error_response(503, "backendError"),
+        error_response(404, "notFound"),
+    )
+    with pytest.raises(ApiRequestError) as caught:
+        filesystem(drive).upload_fobj(upload_stream, "root/large")
+    assert caught.value.error["code"] == 404
+    assert [r[1] for r in requests] == ["POST", "POST", "PUT", "PUT", "PUT"]
+    assert requests[-1][3]["Content-Range"] == f"bytes */{PART + 4}"
+
+
+def test_expired_upload_recovers_a_completed_create(
+    mock_drive, mocker, upload_stream
+):
+    mocker.patch("time.sleep")
+    drive, requests = mock_drive(
+        SESSION,
+        ACK,
         error_response(410, "gone"),
         error_response(409, "fileIdInUse"),
-        response({"id": "new-1", "name": "large", "parents": ["root"]}),
+        UPLOADED,
     )
-    filesystem(drive).put_file(str(source), "root/large")
-
-    assert [r[1] for r in requests] == ["POST", "PUT", "PUT", "POST", "GET"]
-    assert urlsplit(requests[-1][0]).path == "/drive/v3/files/new-1"
+    filesystem(drive).upload_fobj(upload_stream, "root/large")
+    assert sent(requests)[-1] == ("GET", "new-1")
 
 
-def test_resumable_upload_replace_known_falls_back_to_create_when_deleted_mid_upload(
-    mock_drive, mocker, tmp_path
+def test_repeated_session_404_does_not_create_a_duplicate(
+    mock_drive, mocker, upload_stream
 ):
     mocker.patch("time.sleep")
-    chunk_size = DEFAULT_CHUNK_SIZE
-    source = tmp_path / "updated"
-    source.write_bytes(b"1" * chunk_size + b"2" * 256)
-
-    replace_session = (
-        {"status": "200", "location": "https://example.test/replace-session"},
-        "",
-    )
-    create_session = (
-        {"status": "200", "location": "https://example.test/create-session"},
-        "",
-    )
-    chunk_1_ack = ({"status": "308", "range": f"bytes=0-{chunk_size - 1}"}, "")
     drive, requests = mock_drive(
         listing(TEXT_FILE),
-        replace_session,
-        chunk_1_ack,
-        error_response(410, "gone"),
-        error_response(404, "notFound"),
-        create_session,
-        chunk_1_ack,
-        response({"id": "new-1", "name": "a.txt", "parents": ["root"]}),
+        *[SESSION, ACK, error_response(404, "notFound")] * 4,
     )
     fs = filesystem(drive)
     assert fs.exists("root/a.txt")
-    fs.put_file(str(source), "root/a.txt")
+    with pytest.raises(ApiRequestError) as caught:
+        fs.upload_fobj(upload_stream, "root/a.txt")
+    assert caught.value.error["code"] == 404
+    assert [m for _, m, *_ in requests if m != "PUT"] == ["GET"] + [
+        "PATCH"
+    ] * 4
 
-    assert [r[1] for r in requests] == [
+
+def test_expired_replacement_only_creates_if_the_file_was_deleted(
+    mock_drive, mocker, upload_stream
+):
+    mocker.patch("time.sleep")
+    drive, requests = mock_drive(
+        listing(TEXT_FILE),
+        SESSION,
+        ACK,
+        error_response(410, "gone"),
+        error_response(404, "notFound"),
+        SESSION,
+        ACK,
+        UPLOADED,
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/a.txt")
+    fs.upload_fobj(upload_stream, "root/a.txt")
+    assert [m for _, m, *_ in requests if m != "PUT"] == [
         "GET",
         "PATCH",
-        "PUT",
-        "PUT",
         "PATCH",
         "POST",
-        "PUT",
-        "PUT",
     ]
 
 

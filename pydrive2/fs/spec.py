@@ -34,7 +34,6 @@ from fsspec.spec import AbstractFileSystem
 from fsspec.utils import check_contained, other_paths
 from google.auth.exceptions import TransportError
 from google.oauth2 import service_account
-from googleapiclient.errors import HttpError
 from httplib2 import HttpLib2Error, ServerNotFoundError
 from requests.exceptions import ChunkedEncodingError, Timeout
 from requests.exceptions import ConnectionError as RequestsConnectionError
@@ -72,6 +71,7 @@ _LIST_FIELDS = (
 _WORKSPACE_TYPE_PREFIX = "application/vnd.google-apps."
 _NAME_FIELDS = "nextPageToken,incompleteSearch,files(id,name,parents,mimeType)"
 _MAX_QUERY_TERMS = 50
+_DRIVE_RETRIES = 15
 _CONNECTION_RETRIES = 3
 _SESSION_RESTARTS = 3
 # One request for IDs covers this many new files and folders.
@@ -872,197 +872,76 @@ def _is_connection_failure(exc):
     return True
 
 
-class _RestartUploadSession(Exception):
-    """Signal that a resumable upload session expired and needs a new one."""
-
-
-def _is_retryable_drive_error(exc, *, server_errors=True):
-    if not isinstance(exc, ApiRequestError):
-        return False
-
-    error_code = exc.error.get("code", 0)
-    if error_code == 429 or (server_errors and 500 <= error_code < 600):
-        return True
-    return error_code == 403 and exc.GetField("reason") in (
-        "userRateLimitExceeded",
-        "rateLimitExceeded",
-    )
-
-
-def _is_expired_upload_session(exc):
-    return isinstance(exc, ApiRequestError) and exc.error.get("code") in (
-        404,
-        410,
-    )
-
-
-class _RetryBudget:
-    """Track remaining retries and exponential backoff for one operation."""
-
-    def __init__(
-        self,
-        *,
-        connection_failures=False,
-        server_errors=True,
-        delete_conflict_retries=0,
-    ):
-        # 16 tries, start at 0.5s, multiply by golden ratio, cap at 20s
-        self._drive_retries_max = 15
-        self._connection_failures = connection_failures
-        self.server_errors = server_errors
-        self.drive_retries = self._drive_retries_max
-        self.connection_retries = _CONNECTION_RETRIES
-        self.session_restarts = _SESSION_RESTARTS
-        self.conflict_retries = delete_conflict_retries
-        self.retries = 0
-        self.high_water_mark = 0
-
-    def record_progress(self, progress):
-        if progress > self.high_water_mark:
-            self.high_water_mark = progress
-            self.drive_retries = self._drive_retries_max
-            self.connection_retries = _CONNECTION_RETRIES
-            self.retries = 0
-
-    def _sleep(self, exc):
-        logger.debug(f"Retrying GDrive API call, error: {exc}.")
-        time.sleep(min(0.5 * 1.618**self.retries, 20))
-        self.retries += 1
-
-    def consume_retry(self, exc):
-        if (
-            self.conflict_retries
-            and isinstance(exc, ApiRequestError)
-            and exc.error.get("code") == 409
-            and exc.GetField("reason") == "conflict"
-        ):
-            # An immediate retry on the same ID can finish a delete
-            # just after a write. Keep rate-limit backoff independent.
-            self.conflict_retries -= 1
-            logger.debug("Retrying permanent delete after Drive conflict")
-            return True
-        if (
-            self._connection_failures
-            and self.connection_retries
-            and _is_connection_failure(exc)
-        ):
-            self.connection_retries -= 1
-        elif self.drive_retries and _is_retryable_drive_error(
-            exc, server_errors=self.server_errors
-        ):
-            self.drive_retries -= 1
-        else:
-            return False
-        self._sleep(exc)
-        return True
-
-    def consume_chunk_retry(self, exc):
-        # Once Drive has issued a resumable upload URI, querying and resuming
-        # that same session cannot create a duplicate file.
-        if self.connection_retries and _is_connection_failure(exc):
-            self.connection_retries -= 1
-        elif self.drive_retries and _is_retryable_drive_error(
-            exc, server_errors=True
-        ):
-            self.drive_retries -= 1
-        else:
-            return False
-        self._sleep(exc)
-        return True
-
-    def consume_session_restart(self, exc):
-        if not self.session_restarts or not self.drive_retries:
-            return False
-        self.session_restarts -= 1
-        self.drive_retries -= 1
-        self._sleep(exc)
-        return True
-
-
-def _execute_upload_request(request, budget, *, allow_session_restart):
-    """Execute an upload request, preserving a resumable session across retries."""
-    if request.resumable is None:
-        try:
-            return request.execute()
-        except HttpError as error:
-            raise ApiRequestError(error) from error
-
-    while True:
-        try:
-            _, body = request.next_chunk()
-        except HttpError as error:
-            exc = ApiRequestError(error)
-            if request.resumable_uri is None:
-                raise exc from error
-            budget.record_progress(request.resumable_progress)
-            if _is_expired_upload_session(exc):
-                if allow_session_restart and budget.consume_session_restart(
-                    exc
-                ):
-                    raise _RestartUploadSession from exc
-                raise exc from error
-            if budget.consume_chunk_retry(exc):
-                continue
-            raise exc from error
-        except Exception as exc:
-            if request.resumable_uri is None:
-                raise
-            budget.record_progress(request.resumable_progress)
-            if budget.consume_chunk_retry(exc):
-                continue
-            raise
-        if body is not None:
-            return body
-        budget.record_progress(request.resumable_progress)
-
-
-def _gdrive_retry_upload(
-    send,
-    *,
-    connection_failures=True,
-    server_errors=True,
-    allow_session_restart=True,
-):
-    budget = _RetryBudget(
-        connection_failures=connection_failures,
-        server_errors=server_errors,
-    )
-
-    def execute(request):
-        return _execute_upload_request(
-            request, budget, allow_session_restart=allow_session_restart
-        )
-
-    while True:
-        try:
-            return send(execute)
-        except _RestartUploadSession:
-            continue
-        except Exception as exc:
-            if not budget.consume_retry(exc):
-                raise
-
-
 def _gdrive_retry(
     func,
     *,
     connection_failures=False,
     server_errors=True,
     delete_conflict_retries=0,
+    upload=None,
 ):
+    def should_retry(exc):
+        if not isinstance(exc, ApiRequestError):
+            return False
+
+        error_code = exc.error.get("code", 0)
+        if error_code == 429 or (server_errors and 500 <= error_code < 600):
+            return True
+        return error_code == 403 and exc.GetField("reason") in (
+            "userRateLimitExceeded",
+            "rateLimitExceeded",
+        )
+
     @wraps(func)
     def retrying(*args, **kwargs):
-        budget = _RetryBudget(
-            connection_failures=connection_failures,
-            server_errors=server_errors,
-            delete_conflict_retries=delete_conflict_retries,
-        )
+        # 16 tries, start at 0.5s, multiply by golden ratio, cap at 20s
+        drive_retries = _DRIVE_RETRIES
+        connection_retries = _CONNECTION_RETRIES if connection_failures else 0
+        conflict_retries = delete_conflict_retries
+        progress = 0
+        retries = 0
         while True:
             try:
                 return func(*args, **kwargs)
             except Exception as exc:
-                if not budget.consume_retry(exc):
+                if (
+                    conflict_retries
+                    and isinstance(exc, ApiRequestError)
+                    and exc.error.get("code") == 409
+                    and exc.GetField("reason") == "conflict"
+                ):
+                    # An immediate retry on the same ID can finish a delete
+                    # just after a write. Keep rate-limit backoff independent.
+                    conflict_retries -= 1
+                    logger.debug(
+                        "Retrying permanent delete after Drive conflict"
+                    )
+                    continue
+                if upload is not None:
+                    if not upload.started:
+                        # Only the caller knows whether a create can repeat.
+                        raise
+                    if upload.request.resumable_progress > progress:
+                        progress = upload.request.resumable_progress
+                        drive_retries = _DRIVE_RETRIES
+                        connection_retries = _CONNECTION_RETRIES
+                        retries = 0
+                if connection_retries and _is_connection_failure(exc):
+                    connection_retries -= 1
+                elif drive_retries and should_retry(exc):
+                    drive_retries -= 1
+                elif upload is not None and upload.restart_if_expired(exc):
+                    logger.debug("Restarting expired upload session")
+                elif upload is not None and (
+                    _is_connection_failure(exc) or should_retry(exc)
+                ):
+                    # Exhaustion must not trigger a whole-file retry.
+                    raise _NotRetried from exc
+                else:
                     raise
+                logger.debug(f"Retrying GDrive API call, error: {exc}.")
+                time.sleep(min(0.5 * 1.618**retries, 20))
+                retries += 1
 
     return retrying
 
@@ -1070,6 +949,44 @@ def _gdrive_retry(
 def _gdrive_retry_repeatable(func):
     """Retry timeouts and lost connections for operations safe to repeat."""
     return _gdrive_retry(func, connection_failures=True)
+
+
+class _UploadSession:
+    """The Google client checks Drive's offset when retrying the same request."""
+
+    def __init__(self, request, file_id):
+        self.initial = request
+        self.request = copy.copy(request)
+        # A fresh session could create a duplicate without a fixed file ID.
+        self.can_restart = bool(file_id)
+        self.restarts = 0
+
+    @property
+    def started(self):
+        return self.request.resumable_uri is not None or self.restarts > 0
+
+    def restart_if_expired(self, exc):
+        if (
+            self.request.resumable_uri is None
+            or not isinstance(exc, ApiRequestError)
+            or exc.error.get("code") not in (404, 410)
+        ):
+            return False
+        if not self.can_restart or self.restarts >= _SESSION_RESTARTS:
+            # A session 404 does not mean the destination was deleted.
+            raise _NotRetried from exc
+        self.restarts += 1
+        self.request = copy.copy(self.initial)
+        return True
+
+
+def _resume_upload(execute, request, file_id):
+    upload = _UploadSession(request, file_id)
+    return _gdrive_retry(
+        lambda: execute(upload.request),
+        connection_failures=True,
+        upload=upload,
+    )()
 
 
 def _made_by_an_earlier_attempt(exc):
@@ -1812,63 +1729,45 @@ class GDriveFileSystem(AbstractFileSystem):
                 )
             return ids.popleft()
 
-    def _gdrive_create_as(self, kind, send, *, resumable=False):
+    def _gdrive_create_as(self, kind, send):
         """Create a file with send(new_id), using one ID for every attempt."""
         new_id = self._new_id(kind)
-        budget = _RetryBudget(connection_failures=True)
 
-        def execute(request):
-            return _execute_upload_request(
-                request, budget, allow_session_restart=True
-            )
-
-        while True:
+        @_gdrive_retry_repeatable
+        def create():
             try:
-                try:
-                    return send(new_id, execute) if resumable else send(new_id)
-                except ApiRequestError as exc:
-                    if not _made_by_an_earlier_attempt(exc):
-                        raise
-                    # An earlier attempt made the file and its answer was lost.
-                    item = self.client.CreateFile({"id": new_id})
-                    item.FetchMetadata()
-                    return item
-            except _RestartUploadSession:
-                continue
-            except Exception as exc:
-                if not budget.consume_retry(exc):
+                return send(new_id)
+            except ApiRequestError as exc:
+                if not _made_by_an_earlier_attempt(exc):
                     raise
+                # An earlier attempt made the file and its answer was lost.
+                item = self.client.CreateFile({"id": new_id})
+                item.FetchMetadata()
+                return item
 
-    def _gdrive_create(self, send, *, resumable=False):
+        return create()
+
+    def _gdrive_create(self, send):
         """Create a file with send(new_id) and return it.
 
         Drive refuses a second file with the same ID, so the create can be
         repeated when its answer is lost.
         """
         try:
-            return self._gdrive_create_as("files", send, resumable=resumable)
+            return self._gdrive_create_as("files", send)
         except ApiRequestError as exc:
             reason = exc.GetField("reason")
             if reason not in (_NO_GENERATED_ID, _ANOTHER_KIND_OF_ID):
                 raise
         if reason == _ANOTHER_KIND_OF_ID:
             try:
-                return self._gdrive_create_as(
-                    "shortcuts", send, resumable=resumable
-                )
+                return self._gdrive_create_as("shortcuts", send)
             except ApiRequestError as exc:
                 if exc.GetField("reason") != _ANOTHER_KIND_OF_ID:
                     raise
         # Without an ID of ours a repeat could make a second file, so only
         # an answer that says Drive did nothing is followed by another try.
-        if not resumable:
-            return _gdrive_retry(send, server_errors=False)(None)
-        return _gdrive_retry_upload(
-            lambda execute: send(None, execute),
-            connection_failures=False,
-            server_errors=False,
-            allow_session_restart=False,
-        )
+        return _gdrive_retry(send, server_errors=False)(None)
 
     def _gdrive_create_dir(self, parent_id, name):
         def send(new_id):
@@ -2564,15 +2463,15 @@ class GDriveFileSystem(AbstractFileSystem):
             # Drive would otherwise set the type from the uploaded content.
             metadata["mimeType"] = mime_type
 
-        def send(execute):
+        def send():
             item = self.client.CreateFile(metadata)
             item.content = stream
-            item._Upload(None, None, execute=execute)
+            item._Upload(None, None, retry=_resume_upload)
             return item
 
         try:
             # Sending the same content to the same file again changes nothing.
-            item = _gdrive_retry_upload(send)
+            item = _gdrive_retry_repeatable(send)()
         except ApiRequestError as exc:
             if exc.error.get("code") == 403 and (
                 exc.GetField("reason")
@@ -2611,15 +2510,15 @@ class GDriveFileSystem(AbstractFileSystem):
             self.upload_fobj(stream, rpath, callback=callback)
 
     def _gdrive_upload_fobj(self, name, parent_id, stream):
-        def send(new_id, execute):
+        def send(new_id):
             item = self.client.CreateFile(
                 {"name": name, "parents": [parent_id]}
             )
             item.content = stream
-            item._Upload(None, None, new_id, execute=execute)
+            item._Upload(None, None, new_id, retry=_resume_upload)
             return item
 
-        return self._gdrive_create(send, resumable=True)
+        return self._gdrive_create(send)
 
     def cp_file(self, lpath, rpath, **kwargs):
         """Copy a file on Drive, replacing a file this filesystem knows there."""
