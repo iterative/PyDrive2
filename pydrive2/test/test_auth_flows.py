@@ -501,21 +501,125 @@ def test_concurrent_login_refreshes_and_saves_once(mocker, token_endpoint):
     assert json.loads(saved["user"])["token"] == "fresh"
 
 
-@pytest.mark.parametrize("local_server", [False, True])
-def test_scope_change_raises_authentication_error(mocker, local_server):
+@pytest.mark.parametrize(
+    ("flow_kind", "expected_message"),
+    [
+        pytest.param(
+            "local-server",
+            "OAuth2 authorization failed",
+            id="local-server",
+        ),
+        pytest.param(
+            "command-line",
+            "OAuth2 authorization failed",
+            id="command-line",
+        ),
+        pytest.param(
+            "authenticate",
+            "OAuth2 code exchange failed",
+            id="authenticate",
+        ),
+    ],
+)
+def test_scope_change_raises_scrubbed_authentication_error(
+    mocker, flow_kind, expected_message
+):
     auth = GoogleAuth(settings_file=None)
     auth.flow = mocker.Mock()
-    error = Warning("Scope has changed")
-    if local_server:
-        auth.flow.run_local_server.side_effect = error
+    warning = Warning(
+        'Scope has changed from "https://www.googleapis.com/auth/drive" '
+        'to "https://www.googleapis.com/auth/drive.readonly" '
+        "(secret-warning-value)."
+    )
+    warning.token = {
+        "access_token": "secret-access-token",
+        "refresh_token": "secret-refresh-token",
+        "id_token": "secret-id-token",
+        "scope": "https://www.googleapis.com/auth/drive.readonly",
+    }
+    warning.old_scope = ["https://www.googleapis.com/auth/drive"]
+    warning.new_scope = ["https://www.googleapis.com/auth/drive.readonly"]
+
+    if flow_kind == "authenticate":
+        auth.flow.fetch_token.side_effect = warning
     else:
-        auth.flow.fetch_token.side_effect = error
+        auth.flow.run_local_server.side_effect = warning
+
     with pytest.raises(AuthenticationError) as raised:
-        if local_server:
+        if flow_kind == "local-server":
             auth.LocalWebserverAuth(launch_browser=False)
+        elif flow_kind == "command-line":
+            auth.CommandLineAuth()
         else:
             auth.Authenticate("code")
-    assert raised.value.__cause__ is error
+
+    err = raised.value
+    assert str(err) == expected_message
+    assert err.args == (expected_message,)
+    assert err.__cause__ is None
+    assert err.__context__ is None
+    assert err.__suppress_context__ is True
+    assert vars(err) == {}
+    assert not hasattr(err, "token")
+    assert not hasattr(err, "old_scope")
+    assert not hasattr(err, "new_scope")
+    shown = "".join(traceback.format_exception(err))
+    for secret in (
+        "secret-warning-value",
+        "secret-access-token",
+        "secret-refresh-token",
+        "secret-id-token",
+        "Scope has changed",
+    ):
+        assert secret not in str(err)
+        assert secret not in repr(err)
+        assert secret not in shown
+
+
+def test_authenticate_scope_change_from_token_response_does_not_leak_tokens(
+    monkeypatch,
+):
+    monkeypatch.delenv("OAUTHLIB_RELAX_TOKEN_SCOPE", raising=False)
+    flow_auth = GoogleAuth(settings=dict(CLIENT_SETTINGS))
+
+    def scope_changed_response(session, request, **kwargs):
+        response = requests.Response()
+        response.request = request
+        response.status_code = 200
+        response._content = json.dumps(
+            {
+                "access_token": "secret-access-token",
+                "refresh_token": "secret-refresh-token",
+                "id_token": "secret-id-token",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "scope": "https://www.googleapis.com/auth/drive.readonly",
+            }
+        ).encode()
+        return response
+
+    monkeypatch.setattr(requests.Session, "send", scope_changed_response)
+    with pytest.raises(AuthenticationError) as raised:
+        flow_auth.Authenticate("code")
+
+    err = raised.value
+    assert str(err) == "OAuth2 code exchange failed"
+    assert err.args == ("OAuth2 code exchange failed",)
+    assert err.__cause__ is None
+    assert err.__context__ is None
+    assert err.__suppress_context__ is True
+    assert vars(err) == {}
+    assert not hasattr(err, "token")
+    shown = "".join(traceback.format_exception(err))
+    for secret in (
+        "secret-access-token",
+        "secret-refresh-token",
+        "secret-id-token",
+        "Scope has changed",
+    ):
+        assert secret not in str(err)
+        assert secret not in repr(err)
+        assert secret not in shown
 
 
 def test_authenticate_oauth_error_does_not_leak_response_secrets(

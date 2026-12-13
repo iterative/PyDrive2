@@ -410,14 +410,10 @@ class GoogleAuth(ApiAttributeMixin):
                 oauth_error: AuthError = AuthenticationRejected(
                     "User rejected authentication"
                 )
-            except OAuth2Error:
+            except (OAuth2Error, Warning):
                 oauth_error = AuthenticationError(
                     "OAuth2 authorization failed"
                 )
-            except Warning as exc:
-                raise AuthenticationError(
-                    "OAuth2 authorization failed"
-                ) from exc
             else:
                 self._use_flow_credentials(credentials)
                 self.Authorize()
@@ -880,9 +876,7 @@ class GoogleAuth(ApiAttributeMixin):
         try:
             self.flow.fetch_token(code=code)
             self._use_flow_credentials(self.flow.credentials)
-        except Warning as exc:
-            raise AuthenticationError("OAuth2 code exchange failed") from exc
-        except OAuth2Error:
+        except (OAuth2Error, Warning):
             pass
         else:
             return
