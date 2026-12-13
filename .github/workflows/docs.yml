@@ -40,7 +40,7 @@ jobs:
 
   publish:
     needs: build
-    if: (github.event_name == 'release' && github.event.action == 'published') || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     permissions:
       contents: write
     runs-on: ubuntu-latest
