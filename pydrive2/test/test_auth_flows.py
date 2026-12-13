@@ -11,12 +11,12 @@ import uuid
 import webbrowser
 from base64 import urlsafe_b64encode
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from http.client import HTTPConnection
 from pathlib import Path
-from threading import Barrier, Event
+from threading import Barrier, BrokenBarrierError, Event
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import fsspec
@@ -30,6 +30,7 @@ from filelock import Timeout
 from google.auth import jwt
 from google.auth.exceptions import RefreshError as GoogleRefreshError
 from google.oauth2.credentials import Credentials
+from google.oauth2.service_account import Credentials as ServiceCredentials
 from google_auth_httplib2 import AuthorizedHttp, Request
 
 from pydrive2._credentials import CredentialStore
@@ -188,6 +189,12 @@ def test_login_respects_save_credentials(
     assert json.loads(path.read_text())["token"] == "fresh"
 
 
+def _assert_authorized(auth):
+    assert auth.service is not None
+    assert isinstance(auth.http, AuthorizedHttp)
+    assert auth.http.credentials is auth.credentials
+
+
 def test_refresh_only_credentials_round_trip(tmp_path, token_endpoint):
     auth = GoogleAuth(settings_file=None)
     auth.credentials = Credentials(
@@ -204,9 +211,7 @@ def test_refresh_only_credentials_round_trip(tmp_path, token_endpoint):
     other.LoadCredentialsFile(path)
     other.LocalWebserverAuth()
     assert other.credentials.valid
-    assert other.service is not None
-    assert isinstance(other.http, AuthorizedHttp)
-    assert other.http.credentials is other.credentials
+    _assert_authorized(other)
     assert json.loads(path.read_text())["token"] == "fresh"
     assert len(token_endpoint) == 1
 
@@ -432,9 +437,7 @@ def test_concurrent_login_refreshes_and_saves_once(mocker, token_endpoint):
 
     assert len(token_endpoint) == 1
     assert json.loads(saved["user"])["token"] == "fresh"
-    assert auth.service is not None
-    assert isinstance(auth.http, AuthorizedHttp)
-    assert auth.http.credentials is auth.credentials
+    _assert_authorized(auth)
 
 
 @pytest.mark.parametrize("local_server", [False, True])
@@ -1578,9 +1581,7 @@ def test_noninteractive_refresh_handler(monkeypatch):
     auth.LocalWebserverAuth()
     assert auth.credentials.token == "brokered"
     assert auth.credentials.valid
-    assert auth.service is not None
-    assert isinstance(auth.http, AuthorizedHttp)
-    assert auth.http.credentials is auth.credentials
+    _assert_authorized(auth)
 
 
 def test_fsspec_upgrade_uses_new_cache(tmp_path, mocker):
@@ -2013,56 +2014,39 @@ def test_authenticate_prints_nothing(mocker, capsys):
 
 
 @pytest.mark.parametrize("method", ["LocalWebserverAuth", "CommandLineAuth"])
-def test_login_authorizes_cached_valid_credentials(method, tmp_path):
-    path = tmp_path / "user.json"
-    setup = GoogleAuth(settings_file=None)
-    setup.credentials = Credentials(
-        "cached-token", expiry=datetime(2099, 1, 1)
-    )
-    setup.SaveCredentialsFile(path)
-
-    auth = GoogleAuth(
-        settings={
-            "client_config_backend": "file",
-            "save_credentials": True,
-            "save_credentials_backend": "file",
-            "save_credentials_file": str(path),
-        }
-    )
-    assert auth.service is None
-
-    getattr(auth, method)()
-
-    assert auth.credentials.valid
-    assert auth.credentials.token == "cached-token"
-    assert auth.service is not None
-    assert isinstance(auth.http, AuthorizedHttp)
-    assert auth.http.credentials is auth.credentials
-
-    # Calling again while already authorized preserves the existing service.
-    first_service = auth.service
-    getattr(auth, method)()
-    assert auth.service is first_service
-
-
-@pytest.mark.parametrize("method", ["LocalWebserverAuth", "CommandLineAuth"])
-@pytest.mark.parametrize("mode", ["refresh_token", "refresh_handler"])
-def test_login_authorizes_refreshed_credentials(
+@pytest.mark.parametrize(
+    "mode", ["cached_valid", "refresh_token", "refresh_handler"]
+)
+def test_login_authorizes_without_browser(
     method, mode, tmp_path, token_endpoint
 ):
-    if mode == "refresh_token":
-        path = tmp_path / "user.json"
-        setup = GoogleAuth(settings_file=None)
-        setup.credentials = Credentials(
-            None,
-            refresh_token="refresh",
-            client_id="id",
-            client_secret="secret",
-            token_uri=TOKEN_URI,
+    path = tmp_path / "user.json"
+    if mode == "cached_valid":
+        path.write_text(
+            Credentials("cached-token", expiry=datetime(2099, 1, 1)).to_json()
         )
-        setup.SaveCredentialsFile(path)
+        auth = GoogleAuth(
+            settings={
+                "client_config_backend": "file",
+                "save_credentials": True,
+                "save_credentials_backend": "file",
+                "save_credentials_file": str(path),
+            }
+        )
+        expected_token = "cached-token"
+    elif mode == "refresh_token":
+        path.write_text(
+            Credentials(
+                None,
+                refresh_token="refresh",
+                client_id="id",
+                client_secret="secret",
+                token_uri=TOKEN_URI,
+            ).to_json()
+        )
         auth = GoogleAuth(settings_file=None)
         auth.LoadCredentialsFile(path)
+        expected_token = "fresh"
     else:
         auth = GoogleAuth(settings_file=None)
         auth.credentials = Credentials(
@@ -2072,30 +2056,36 @@ def test_login_authorizes_refreshed_credentials(
                 datetime(2099, 1, 1),
             ),
         )
-    assert auth.service is None
+        expected_token = "brokered"
 
+    assert auth.service is None
     getattr(auth, method)()
 
     assert auth.credentials.valid
-    assert auth.service is not None
-    assert isinstance(auth.http, AuthorizedHttp)
-    assert auth.http.credentials is auth.credentials
+    assert auth.credentials.token == expected_token
+    _assert_authorized(auth)
     if mode == "refresh_token":
         assert len(token_endpoint) == 1
-        assert auth.credentials.token == "fresh"
         assert json.loads(path.read_text())["token"] == "fresh"
-    else:
-        assert auth.credentials.token == "brokered"
+
+    # Calling again while already authorized preserves the existing service.
+    first_service = auth.service
+    if mode == "refresh_token":
+        auth.credentials.expiry = datetime(2000, 1, 1)
+    getattr(auth, method)()
+    assert auth.service is first_service
+    if mode == "refresh_token":
+        assert len(token_endpoint) == 2
 
 
-@pytest.mark.parametrize("state", ["valid", "expired"])
-def test_concurrent_local_webserver_auth_authorizes_once(
-    state, mocker, token_endpoint
+@pytest.mark.parametrize("state", ["valid", "expired", "service"])
+def test_concurrent_auth_authorizes_once(
+    state, mocker, service_info, token_endpoint
 ):
     auth = GoogleAuth(settings_file=None)
     if state == "valid":
         auth.credentials = Credentials("cached", expiry=datetime(2099, 1, 1))
-    else:
+    elif state == "expired":
         auth.credentials = Credentials(
             None,
             refresh_token="refresh",
@@ -2103,28 +2093,68 @@ def test_concurrent_local_webserver_auth_authorizes_once(
             client_secret="secret",
             token_uri=TOKEN_URI,
         )
+    else:
+        auth.credentials = ServiceCredentials.from_service_account_info(
+            service_info
+        )
+    login = auth.ServiceAuth if state == "service" else auth.LocalWebserverAuth
 
-    authorize_if_needed = auth._authorize_if_needed
-    both_ready = Barrier(2)
+    original_authorize = auth.Authorize
+    both_authorizing = Barrier(2)
 
     def authorize_together():
-        both_ready.wait(timeout=10)
-        authorize_if_needed()
+        # Without a lock around the service check, both threads reach here.
+        with suppress(BrokenBarrierError):
+            both_authorizing.wait(timeout=0.2)
+        original_authorize()
 
-    mocker.patch.object(
-        auth, "_authorize_if_needed", side_effect=authorize_together
+    authorize = mocker.patch.object(
+        auth, "Authorize", side_effect=authorize_together
+    )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(lambda _: login(), range(2)))
+
+    assert authorize.call_count == 1
+    _assert_authorized(auth)
+    if state != "valid":
+        assert len(token_endpoint) == 1
+        assert auth.credentials.token == "fresh"
+
+
+def test_concurrent_local_webserver_auth_loads_cached_credentials_once(
+    tmp_path, mocker
+):
+    path = tmp_path / "user.json"
+    path.write_text(
+        Credentials("cached", expiry=datetime(2099, 1, 1)).to_json()
+    )
+    auth = GoogleAuth(
+        settings={
+            "client_config_backend": "file",
+            "save_credentials": True,
+            "save_credentials_backend": "file",
+            "save_credentials_file": str(path),
+        }
+    )
+    load_credentials = auth._load_credentials
+    both_loading = Barrier(2)
+
+    def load_together(store):
+        # Without a lock around the empty check, both threads load and the
+        # second assignment clears the service built by the first.
+        with suppress(BrokenBarrierError):
+            both_loading.wait(timeout=0.2)
+        load_credentials(store)
+
+    load = mocker.patch.object(
+        auth, "_load_credentials", side_effect=load_together
     )
     authorize = mocker.spy(auth, "Authorize")
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        calls = [pool.submit(auth.LocalWebserverAuth) for _ in range(2)]
-        for call in calls:
-            call.result()
+        list(pool.map(lambda _: auth.LocalWebserverAuth(), range(2)))
 
+    assert load.call_count == 1
     assert authorize.call_count == 1
-    assert auth.service is not None
-    assert isinstance(auth.http, AuthorizedHttp)
-    assert auth.http.credentials is auth.credentials
-    if state == "expired":
-        assert len(token_endpoint) == 1
-        assert auth.credentials.token == "fresh"
+    _assert_authorized(auth)

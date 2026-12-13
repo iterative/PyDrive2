@@ -174,9 +174,7 @@ def LoadAuth(decoratee):
 
         # Initialise service if not built yet.
         if self.auth.service is None:
-            with self.auth._refresh_lock:
-                if self.auth.service is None:
-                    self.auth.Authorize()
+            self.auth._authorize_if_needed()
 
         # Ensure that a thread-safe HTTP object is provided.
         transport = None
@@ -342,8 +340,9 @@ class GoogleAuth(ApiAttributeMixin):
         """
         if self.settings.get("save_credentials"):
             self._require_cache_from_creation(saving=True)
-            if self.credentials is None:
-                self._load_credentials(self._login_store)
+            with self._refresh_lock:
+                if self.credentials is None:
+                    self._load_credentials(self._login_store)
         if not self.access_token_expired:
             self._authorize_if_needed()
             return
@@ -459,8 +458,7 @@ class GoogleAuth(ApiAttributeMixin):
                         f"Invalid service account key {source}: {exc}"
                     ) from exc
         self._refresh_if_expired()
-        if self.service is None:
-            self.Authorize()
+        self._authorize_if_needed()
 
     def _cache_destination(self):
         """The cache setting as it is written, and the place it names."""
