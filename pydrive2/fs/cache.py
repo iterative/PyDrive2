@@ -284,12 +284,9 @@ class DirectoryCache:
         """Force re-resolution of path and its ancestors without dropping siblings."""
         with self.lock:
             self.invalidate(path)
-            if not path:
-                return
-            prefix = ""
-            for part in path.split("/")[:-1]:
-                prefix = f"{prefix}/{part}" if prefix else part
-                self._recheck_path(prefix)
+            while "/" in path:
+                path = path.rpartition("/")[0]
+                self._recheck_path(path)
 
     def removed(self, item_id, path):
         """Discard this folder and recheck any same-name siblings."""

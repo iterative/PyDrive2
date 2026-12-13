@@ -8131,3 +8131,88 @@ def test_nested_refresh_retains_unchanged_ancestor_siblings(mock_drive):
     after = len(requests)
     assert fs.exists("root/dir/keep")
     assert len(requests) == after
+
+
+def test_find_glob_and_du_refresh_re_resolve_recreated_ancestors(mock_drive):
+    def item(item_id, name, size, parent):
+        return {
+            "id": item_id,
+            "name": name,
+            "mimeType": "text/plain",
+            "size": str(size),
+            "parents": [parent],
+        }
+
+    drive, requests = mock_drive(
+        listing(folder("dir", "D1")),
+        listing(folder("sub", "S1")),
+        listing(item("O", "old.txt", 3, "S1")),
+        listing(folder("other", "O1")),
+        # find('root/dir/sub', refresh=True) sees D1 -> D2, S1 -> S2
+        listing(folder("dir", "D2")),
+        listing(folder("sub", "S2")),
+        listing(item("N", "new.txt", 9, "S2")),
+        # glob('root/dir/*', refresh=True) sees D2 -> D3
+        listing(folder("dir", "D3")),
+        listing(item("G", "g.txt", 11, "D3")),
+        # DirFileSystem.glob('*', refresh=True) sees D3 -> D4
+        listing(folder("dir", "D4")),
+        listing(item("F", "d.txt", 12, "D4")),
+        # du('root/dir', refresh=True) sees D4 -> D5
+        listing(folder("dir", "D5")),
+        listing(item("U", "sized.txt", 17, "D5")),
+    )
+    fs = filesystem(drive)
+    assert fs.ls("root/dir/sub") == ["root/dir/sub/old.txt"]
+    assert fs.exists("root/other")
+
+    before_find = len(requests)
+    assert fs.find("root/dir/sub", refresh=True) == ["root/dir/sub/new.txt"]
+    assert "'D2' in parents" in query(requests[before_find + 1])["q"][0]
+    assert "'S2' in parents" in query(requests[before_find + 2])["q"][0]
+
+    before_glob = len(requests)
+    assert fs.exists("root/other")
+    assert len(requests) == before_glob
+    assert fs.glob("root/dir/*", refresh=True) == ["root/dir/g.txt"]
+    assert "'D3' in parents" in query(requests[-1])["q"][0]
+
+    dirfs = DirFileSystem(path="root/dir", fs=fs)
+    assert dirfs.glob("*", refresh=True) == ["d.txt"]
+    assert "'D4' in parents" in query(requests[-1])["q"][0]
+
+    assert fs.du("root/dir", refresh=True) == 17
+    assert "'D5' in parents" in query(requests[-1])["q"][0]
+    after = len(requests)
+    assert fs.exists("root/other")
+    assert len(requests) == after
+
+
+def test_find_and_glob_refresh_mount_root_after_validating_args(mock_drive):
+    new_file = {
+        "id": "N",
+        "name": "new.txt",
+        "mimeType": "text/plain",
+        "parents": ["FolderID"],
+    }
+    drive, requests = mock_drive(
+        response({"driveId": "old-drive", "mimeType": FOLDER_MIME_TYPE}),
+        listing(folder("sub", "S1")),
+        response({"driveId": "new-drive", "mimeType": FOLDER_MIME_TYPE}),
+        listing(new_file),
+        response({"trashed": True, "mimeType": FOLDER_MIME_TYPE}),
+    )
+    fs = filesystem(drive, "FolderID")
+    assert fs.ls("FolderID") == ["FolderID/sub/"]
+
+    with pytest.raises(ValueError, match="outside Drive root"):
+        fs.find("", refresh=True)
+    with pytest.raises(ValueError, match="maxdepth"):
+        fs.find("FolderID", maxdepth=0, refresh=True)
+    before = len(requests)
+    assert fs.exists("FolderID/sub")
+    assert len(requests) == before
+
+    assert fs.find("FolderID", refresh=True) == ["FolderID/new.txt"]
+    assert query(requests[-1])["driveId"] == ["new-drive"]
+    assert fs.glob("FolderID/*", refresh=True) == []

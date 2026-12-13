@@ -1271,19 +1271,17 @@ class GDriveFileSystem(AbstractFileSystem):
 
     def invalidate_cache(self, path=None):
         base = self._split_mounted_path(path)[1] if path else ""
-        super().invalidate_cache(path)
-        with self._dirs.lock:
-            if not base:
-                self._root_metadata = {}
-            self._dirs.invalidate(base)
+        self._invalidate_cache(path, base)
 
-    def _refresh_path(self, path):
-        base = self._split_mounted_path(path)[1]
+    def _invalidate_cache(self, path, base, *, refresh=False):
         super().invalidate_cache(path)
         with self._dirs.lock:
             if not base:
                 self._root_metadata = {}
-            self._dirs.refresh(base)
+            if refresh:
+                self._dirs.refresh(base)
+            else:
+                self._dirs.invalidate(base)
 
     def _forget_removed(self, item_id, path, *, is_folder, file=None):
         with self._dirs.lock:
@@ -1767,8 +1765,8 @@ class GDriveFileSystem(AbstractFileSystem):
     def exists(self, path, refresh=False, **kwargs):
         root, base = self._split_mounted_path(path)
         if refresh:
-            self._refresh_path(path)
-        if base and self._dirs.has_directory(
+            self._invalidate_cache(path, base, refresh=True)
+        elif base and self._dirs.has_directory(
             base, self.base, folders_only=False
         ):
             return True
@@ -1786,7 +1784,7 @@ class GDriveFileSystem(AbstractFileSystem):
     def info(self, path, refresh=False, **kwargs):
         bucket, base = self._split_mounted_path(path)
         if refresh:
-            self._refresh_path(path)
+            self._invalidate_cache(path, base, refresh=True)
         if not base and bucket not in _ROOT_ALIASES:
             gdrive_file = self._get_root_metadata(
                 path,
@@ -1818,7 +1816,7 @@ class GDriveFileSystem(AbstractFileSystem):
     def ls(self, path, detail=False, refresh=False, **kwargs):
         bucket, base = self._split_mounted_path(path)
         if refresh:
-            self._refresh_path(path)
+            self._invalidate_cache(path, base, refresh=True)
 
         root_path = posixpath.join(bucket, base)
         if not base and bucket not in _ROOT_ALIASES:
@@ -1980,6 +1978,7 @@ class GDriveFileSystem(AbstractFileSystem):
             detail,
             glob_types_only=kwargs.get("_glob_types_only", False),
             call=kwargs.get("_get_call"),
+            refresh=kwargs.get("refresh", False),
         )
 
     def _find(
@@ -1992,6 +1991,7 @@ class GDriveFileSystem(AbstractFileSystem):
         directory_suffix="",
         call=None,
         glob_types_only=False,
+        refresh=False,
     ):
         # PyDrive2 1.x took detail as the second argument, and True is 1.
         if isinstance(maxdepth, bool):
@@ -2016,6 +2016,8 @@ class GDriveFileSystem(AbstractFileSystem):
             item = call.linked_files[start]
             return {start: item.entry(start)} if detail else [start]
         else:
+            if refresh:
+                self._invalidate_cache(path, base, refresh=True)
             resolver = self._resolver()
             try:
                 last, match = resolver._walk(
@@ -2934,7 +2936,12 @@ class GDriveFileSystem(AbstractFileSystem):
         """
         # File and directory keys are distinct even when Drive gives them the same name.
         found = self._find(
-            path, maxdepth, withdirs and not total, True, directory_suffix="/"
+            path,
+            maxdepth,
+            withdirs and not total,
+            True,
+            directory_suffix="/",
+            refresh=kwargs.get("refresh", False),
         )
         if total:
             return sum(entry["size"] or 0 for entry in found.values())
