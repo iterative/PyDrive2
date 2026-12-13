@@ -7963,6 +7963,7 @@ def test_fsspec_extra_kwargs_accepted_by_exists_info_ls_glob_and_dirfs(
         listing(NOTE),
         listing(folder("sub", "S")),
         listing(NOTE),
+        listing(folder("sub", "S")),
         listing(NOTE),
     )
     fs = filesystem(drive)
@@ -8004,3 +8005,129 @@ def test_exists_forwards_extra_kwargs_to_mount_root_info_and_rejects_outside(
 
     assert fs.exists("FolderID", refresh=True, custom=1)
     assert seen == [("FolderID", False, {"custom": 1})]
+
+
+def test_nested_info_refresh_re_resolves_recreated_ancestor_and_keeps_siblings(
+    mock_drive,
+):
+    keep = {
+        "id": "K1",
+        "name": "keep.txt",
+        "mimeType": "text/plain",
+        "size": "4",
+        "parents": ["O1"],
+    }
+    fresh_x = {
+        "id": "X2",
+        "name": "x.txt",
+        "mimeType": "text/plain",
+        "size": "7",
+        "parents": ["D2"],
+    }
+    drive, requests = mock_drive(
+        listing(folder("dir", "D1")),
+        listing(folder("other", "O1")),
+        listing(folder("sub", "OS1")),
+        listing(keep),
+        listing(folder("dir", "D2")),
+        listing(fresh_x),
+        listing(keep),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/dir")
+    assert fs.exists("root/other/sub")
+    assert fs.info("root/other/keep.txt")["size"] == 4
+    before = len(requests)
+
+    refreshed = fs.info("root/dir/x.txt", refresh=True)
+    assert refreshed["name"] == "root/dir/x.txt"
+    assert refreshed["size"] == 7
+    assert len(requests) == before + 2
+    assert "name='dir'" in query(requests[before])["q"][0]
+    assert "'D2' in parents" in query(requests[before + 1])["q"][0]
+    assert "name='x.txt'" in query(requests[before + 1])["q"][0]
+
+    # Unrelated cached sibling directories and known files stay warm.
+    after = len(requests)
+    assert fs.exists("root/other")
+    assert fs.exists("root/other/sub")
+    assert fs.info("root/other")["type"] == "directory"
+    assert len(requests) == after
+    known_keep = fs._dirs.known_files.get(["O1"], "keep.txt")
+    assert known_keep is not None
+    assert known_keep.id == "K1"
+    assert fs.exists("root/other/keep.txt")
+    assert len(requests) == after + 1
+    assert "'O1' in parents" in query(requests[-1])["q"][0]
+
+
+def test_nested_exists_and_ls_refresh_re_resolve_recreated_ancestors(
+    mock_drive,
+):
+    x_file = {
+        "id": "X2",
+        "name": "x.txt",
+        "mimeType": "text/plain",
+        "parents": ["S2"],
+    }
+    y_file = {
+        "id": "Y3",
+        "name": "y.txt",
+        "mimeType": "text/plain",
+        "parents": ["S3"],
+    }
+    drive, requests = mock_drive(
+        listing(folder("dir", "D1")),
+        listing(folder("sub", "S1")),
+        listing(folder("other", "O1")),
+        # exists('root/dir/sub/x.txt', refresh=True) sees D1 -> D2, S1 -> S2
+        listing(folder("dir", "D2")),
+        listing(folder("sub", "S2")),
+        listing(x_file),
+        # ls('root/dir/sub', refresh=True) sees D2 -> D3, S2 -> S3
+        listing(folder("dir", "D3")),
+        listing(folder("sub", "S3")),
+        listing(y_file),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/dir/sub")
+    assert fs.exists("root/other")
+    before_exists = len(requests)
+
+    assert fs.exists("root/dir/sub/x.txt", refresh=True)
+    assert len(requests) == before_exists + 3
+    assert "'D2' in parents" in query(requests[before_exists + 1])["q"][0]
+    assert "'S2' in parents" in query(requests[before_exists + 2])["q"][0]
+    after_exists = len(requests)
+    assert fs.exists("root/other")
+    assert len(requests) == after_exists
+
+    assert fs.ls("root/dir/sub", refresh=True) == ["root/dir/sub/y.txt"]
+    assert len(requests) == after_exists + 3
+    assert "'D3' in parents" in query(requests[after_exists + 1])["q"][0]
+    assert "'S3' in parents" in query(requests[after_exists + 2])["q"][0]
+    after_ls = len(requests)
+    assert fs.exists("root/other")
+    assert len(requests) == after_ls
+
+
+def test_nested_refresh_retains_unchanged_ancestor_siblings(mock_drive):
+    fresh_x = {
+        "id": "X1",
+        "name": "x.txt",
+        "mimeType": "text/plain",
+        "size": "5",
+        "parents": ["D1"],
+    }
+    drive, requests = mock_drive(
+        listing(folder("dir", "D1")),
+        listing(folder("keep", "K1")),
+        listing(folder("dir", "D1")),
+        listing(fresh_x),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/dir/keep")
+    assert fs.info("root/dir/x.txt", refresh=True)["size"] == 5
+    after = len(requests)
+    assert fs.exists("root/dir/keep")
+    assert len(requests) == after

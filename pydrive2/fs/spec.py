@@ -1277,6 +1277,14 @@ class GDriveFileSystem(AbstractFileSystem):
                 self._root_metadata = {}
             self._dirs.invalidate(base)
 
+    def _refresh_path(self, path):
+        base = self._split_mounted_path(path)[1]
+        super().invalidate_cache(path)
+        with self._dirs.lock:
+            if not base:
+                self._root_metadata = {}
+            self._dirs.refresh(base)
+
     def _forget_removed(self, item_id, path, *, is_folder, file=None):
         with self._dirs.lock:
             if file is not None:
@@ -1759,7 +1767,7 @@ class GDriveFileSystem(AbstractFileSystem):
     def exists(self, path, refresh=False, **kwargs):
         root, base = self._split_mounted_path(path)
         if refresh:
-            self.invalidate_cache(path)
+            self._refresh_path(path)
         if base and self._dirs.has_directory(
             base, self.base, folders_only=False
         ):
@@ -1778,7 +1786,7 @@ class GDriveFileSystem(AbstractFileSystem):
     def info(self, path, refresh=False, **kwargs):
         bucket, base = self._split_mounted_path(path)
         if refresh:
-            self.invalidate_cache(path)
+            self._refresh_path(path)
         if not base and bucket not in _ROOT_ALIASES:
             gdrive_file = self._get_root_metadata(
                 path,
@@ -1810,7 +1818,7 @@ class GDriveFileSystem(AbstractFileSystem):
     def ls(self, path, detail=False, refresh=False, **kwargs):
         bucket, base = self._split_mounted_path(path)
         if refresh:
-            self.invalidate_cache(path)
+            self._refresh_path(path)
 
         root_path = posixpath.join(bucket, base)
         if not base and bucket not in _ROOT_ALIASES:

@@ -280,6 +280,17 @@ class DirectoryCache:
                 self._listed_parents.pop(parent, None)
                 self._drop_subtrees(self._remove_name(parent, name))
 
+    def refresh(self, path):
+        """Force re-resolution of path and its ancestors without dropping siblings."""
+        with self.lock:
+            self.invalidate(path)
+            if not path:
+                return
+            prefix = ""
+            for part in path.split("/")[:-1]:
+                prefix = f"{prefix}/{part}" if prefix else part
+                self._recheck_path(prefix)
+
     def removed(self, item_id, path):
         """Discard this folder and recheck any same-name siblings."""
         with self.lock:
