@@ -1127,6 +1127,22 @@ def test_get_list_after_a_thousand_files_keeps_under_1600_bytes_each(
     [
         (None, "true", "true"),
         ({}, "true", "true"),
+        (
+            {
+                "supportsAllDrives": None,
+                "includeItemsFromAllDrives": None,
+            },
+            "true",
+            "true",
+        ),
+        (
+            {
+                "supportsAllDrives": None,
+                "includeItemsFromAllDrives": False,
+            },
+            "true",
+            "false",
+        ),
         ({"includeItemsFromAllDrives": False}, "true", "false"),
         ({"supportsAllDrives": False}, "false", "true"),
         (
@@ -1141,6 +1157,8 @@ def test_get_list_after_a_thousand_files_keeps_under_1600_bytes_each(
     ids=[
         "default-none",
         "default-empty",
+        "both-none",
+        "none-and-false",
         "exclude-all-drives-items",
         "no-supports-all-drives",
         "both-false",

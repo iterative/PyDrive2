@@ -226,8 +226,9 @@ class _FileMetadataPages(ApiResourceList):
     @LoadAuth
     def _GetList(self):
         params = dict(self)
-        params.setdefault("supportsAllDrives", True)
-        params.setdefault("includeItemsFromAllDrives", True)
+        for key in ("supportsAllDrives", "includeItemsFromAllDrives"):
+            if params.get(key) is None:
+                params[key] = True
         fields = params.get("fields") or f"files({DEFAULT_FILE_FIELDS})"
         # Keep the cursor even when the caller selects only file fields.
         params["fields"] = _ensure_field(fields, "nextPageToken")
