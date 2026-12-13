@@ -8080,3 +8080,139 @@ def test_rm_refreshes_bare_file_root_matched_by_glob_before_delete(
     with pytest.raises(FileNotFoundError):
         fs.rm("FileID/**", recursive=True)
     assert [r[1] for r in requests] == ["GET", "GET"]
+
+
+def test_bounded_rm_100_files_reuses_verified_listed_children(mock_drive):
+    files = [
+        {
+            "id": f"F{i:03d}",
+            "name": f"file-{i:03d}.txt",
+            "mimeType": "text/plain",
+            "parents": ["D"],
+        }
+        for i in range(100)
+    ]
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),  # expand_path resolves dir
+        listing(*files),  # expand_path lists all 100 children in one call
+        listing(folder("dir", "D")),  # _rm_bounded verifies dir fresh
+        *[response({}) for _ in range(100)],  # 100 child removals
+        listing(),  # _check_empty_folder on D
+        response({}),  # remove D
+    )
+    filesystem(drive).rm("root/dir", recursive=True, maxdepth=1)
+    list_requests = [
+        req for req in requests if req[1] == "GET" and "q" in query(req)
+    ]
+    patch_requests = [req for req in requests if req[1] == "PATCH"]
+    assert len(list_requests) == 4
+    assert len(patch_requests) == 101
+    assert len(requests) == 105
+
+
+def test_bounded_rm_rechecks_ambiguous_incomplete_and_replaced_parent_children(
+    mock_drive,
+):
+    # Duplicate names fall back to fresh child lookups while unique siblings do not.
+    dup1 = {
+        "id": "F1",
+        "name": "dup.txt",
+        "mimeType": "text/plain",
+        "parents": ["D"],
+    }
+    dup2 = {
+        "id": "F2",
+        "name": "dup.txt",
+        "mimeType": "text/plain",
+        "parents": ["D"],
+    }
+    unique = {
+        "id": "U1",
+        "name": "unique.txt",
+        "mimeType": "text/plain",
+        "parents": ["D"],
+    }
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        listing(dup1, dup2, unique),
+        listing(folder("dir", "D")),
+        listing(dup1, dup2),  # fresh child lookup ONLY for dup.txt
+        response({}),  # U1
+        response({}),  # F2
+        response({}),  # F1
+        listing(),  # check D empty
+        response({}),  # D
+    )
+    filesystem(drive).rm("root/dir", recursive=True, maxdepth=1)
+    assert sent(requests) == [
+        ("GET", "files"),
+        ("GET", "files"),
+        ("GET", "files"),
+        ("GET", "files"),
+        ("PATCH", "U1"),
+        ("PATCH", "F2"),
+        ("PATCH", "F1"),
+        ("GET", "files"),
+        ("PATCH", "D"),
+    ]
+    assert "name='dup.txt'" in query(requests[3])["q"][0]
+
+    # Incomplete listings (e.g. a multi-parent folder) recheck every child fresh.
+    multi_parent_sub = dict(folder("sub", "S"), parents=["D", "OTHER"])
+    drive_inc, reqs_inc = mock_drive(
+        listing(folder("dir", "D")),
+        listing(multi_parent_sub, unique),
+        listing(folder("dir", "D")),
+        listing(multi_parent_sub),  # fresh child lookup for sub
+        listing(unique),  # fresh child lookup for unique.txt
+        response({}),  # U1
+        listing(),  # check S empty
+        response({}),  # S
+        listing(),  # check D empty
+        response({}),  # D
+    )
+    filesystem(drive_inc).rm("root/dir", recursive=True, maxdepth=1)
+    assert sent(reqs_inc) == [
+        ("GET", "files"),
+        ("GET", "files"),
+        ("GET", "files"),
+        ("GET", "files"),
+        ("GET", "files"),
+        ("PATCH", "U1"),
+        ("GET", "files"),
+        ("PATCH", "S"),
+        ("GET", "files"),
+        ("PATCH", "D"),
+    ]
+
+    # Cached parent D1 replaced externally by D2 never reuses D1's listed children.
+    old_file = {
+        "id": "OLD",
+        "name": "x.txt",
+        "mimeType": "text/plain",
+        "parents": ["D1"],
+    }
+    new_file = {
+        "id": "NEW",
+        "name": "x.txt",
+        "mimeType": "text/plain",
+        "parents": ["D2"],
+    }
+    drive_rep, reqs_rep = mock_drive(
+        listing(folder("dir", "D1")),  # warm cache
+        listing(old_file),  # expand_path lists cached D1
+        listing(folder("dir", "D2")),  # fresh parent lookup selects D2
+        listing(new_file),  # parent ID mismatch forces fresh lookup under D2
+        response({}),  # NEW
+        listing(),  # check D2 empty
+        response({}),  # D2
+    )
+    fs = filesystem(drive_rep)
+    assert fs.exists("root/dir")
+    fs.rm("root/dir", recursive=True, maxdepth=1)
+    mutated = [
+        path
+        for method, path in sent(reqs_rep)
+        if method in {"PATCH", "DELETE"}
+    ]
+    assert mutated == ["NEW", "D2"]
