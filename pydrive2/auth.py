@@ -298,7 +298,8 @@ class GoogleAuth(ApiAttributeMixin):
 
         :returns: bool -- True if access token doesn't exist or is expired.
         """
-        return self.credentials is None or not self.credentials.valid
+        credentials = self.credentials
+        return credentials is None or not credentials.valid
 
     def _use_flow_credentials(self, credentials):
         if self.settings.get("save_credentials"):
@@ -336,20 +337,28 @@ class GoogleAuth(ApiAttributeMixin):
         :type bind_addr: str.
         :raises: AuthenticationRejected, AuthenticationError
         """
-        if self.settings.get("save_credentials"):
-            self._require_cache_from_creation(saving=True)
-            with self._refresh_lock:
+        with self._refresh_lock:
+            if self.settings.get("save_credentials"):
+                self._require_cache_from_creation(saving=True)
                 if self.credentials is None:
                     self._load_credentials(self._login_store)
-        if not self.access_token_expired:
-            return
-        if self.credentials is not None and (
-            not isinstance(self.credentials, user_credentials.Credentials)
-            or self.credentials.refresh_token
-            or self.credentials.refresh_handler
-        ):
-            self._refresh_if_expired()
-            return
+            if not self.access_token_expired:
+                return
+            can_refresh = self.credentials is not None and (
+                not isinstance(self.credentials, user_credentials.Credentials)
+                or self.credentials.refresh_token
+                or self.credentials.refresh_handler
+            )
+            if not can_refresh:
+                self._run_local_server(
+                    host_name, port_numbers, launch_browser, bind_addr
+                )
+                return
+        self._refresh_if_expired()
+
+    def _run_local_server(
+        self, host_name, port_numbers, launch_browser, bind_addr
+    ):
         if self.flow is None and not self._oauth_client_loaded():
             self._reject_service_settings()
         if os.getenv("GDRIVE_NON_INTERACTIVE"):
@@ -491,8 +500,7 @@ class GoogleAuth(ApiAttributeMixin):
                 raise InvalidConfigError(
                     "Please specify credentials file to read"
                 )
-            # The file is fixed now: a later chdir() does not move the cache.
-            return CredentialStore(Path(os.path.abspath(filename)))
+            return CredentialStore(Path(filename))
         if backend == "dictionary":
             dictionary = self.settings.get("save_credentials_dict")
             key = self.settings.get("save_credentials_key")
@@ -518,7 +526,7 @@ class GoogleAuth(ApiAttributeMixin):
 
     def _storage_for(self, backend, filename=None):
         if filename is not None:
-            return CredentialStore(Path(os.path.abspath(filename)))
+            return CredentialStore(Path(filename))
         self._require_cache_from_creation()
         store = self._configured_store
         if store is None or store.backend != backend:

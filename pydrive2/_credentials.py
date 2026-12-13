@@ -26,11 +26,14 @@ class InvalidCredentialsError(IOError):
 
 class CredentialStore:
     def __init__(self, destination: Path | tuple[dict[str, str], str]):
-        self.destination = destination
+        self.destination: Path | tuple[dict[str, str], str]
         self.lock: FileLock | RLock
         if isinstance(destination, Path):
-            self.lock = FileLock(str(destination) + ".lock", mode=0o600)
+            # Fix the path now: a later chdir() does not move the cache or lock.
+            self.destination = Path(os.path.abspath(destination))
+            self.lock = FileLock(str(self.destination) + ".lock", mode=0o600)
         else:
+            self.destination = destination
             dictionary, key = destination
             with _registry_lock:
                 self.lock = _dictionary_locks.setdefault(

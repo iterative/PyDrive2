@@ -2096,15 +2096,8 @@ def test_concurrent_local_webserver_auth_loads_cache_once(mocker):
     setup.credentials = Credentials("cached", expiry=datetime(2099, 1, 1))
     setup.SaveCredentials()
 
-    auth = GoogleAuth(
-        settings={
-            "client_config_backend": "file",
-            "save_credentials": True,
-            "save_credentials_backend": "dictionary",
-            "save_credentials_dict": saved,
-            "save_credentials_key": "user",
-        }
-    )
+    auth = dictionary_cache_auth(saved)
+    auth.credentials = None
     orig_load = auth._load_credentials
     loads = 0
     both_loading = Barrier(2)
@@ -2138,6 +2131,42 @@ def test_concurrent_local_webserver_auth_loads_cache_once(mocker):
 
     assert loads == 1
     assert auth.credentials.valid
+    assert auth.service is not None
+    assert isinstance(auth.http, AuthorizedHttp)
+    assert auth.http.credentials is auth.credentials
+
+
+def test_concurrent_local_webserver_auth_runs_interactive_login_once(mocker):
+    auth = GoogleAuth(settings=dict(CLIENT_SETTINGS))
+    runs = 0
+    both_signing_in = Barrier(2)
+
+    def run_local_server(*args, **kwargs):
+        nonlocal runs
+        runs += 1
+        with suppress(BrokenBarrierError):
+            both_signing_in.wait(timeout=0.1)
+        return Credentials("signed-in", expiry=datetime(2099, 1, 1))
+
+    mocker.patch(
+        "google_auth_oauthlib.flow.InstalledAppFlow.run_local_server",
+        side_effect=run_local_server,
+    )
+    get_flow = mocker.spy(auth, "GetFlow")
+    authorize = mocker.spy(auth, "Authorize")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        calls = [
+            pool.submit(auth.LocalWebserverAuth, launch_browser=False)
+            for _ in range(2)
+        ]
+        for call in calls:
+            call.result()
+
+    assert runs == 1
+    assert get_flow.call_count == 1
+    assert authorize.call_count == 1
+    assert auth.credentials.token == "signed-in"
     assert auth.service is not None
     assert isinstance(auth.http, AuthorizedHttp)
     assert auth.http.credentials is auth.credentials
