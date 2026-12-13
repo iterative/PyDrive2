@@ -7964,3 +7964,63 @@ def test_copy_with_url_glob(mock_drive):
         "name": "a.txt",
         "parents": ["DST"],
     }
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "root/dir/*/",
+        ["root/dir/*/"],
+        "gdrive:///dir/*/",
+        ["gdrive:///dir/*/"],
+    ],
+    ids=["str", "list", "url-str", "url-list"],
+)
+@pytest.mark.parametrize(
+    ("recursive", "maxdepth"),
+    [(False, None), (True, None), (True, 1)],
+    ids=["non-recursive", "recursive", "bounded"],
+)
+def test_rm_trailing_slash_glob_does_not_mutate_regular_files(
+    mock_drive, target, recursive, maxdepth
+):
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        listing(dict(TEXT_FILE, parents=["D"])),
+    )
+    with pytest.raises(FileNotFoundError):
+        filesystem(drive).rm(target, recursive=recursive, maxdepth=maxdepth)
+    assert requests
+    assert all(method == "GET" for _, method, *_ in requests)
+
+
+@pytest.mark.parametrize("target", ["root/dir/*/", ["root/dir/*/"]])
+def test_expand_path_and_rm_trailing_slash_glob_match_only_directories(
+    mock_drive, target
+):
+    drive, _ = mock_drive(
+        listing(folder("dir", "D")),
+        listing(
+            dict(TEXT_FILE, parents=["D"]),
+            dict(folder("sub", "S"), parents=["D"]),
+        ),
+    )
+    assert filesystem(drive).expand_path(target) == ["root/dir/sub"]
+
+    rm_drive, rm_requests = mock_drive(
+        listing(folder("dir", "D")),
+        listing(
+            dict(TEXT_FILE, parents=["D"]),
+            dict(folder("sub", "S"), parents=["D"]),
+        ),
+        response({"capabilities": {"canTrash": True}}),
+        listing(),  # children of S for _check_removable_folder
+        response({"id": "S", "trashed": True}),
+    )
+    filesystem(rm_drive).rm(target, recursive=True)
+    mutations = [
+        (method, urlsplit(uri).path)
+        for uri, method, *_ in rm_requests
+        if method != "GET"
+    ]
+    assert mutations == [("PATCH", "/drive/v3/files/S")]

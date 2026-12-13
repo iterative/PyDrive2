@@ -1944,6 +1944,68 @@ class GDriveFileSystem(AbstractFileSystem):
             method, "__func__", None
         ) is getattr(GDriveFileSystem, name)
 
+    def expand_path(
+        self,
+        path,
+        recursive=False,
+        maxdepth=None,
+        assume_literal=False,
+        **kwargs,
+    ):
+        if maxdepth is not None and maxdepth < 1:
+            raise ValueError("maxdepth must be at least 1")
+
+        if isinstance(path, (str, os.PathLike)):
+            return self.expand_path(
+                [path],
+                recursive=recursive,
+                maxdepth=maxdepth,
+                assume_literal=assume_literal,
+                **kwargs,
+            )
+
+        out = set()
+        paths = list(path)
+        for item in paths:
+            raw = os.fspath(item)
+            if not assume_literal and has_magic(raw):
+                bit = set(self.glob(raw, maxdepth=maxdepth, **kwargs))
+                out |= bit
+                if recursive:
+                    if maxdepth is not None and maxdepth <= 1:
+                        continue
+                    if bit:
+                        out |= set(
+                            self.expand_path(
+                                list(bit),
+                                recursive=recursive,
+                                maxdepth=(
+                                    maxdepth - 1
+                                    if maxdepth is not None
+                                    else None
+                                ),
+                                assume_literal=True,
+                                **kwargs,
+                            )
+                        )
+                continue
+            p = self._strip_protocol(item)
+            if recursive:
+                out |= set(
+                    self.find(
+                        p,
+                        maxdepth=maxdepth,
+                        withdirs=True,
+                        detail=False,
+                        **kwargs,
+                    )
+                )
+            if p not in out and (recursive is False or self.exists(p)):
+                out.add(p)
+        if not out:
+            raise FileNotFoundError(paths)
+        return sorted(out)
+
     def glob(self, path, maxdepth=None, **kwargs):
         raw = os.fspath(path)
         trailing = "/" if trailing_sep(raw) else ""
