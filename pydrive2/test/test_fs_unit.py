@@ -7978,3 +7978,88 @@ def test_cp_file_refuses_lower_id_folder_sharing_name_with_file(mock_drive):
         "root/dir/item",
     )
     assert sent(requests[before:]) == [("GET", "files"), ("GET", "files")]
+
+
+def test_cp_file_rechecks_incomplete_renamed_folder_before_raising(mock_drive):
+    old_folder = dict(folder("old", "Z"), parents=["D"])
+    renamed_folder = dict(folder("item", "Z"), parents=["D"])
+    lower_file = dict(WRITTEN_FILE, id="A", parents=["D"])
+    copied = dict(WRITTEN_FILE, id="C", parents=["D"])
+    source = dict(WRITTEN_FILE, name="source", id="S", parents=["D"])
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        listing(),
+        listing(old_folder),
+        response(renamed_folder),
+        listing(source),
+        listing(lower_file, renamed_folder),
+        response(copied),
+        response(dict(lower_file, trashed=True)),
+    )
+    fs = filesystem(drive)
+    fs.mv("root/dir/old", "root/dir/item")
+    assert ("D", "item") in fs._dirs.incomplete
+
+    before = len(requests)
+    fs.cp_file("root/dir/source", "root/dir/item")
+    assert sent(requests[before:]) == [
+        ("GET", "files"),
+        ("GET", "files"),
+        ("POST", "copy"),
+        ("PATCH", "A"),
+    ]
+    assert "name='item'" in query(requests[before + 1])["q"][0]
+    assert "'D' in parents" in query(requests[before + 1])["q"][0]
+
+
+def test_cp_file_rechecks_incomplete_sibling_set_before_is_a_directory_error(
+    mock_drive,
+):
+    first = dict(folder("item", "Z1"), parents=["D"])
+    second = dict(folder("item", "Z2"), parents=["D"])
+    source = dict(WRITTEN_FILE, name="source", id="S", parents=["D"])
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        listing(first, second),
+        listing(source),
+        listing(second),
+        listing(source),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/dir/item")
+    fs._dirs.removed("Z1", "dir/item")
+    assert ("D", "item") in fs._dirs.incomplete
+
+    before = len(requests)
+    with pytest.raises(IsADirectoryError) as error:
+        fs.cp_file("root/dir/source", "root/dir/item")
+    assert (error.value.errno, error.value.filename) == (
+        errno.EISDIR,
+        "root/dir/item",
+    )
+    assert sent(requests[before:]) == [("GET", "files"), ("GET", "files")]
+    assert "name='item'" in query(requests[before + 1])["q"][0]
+    assert "'D' in parents" in query(requests[before + 1])["q"][0]
+    assert ("D", "item") not in fs._dirs.incomplete
+
+    # Once verified, another copy reuses the cached folder without rechecking.
+    after = len(requests)
+    with pytest.raises(IsADirectoryError):
+        fs.cp_file("root/dir/source", "root/dir/item")
+    assert sent(requests[after:]) == [("GET", "files")]
+
+
+def test_cp_file_to_unknown_destination_skips_destination_lookup(mock_drive):
+    source = dict(WRITTEN_FILE, name="source", id="S", parents=["D"])
+    copied = dict(WRITTEN_FILE, name="fresh", id="C", parents=["D"])
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        listing(source),
+        response(copied),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/dir")
+
+    before = len(requests)
+    fs.cp_file("root/dir/source", "root/dir/fresh")
+    assert sent(requests[before:]) == [("GET", "files"), ("POST", "copy")]

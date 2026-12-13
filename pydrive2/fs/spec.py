@@ -2483,13 +2483,19 @@ class GDriveFileSystem(AbstractFileSystem):
             replaced = None
             match = _PathMatch([])
             observed = self._dirs.known_files.removal_state
-            if self._dirs.known_files.get(parents, name) is not None:
+            folder = None
+            needs_lookup = (
+                self._dirs.known_files.get(parents, name) is not None
+            )
+            if not needs_lookup:
+                folder, needs_lookup = self._dirs.cached_child_folder(
+                    parents, name
+                )
+            if needs_lookup:
                 # Look again, so only a file still at the path is removed.
                 match, observed = self._lookup_replacement(base)
                 folder = min(match.folders, default=None)
                 replaced = min(match.files, key=attrgetter("id"), default=None)
-            else:
-                folder = self._dirs.first_child_folder(parents, name)
             if folder is not None and (
                 replaced is None or folder < replaced.id
             ):

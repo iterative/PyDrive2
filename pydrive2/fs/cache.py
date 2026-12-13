@@ -258,6 +258,54 @@ class DirectoryCache:
                 default=None,
             )
 
+    def cached_child_folder(self, parents, name) -> tuple[str | None, bool]:
+        """Return ``(lowest_folder_id, needs_lookup)`` for a child name.
+
+        A genuinely unknown destination returns ``(None, False)`` so callers
+        can skip a Drive lookup. A cached folder whose sibling set is marked
+        incomplete, has a file collision, or leaves another parent unverified
+        returns ``(None, True)`` so the caller rechecks that name first.
+        """
+        with self.lock:
+            has_folder = False
+            has_incomplete = False
+            has_collision = False
+            folder_revisions: set[int] = set()
+            missing_revisions: set[int | None] = set()
+            lowest: str | None = None
+            for parent in parents:
+                edge = (parent, name)
+                ids = self.children.get(parent, {}).get(name)
+                if ids:
+                    has_folder = True
+                    parent_min = min(ids)
+                    if lowest is None or parent_min < lowest:
+                        lowest = parent_min
+                    folder_revisions.update(
+                        self.parents[i].revision for i in ids
+                    )
+                if edge in self.incomplete:
+                    has_incomplete = True
+                elif ids is not None:
+                    if edge in self.file_collisions:
+                        has_collision = True
+                else:
+                    missing_revisions.add(self._listed_parents.get(parent))
+            if has_incomplete or (
+                has_folder
+                and (
+                    has_collision
+                    or (
+                        len(parents) > 1
+                        and not (missing_revisions <= folder_revisions)
+                    )
+                )
+            ):
+                return None, True
+            if not has_folder:
+                return None, False
+            return lowest, False
+
     def _parents_of_path(self, path):
         parent, _, name = path.rpartition("/")
         return self._known_folder_ids(parent), name
