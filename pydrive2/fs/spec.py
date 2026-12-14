@@ -1084,26 +1084,25 @@ def _check_parent_directory(parent, destination):
     candidate = parent
     while True:
         try:
-            mode = os.stat(candidate).st_mode
-        except FileNotFoundError:
             try:
-                os.lstat(candidate)
+                mode = os.stat(candidate).st_mode
             except FileNotFoundError:
-                upper = os.path.dirname(candidate)
-                if upper == candidate:
+                os.lstat(candidate)
+            else:
+                if stat.S_ISDIR(mode):
                     return
-                candidate = upper
-                continue
-            except NotADirectoryError:
-                pass
-        except NotADirectoryError:
-            pass
-        else:
-            if stat.S_ISDIR(mode):
+        except FileNotFoundError:
+            upper = os.path.dirname(candidate)
+            if upper == candidate:
                 return
-        raise NotADirectoryError(
-            errno.ENOTDIR, os.strerror(errno.ENOTDIR), destination
-        ) from None
+            candidate = upper
+            continue
+        except NotADirectoryError:
+            break
+        break
+    raise NotADirectoryError(
+        errno.ENOTDIR, os.strerror(errno.ENOTDIR), destination
+    ) from None
 
 
 def _split_download_path(destination):
