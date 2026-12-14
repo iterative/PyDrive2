@@ -279,16 +279,18 @@ class DirectoryCache:
                 self._listed_parents.pop(parent, None)
                 self._drop_subtrees(self._remove_name(parent, name))
 
-    def forget_folder(self, path, parents=()):
-        """Drop any cached folder at path when a fresh lookup found a file."""
+    def reconcile_folders(self, path, listing):
+        """Discard a cached folder and its children if its name changed IDs."""
         with self.lock:
             cached, name = self._parents_of_path(path)
-            targets = set(cached).union(parents)
+            targets = set(cached).union(listing.folders)
             self._invalidate_pending_reads(targets, name)
             stale = [
                 parent
                 for parent in targets
-                if name in self.children.get(parent, ())
+                if (ids := self.children.get(parent, {}).get(name))
+                and set(ids)
+                != set(listing.folders.get(parent, {}).get(name, ()))
             ]
             if not stale:
                 return

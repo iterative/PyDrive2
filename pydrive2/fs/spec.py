@@ -584,9 +584,9 @@ class _PathResolver:
                     item_id = self.fs._gdrive_create_dir(parent, name)["id"]
                     cache.created(listing, parent, item_id)
                     match.folders.append(item_id)
-            if self.fresh and not match.folders:
-                if match.files:
-                    cache.forget_folder(path, parents)
+            if self.fresh:
+                if match:
+                    cache.reconcile_folders(path, listing)
                 else:
                     cache.invalidate(path)
             self.generation = listing.generation

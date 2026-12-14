@@ -8268,6 +8268,25 @@ def test_rm_file_keeps_listed_parents_and_concurrent_moves_warm(mock_drive):
     assert "name='moved'" in query(reqs_mv[-1])["q"][0]
 
 
+def test_rm_file_discards_children_of_a_replaced_parent(mock_drive):
+    drive, requests = mock_drive(
+        listing(folder("dir", "OLD")),
+        listing(folder("old-child", "C")),
+        listing(folder("dir", "NEW")),
+        listing(dict(NOTE, parents=["NEW"])),
+        response({}),
+        listing(folder("dir", "NEW")),
+        listing(),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/dir/old-child")
+    fs.rm_file("root/dir/" + NOTE["name"])
+
+    assert "'NEW' in parents" in query(requests[3])["q"][0]
+    assert sent(requests)[4] == ("PATCH", NOTE["id"])
+    assert not fs.exists("root/dir/old-child")
+
+
 def test_rm_file_evicts_cached_folder_replaced_by_file(mock_drive):
     replacement = {"id": "F", "name": "dir", "mimeType": "text/plain"}
     drive, requests = mock_drive(
