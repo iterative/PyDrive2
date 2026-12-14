@@ -1178,7 +1178,6 @@ class GDriveFileSystem(AbstractFileSystem):
         self._mount_lock = threading.RLock()
         self._root_lock = threading.RLock()
         self._root_metadata: dict = {}
-        self._root_generation = 0
         self._creation_locks: WeakValueDictionary = WeakValueDictionary()
         self._move_targets: dict[str, _MoveTarget] = {}
         self._alias_ids: dict[str, str] = {}
@@ -1276,7 +1275,6 @@ class GDriveFileSystem(AbstractFileSystem):
         with self._dirs.lock:
             if not base:
                 self._root_metadata = {}
-                self._root_generation += 1
             self._dirs.invalidate(base)
 
     def _forget_removed(self, item_id, path, *, is_folder, file=None):
@@ -1318,28 +1316,26 @@ class GDriveFileSystem(AbstractFileSystem):
         Drive answers 404 for a root that is gone or not shared, which raises
         missing_error.
         """
-        if not fresh and (cached := self._root_metadata):
+        cached = self._root_metadata
+        if cached and not fresh:
             return cached
-        # Only serialize cold cache fills; explicit refreshes run concurrently
-        # and commit under self._dirs.lock.
-        with nullcontext() if fresh else self._root_lock:
-            with self._dirs.lock:
-                if not fresh and (cached := self._root_metadata):
-                    return cached
-                generation = self._root_generation
+        with self._root_lock:
+            cached = self._root_metadata
+            if cached and not fresh:
+                return cached
             item = self.client.CreateFile({"id": self.root})
             try:
                 with _translate_not_found(self.root):
                     item.FetchMetadata(f"{fields},spaces")
             except FileNotFoundError as exc:
                 with self._dirs.lock:
-                    if self._root_generation == generation:
+                    if self._root_metadata is cached:
                         self.invalidate_cache(self.root)
                 if missing_error is FileNotFoundError:
                     raise
                 raise missing_error from exc
             with self._dirs.lock:
-                if self._root_generation == generation:
+                if self._root_metadata is cached:
                     if item.get("trashed"):
                         self.invalidate_cache(self.root)
                     else:
@@ -1739,7 +1735,9 @@ class GDriveFileSystem(AbstractFileSystem):
         root, base = self._split_mounted_path(path)
         cached = base and self._dirs.has_directory(base, self.base)
         if not cached and root not in _ROOT_ALIASES:
-            metadata = self._get_root_metadata(root, fresh=True)
+            # Check the mount itself on request. For children, reuse its
+            # metadata just as uploads do, avoiding a GET per directory.
+            metadata = self._get_root_metadata(root, fresh=not base)
             if metadata.get("mimeType") != FOLDER_MIME_TYPE:
                 if base:
                     raise NotADirectoryError(
