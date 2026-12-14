@@ -71,6 +71,13 @@ path where a folder shares its name with any other item. Drive checks and remove
 requests, so coordinate concurrent writers here too. A Drive root cannot
 be removed.
 
+When expanding a glob or a list of names, ``rm()`` checks the parent paths
+against Drive and uses the IDs of files it can identify unambiguously
+during that call. If another client moves a selected file and creates a
+replacement at its old path, ``rm()`` removes the original file at its new
+location. The replacement stays in place. This also applies to permanent
+deletion with ``trash_only=False``.
+
 With ``recursive=True`` and a finite ``maxdepth``, the starting folder is
 at depth zero. PyDrive2 removes files through the requested depth, then
 removes each folder that becomes empty, including the starting folder.
