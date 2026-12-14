@@ -4,6 +4,7 @@ import errno
 import hashlib
 import io
 import logging
+import ntpath
 import os
 import posixpath
 import re
@@ -203,6 +204,41 @@ class _LinkedDirectory:
     parents: dict[str, str | None] = field(default_factory=dict)
 
 
+def _unsafe_drive_segment(segment: str) -> bool:
+    # ntpath.basename rejects "/", "\\" and Windows drive prefixes on all OSes.
+    return (
+        segment in ("", ".", "..")
+        or "\x00" in segment
+        or ntpath.basename(segment) != segment
+    )
+
+
+def _validate_drive_name(
+    name: str, parent: str, *, allow_unreachable: bool = False
+) -> None:
+    if allow_unreachable and name == "":
+        return
+    segments = name.split("/") if allow_unreachable else (name,)
+    if any(_unsafe_drive_segment(segment) for segment in segments):
+        raise ValueError(
+            f"Cannot represent Drive name {name!r} under {parent}"
+        )
+
+
+def _check_destination_contained(root: str, target: str, path: str) -> None:
+    root_key = os.path.normcase(root)
+    target_key = os.path.normcase(target)
+    try:
+        contained = os.path.commonpath([root_key, target_key]) == root_key
+    except ValueError:
+        contained = False
+    if not contained:
+        raise ValueError(
+            f"path {path!r} would be copied to {target!r}, which is "
+            f"outside the destination {root!r}"
+        )
+
+
 @dataclass(slots=True, repr=False)
 class _GetCall:
     """One get() call, which names local files after remote ones."""
@@ -210,6 +246,7 @@ class _GetCall:
     recursive: bool
     explicit_sources: set[str]
     refused_exports: list[str] | None
+    destination_root: str | None = None
     written: set[str] = field(default_factory=set)
     file_ids: set[tuple[int, int]] = field(default_factory=set)
     # Aliases belong to this download. Never publish them in the directory
@@ -220,6 +257,12 @@ class _GetCall:
     linked_files: dict[str, _ListedChild] = field(default_factory=dict)
     targets: dict[str, "GDriveFileSystem | None"] = field(default_factory=dict)
     real_dirs: set[str] = field(default_factory=set)
+
+    def check_directory(self, path: str) -> None:
+        if self.destination_root is not None:
+            _check_destination_contained(
+                self.destination_root, os.path.realpath(path), path
+            )
 
     def _folder_target(self, fs, path, target, ancestors, *, explicit):
         if target in ancestors:
@@ -279,6 +322,7 @@ class _GetCall:
         branches = {first.id: first}
         destination = posixpath.join(root, base)
         for name in base[len(last) + 1 :].split("/"):
+            _validate_drive_name(name, path)
             children: list[tuple[_ListedChild, _LinkedDirectory]] = []
             for branch in branches.values():
                 mount = branch.fs
@@ -423,6 +467,13 @@ class _GetCall:
                     if item.is_folder
                 )
                 children = self._select_children(parent, children)
+                for item in children:
+                    _validate_drive_name(
+                        item.name,
+                        parent,
+                        allow_unreachable=not linked
+                        and not item.folder_target,
+                    )
                 if not linked and not any(
                     item.folder_target for item in children
                 ):
@@ -433,13 +484,6 @@ class _GetCall:
                     if not linked and not item.folder_target:
                         rows.append(item)
                         continue
-                    if (
-                        item.name in ("", ".", "..")
-                        or os.path.basename(item.name) != item.name
-                    ):
-                        raise ValueError(
-                            f"Cannot represent Drive name {item.name!r} under {parent}"
-                        )
                     path = posixpath.join(parent, item.name)
                     if item.is_folder:
                         self.linked_dirs.setdefault(path, {})[item.id] = (
@@ -659,6 +703,7 @@ class _ListedItems:
         # A folder's Drive ID identifies it even when display paths collide.
         self._unreachable: set[str] = set()
         self.complete = True
+        self.anchor: str | None = None
 
     def record(self, path: str, item: _ListedChild) -> None:
         if not self.complete:
@@ -956,15 +1001,34 @@ def _destination_mode(path):
     return mode
 
 
-def _download_path(destination):
+def _download_path(destination, *, root=None):
     path = os.fsdecode(destination)
     if not path:
         raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
     parent, name = os.path.split(path)
     if name in ("", ".", ".."):
+        if root is not None:
+            _check_destination_contained(root, os.path.realpath(path), path)
         raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)
     parent = os.path.realpath(parent or ".")
     destination = os.path.join(parent, name)
+    if root is not None:
+        _check_destination_contained(root, destination, path)
+    ancestor = parent
+    while True:
+        try:
+            mode = os.stat(ancestor).st_mode
+        except FileNotFoundError:
+            up = os.path.dirname(ancestor)
+            if up == ancestor:
+                break
+            ancestor = up
+        else:
+            if not stat.S_ISDIR(mode):
+                raise NotADirectoryError(
+                    errno.ENOTDIR, os.strerror(errno.ENOTDIR), ancestor
+                )
+            break
     _destination_mode(destination)
     return destination
 
@@ -1956,6 +2020,13 @@ class GDriveFileSystem(AbstractFileSystem):
             kwargs["_glob_types_only"] = True
         return super().glob(path, maxdepth=maxdepth, **kwargs)
 
+    def expand_path(self, path, *args, **kwargs):
+        paths = super().expand_path(path, *args, **kwargs)
+        if kwargs.get("_get_call") is not None:
+            for src in paths:
+                self._validate_remote_path(src)
+        return paths
+
     def find(
         self, path, maxdepth=None, withdirs=False, detail=False, **kwargs
     ):
@@ -2191,11 +2262,22 @@ class GDriveFileSystem(AbstractFileSystem):
                     return True
                 return self.isdir(path) if known is None else known.is_folder
 
-            paths = [p for p in paths if not trailing_sep(p) and not isdir(p)]
+            filtered = [
+                p for p in paths if not trailing_sep(p) and not isdir(p)
+            ]
+            if (
+                recursive
+                and filtered
+                and all(p.startswith(target + "/") for p in filtered)
+            ):
+                listed.anchor = target
+            paths = filtered
         return paths, listed
 
     @staticmethod
-    def _transfer_destinations(source, sources, destination, *, dest_is_dir):
+    def _transfer_destinations(
+        source, sources, destination, *, dest_is_dir, anchor=None
+    ):
         source_is_str = isinstance(source, str)
         exists = source_is_str and (
             (has_magic(source) and len(sources) == 1)
@@ -2205,12 +2287,14 @@ class GDriveFileSystem(AbstractFileSystem):
                 and not trailing_sep(source)
             )
         )
-        return other_paths(
-            sources,
+        anchored = anchor is not None and isinstance(destination, str)
+        destinations = other_paths(
+            [anchor, *sources] if anchored else sources,
             destination,
             exists=exists,
             flatten=not source_is_str,
         )
+        return destinations[1:] if anchored else destinations
 
     @contextmanager
     def _using_listed_item(self, path, item):
@@ -2222,6 +2306,23 @@ class GDriveFileSystem(AbstractFileSystem):
             yield
         finally:
             _TRANSFER_ITEM.reset(token)
+
+    def _validate_remote_path(
+        self, path: str, *, allow_magic: bool = False
+    ) -> None:
+        root, base = self._split_mounted_path(path)
+        base = base.rstrip("/")
+        if not base:
+            return
+        parent = root
+        for segment in base.split("/"):
+            if not (allow_magic and has_magic(segment)):
+                _validate_drive_name(segment, parent)
+            elif "\\" in segment or "\x00" in segment:
+                raise ValueError(
+                    f"Cannot represent Drive name {segment!r} under {parent}"
+                )
+            parent = posixpath.join(parent, segment)
 
     def _get_with_call(
         self,
@@ -2236,7 +2337,16 @@ class GDriveFileSystem(AbstractFileSystem):
         plan = self._plan_transfer(
             rpath, recursive, maxdepth, download=True, _get_call=call, **kwargs
         )
+        if isinstance(lpath, (str, os.PathLike)):
+            lpath = make_path_posix(os.fspath(lpath))
+        dest_is_dir = isinstance(lpath, str) and (
+            trailing_sep(lpath) or LocalFileSystem().isdir(lpath)
+        )
         if plan is None:
+            if isinstance(lpath, str) and (
+                dest_is_dir or not isinstance(rpath, str) or has_magic(rpath)
+            ):
+                call.destination_root = os.path.realpath(lpath)
             fallback = (
                 _RecursiveDownload(self, call).get
                 if recursive
@@ -2254,16 +2364,15 @@ class GDriveFileSystem(AbstractFileSystem):
         rpaths, listed = plan
         if not rpaths:
             return None
-        if isinstance(lpath, (str, os.PathLike)):
-            lpath = make_path_posix(os.fspath(lpath))
-        dest_is_dir = isinstance(lpath, str) and (
-            trailing_sep(lpath) or LocalFileSystem().isdir(lpath)
-        )
+        for src in rpaths:
+            self._validate_remote_path(src)
         lpaths = self._transfer_destinations(
-            rpath, rpaths, lpath, dest_is_dir=dest_is_dir
+            rpath, rpaths, lpath, dest_is_dir=dest_is_dir, anchor=listed.anchor
         )
         if isinstance(lpath, str):
             check_contained(lpath, lpaths)
+            if dest_is_dir or lpaths != [lpath.rstrip("/")]:
+                call.destination_root = os.path.realpath(lpath)
         callback.set_size(len(lpaths))
         for dst, src in callback.wrap(zip(lpaths, rpaths)):
             with (
@@ -2311,7 +2420,7 @@ class GDriveFileSystem(AbstractFileSystem):
             trailing_sep(path2) or self.isdir(path2)
         )
         paths2 = self._transfer_destinations(
-            path1, paths1, path2, dest_is_dir=dest_is_dir
+            path1, paths1, path2, dest_is_dir=dest_is_dir, anchor=listed.anchor
         )
         for p1, p2 in zip(paths1, paths2):
             try:
@@ -2742,6 +2851,9 @@ class GDriveFileSystem(AbstractFileSystem):
         else:
             rpath = list(rpath)
             sources = rpath
+        expand = not (isinstance(rpath, list) and isinstance(lpath, list))
+        for source in sources:
+            self._validate_remote_path(os.fspath(source), allow_magic=expand)
         call = _GetCall(
             recursive,
             {self._canonical_path(p) for p in sources} if recursive else set(),
@@ -2769,6 +2881,7 @@ class GDriveFileSystem(AbstractFileSystem):
     def _get_readable_file(self, rpath, lpath, callback, block_size, call):
         if call:
             rpath = self._canonical_path(rpath)
+            self._validate_remote_path(rpath)
         discovered = (
             call
             if call and call.recursive and rpath not in call.explicit_sources
@@ -2776,6 +2889,7 @@ class GDriveFileSystem(AbstractFileSystem):
         )
         try:
             if call and (rpath in call.real_dirs or rpath in call.linked_dirs):
+                call.check_directory(lpath)
                 os.makedirs(lpath, exist_ok=True)
                 return
             item = call.linked_files.get(rpath) if call else None
@@ -2786,6 +2900,8 @@ class GDriveFileSystem(AbstractFileSystem):
             logger.warning("Skipping %s: %s", rpath, exc)
             return
         except IsADirectoryError:
+            if call:
+                call.check_directory(lpath)
             os.makedirs(lpath, exist_ok=True)
             return
         if call is not None:
@@ -2796,13 +2912,17 @@ class GDriveFileSystem(AbstractFileSystem):
                 download.extension
             ):
                 lpath += download.extension
+        destination = _download_path(
+            lpath, root=call.destination_root if call is not None else None
+        )
+        if call is not None:
             # A Doc named "a" and a file named "a.docx" share a local name.
-            local_key = os.path.normcase(os.path.abspath(lpath))
+            local_key = os.path.normcase(destination)
             # The volume may ignore case even when normcase preserves it.
             collision = local_key in call.written
             if not collision and call.file_ids:
                 with suppress(FileNotFoundError):
-                    existing = os.lstat(lpath)
+                    existing = os.lstat(destination)
                     collision = (
                         existing.st_dev,
                         existing.st_ino,
@@ -2812,7 +2932,6 @@ class GDriveFileSystem(AbstractFileSystem):
                     "Skipping %s: another item was saved as %s", rpath, lpath
                 )
                 return
-        destination = _download_path(lpath)
         checked = download.checksum is not None
         with (
             self._download_errors(download, discovered),
@@ -2836,7 +2955,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 )
         if call is not None:
             call.written.add(local_key)
-            saved = os.lstat(lpath)
+            saved = os.lstat(destination)
             if saved.st_ino:
                 call.file_ids.add((saved.st_dev, saved.st_ino))
 
