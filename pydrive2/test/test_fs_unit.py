@@ -5625,13 +5625,35 @@ def test_makedirs_rejects_invalid_parent_id_before_creation(
     assert [request[1] for request in requests] == ["GET"]
 
 
-def test_makedirs_checks_a_previously_valid_mount_before_creating(mock_drive):
+def test_mkdir_reuses_mount_metadata_for_sibling_directories(mock_drive):
+    drive, requests = mock_drive(
+        response({"driveId": "shared", "mimeType": FOLDER_MIME_TYPE}),
+        listing(),
+        listing(),
+        response({"id": "A"}),
+        listing(),
+        response({"id": "B"}),
+    )
+    fs = filesystem(drive, "FolderID")
+    # DVC lists the mount, then creates each missing prefix in turn.
+    assert fs.ls("FolderID") == []
+    assert sent(requests) == [("GET", "FolderID"), ("GET", "files")]
+    requests.clear()
+
+    fs.makedirs("FolderID/ab", exist_ok=True)
+    fs.mkdir("FolderID/cd")
+    assert sent(requests) == [("GET", "files"), ("POST", "files")] * 2
+
+
+@pytest.mark.parametrize("path", [None, "FolderID"])
+def test_makedirs_rechecks_the_mount_after_invalidation(mock_drive, path):
     root = {"mimeType": FOLDER_MIME_TYPE}
     drive, requests = mock_drive(
         response(root), response(dict(root, trashed=True))
     )
     fs = filesystem(drive, "FolderID")
     fs.makedirs("FolderID", exist_ok=True)
+    fs.invalidate_cache(path)
     with pytest.raises(FileNotFoundError):
         fs.makedirs("FolderID/sub")
     assert [request[1] for request in requests] == ["GET", "GET"]
