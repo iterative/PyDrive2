@@ -1,17 +1,25 @@
 import errno
 import io
 import json
+import os
+import stat
 import subprocess
 import sys
 from urllib.parse import urlsplit
 
 import fsspec
 import pytest
+from google.oauth2.credentials import Credentials
 
 from pydrive2.auth import AuthError
 from pydrive2.files import ApiRequestError
 from pydrive2.fs import GDriveFileSystem
-from pydrive2.fs.spec import FOLDER_MIME_TYPE, GDriveAuthError
+from pydrive2.fs.spec import (
+    FOLDER_MIME_TYPE,
+    GDriveAuthError,
+    _client_auth,
+    _ensure_private_dir,
+)
 from pydrive2.test.http_mock import error_response, query, response
 
 
@@ -53,6 +61,179 @@ def test_fsspec_discovers_backend_without_eager_import():
 def test_filesystem_names_the_credentials_it_needs(options, expected):
     with pytest.raises(ValueError, match=expected):
         GDriveFileSystem("root", **options)
+
+
+_TEST_CLIENT_ID = "12345-abc.apps.googleusercontent.com"
+_UNSAFE_CACHE_SEGMENTS = (
+    "../other/default",
+    "/tmp/evil",
+    "a/b",
+    "a\\b",
+    "..",
+    ".",
+    "...",
+    ".. ",
+    "foo.",
+    "   ",
+    "bad\x00name",
+    "C:evil",
+    ":evil",
+    "default.json:evil",
+    123,
+)
+
+
+def _mount_with_token_cache(
+    monkeypatch, mocker, cache_root, client_id=_TEST_CLIENT_ID, profile=None
+):
+    monkeypatch.delenv("GDRIVE_NON_INTERACTIVE", raising=False)
+    mocker.patch(
+        "pydrive2.fs.spec._user_cache_dir", return_value=str(cache_root)
+    )
+    mocker.patch(
+        "google_auth_oauthlib.flow.InstalledAppFlow.run_local_server",
+        return_value=Credentials("token"),
+    )
+    old_umask = os.umask(0o000) if os.name != "nt" else None
+    try:
+        return GDriveFileSystem(
+            "root",
+            client_id=client_id,
+            client_secret="secret",
+            profile=profile,
+            skip_instance_cache=True,
+        )
+    finally:
+        if old_umask is not None:
+            os.umask(old_umask)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        *[("profile", value) for value in (*_UNSAFE_CACHE_SEGMENTS, False)],
+        *[("client_id", value) for value in _UNSAFE_CACHE_SEGMENTS],
+    ],
+)
+def test_filesystem_rejects_unsafe_cache_segments_without_creating_cache(
+    tmp_path, mocker, field, value
+):
+    mocker.patch(
+        "pydrive2.fs.spec._user_cache_dir",
+        return_value=str(tmp_path / "pydrive2fs"),
+    )
+    login = mocker.patch(
+        "google_auth_oauthlib.flow.InstalledAppFlow.run_local_server"
+    )
+    options = {
+        "client_id": _TEST_CLIENT_ID,
+        "client_secret": "secret",
+        "skip_instance_cache": True,
+        field: value,
+    }
+    with pytest.raises(ValueError, match=f"Invalid {field}"):
+        GDriveFileSystem("root", **options)
+    assert list(tmp_path.iterdir()) == []
+    login.assert_not_called()
+
+
+@pytest.mark.parametrize("client_id", ["", None])
+def test_client_auth_rejects_empty_client_id_without_creating_cache(
+    tmp_path, mocker, client_id
+):
+    mocker.patch(
+        "pydrive2.fs.spec._user_cache_dir",
+        return_value=str(tmp_path / "pydrive2fs"),
+    )
+    with pytest.raises(ValueError, match="Invalid client_id"):
+        _client_auth(client_id=client_id, client_secret="secret")
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("profile", "expected_filename"),
+    [
+        ("work-2.0", "work-2.0.json"),
+        (None, "default.json"),
+        ("", "default.json"),
+    ],
+)
+def test_filesystem_creates_private_token_cache_dir_for_valid_segments(
+    tmp_path, monkeypatch, mocker, profile, expected_filename
+):
+    cache_root = tmp_path / "pydrive2fs"
+    fs = _mount_with_token_cache(
+        monkeypatch, mocker, cache_root, profile=profile
+    )
+
+    v2_dir = cache_root / "v2"
+    cache_dir = v2_dir / _TEST_CLIENT_ID
+    assert fs.client.auth.credentials.token == "token"
+    assert (cache_dir / expected_filename).is_file()
+    if os.name != "nt":
+        for directory in (cache_root, v2_dir, cache_dir):
+            assert stat.S_IMODE(os.stat(directory).st_mode) == 0o700
+
+
+def test_ensure_private_dir_does_not_swallow_permission_error(
+    tmp_path, mocker
+):
+    target = tmp_path / "cache"
+    target.mkdir()
+    mocker.patch(
+        "pydrive2.fs.spec.os.makedirs",
+        side_effect=PermissionError(errno.EACCES, "denied", str(target)),
+    )
+    with pytest.raises(PermissionError, match="denied"):
+        _ensure_private_dir(str(target))
+
+
+def test_ensure_private_dir_raises_when_path_is_a_file(tmp_path):
+    target = tmp_path / "cache"
+    target.write_text("not a dir", encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        _ensure_private_dir(str(target))
+
+
+def test_ensure_private_dir_allows_existing_dir_on_read_only_fs(
+    tmp_path, mocker
+):
+    existing = tmp_path / "cache"
+    existing.mkdir()
+    missing = tmp_path / "missing"
+    not_a_dir = tmp_path / "file"
+    not_a_dir.write_text("x", encoding="utf-8")
+    mocker.patch(
+        "pydrive2.fs.spec.os.makedirs",
+        side_effect=OSError(errno.EROFS, "Read-only file system"),
+    )
+    _ensure_private_dir(str(existing))
+    for path in (missing, not_a_dir):
+        with pytest.raises(OSError) as exc:
+            _ensure_private_dir(str(path))
+        assert exc.value.errno == errno.EROFS
+
+
+def test_filesystem_preserves_existing_cache_dir_permissions(
+    tmp_path, monkeypatch, mocker
+):
+    cache_root = tmp_path / "pydrive2fs"
+    cache_root.mkdir()
+    if os.name != "nt":
+        os.chmod(cache_root, 0o755)
+    fs = _mount_with_token_cache(monkeypatch, mocker, cache_root)
+
+    v2_dir = cache_root / "v2"
+    cache_dir = v2_dir / _TEST_CLIENT_ID
+    assert fs.client.auth.credentials.token == "token"
+    assert (cache_dir / "default.json").is_file()
+    if os.name != "nt":
+        assert stat.S_IMODE(os.stat(cache_root).st_mode) == 0o755
+        for directory in (v2_dir, cache_dir):
+            assert stat.S_IMODE(os.stat(directory).st_mode) == 0o700
+        os.chmod(cache_dir, 0o755)
+        _ensure_private_dir(str(cache_dir))
+        assert stat.S_IMODE(os.stat(cache_dir).st_mode) == 0o755
 
 
 def test_filesystem_factory(mock_drive):
