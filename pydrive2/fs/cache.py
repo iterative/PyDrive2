@@ -262,7 +262,7 @@ class DirectoryCache:
         parent, _, name = path.rpartition("/")
         return self._known_folder_ids(parent), name
 
-    def invalidate(self, path, *, folders_only=False):
+    def invalidate(self, path):
         with self.lock:
             self.generation += 1
             if not path:
@@ -274,9 +274,28 @@ class DirectoryCache:
                 self.file_collisions.clear()
                 return
             parents, name = self._parents_of_path(path)
-            if not folders_only:
-                self.known_files.forget_path(path, parents, name)
+            self.known_files.forget_path(path, parents, name)
             for parent in parents:
+                self._listed_parents.pop(parent, None)
+                self._drop_subtrees(self._remove_name(parent, name))
+
+    def reconcile_folders(self, path, listing):
+        """Discard a cached folder and its children if its name changed IDs."""
+        with self.lock:
+            cached, name = self._parents_of_path(path)
+            targets = set(cached).union(listing.folders)
+            self._invalidate_pending_reads(targets, name)
+            stale = [
+                parent
+                for parent in targets
+                if (ids := self.children.get(parent, {}).get(name))
+                and set(ids)
+                != set(listing.folders.get(parent, {}).get(name, ()))
+            ]
+            if not stale:
+                return
+            self.generation += 1
+            for parent in stale:
                 self._listed_parents.pop(parent, None)
                 self._drop_subtrees(self._remove_name(parent, name))
 
