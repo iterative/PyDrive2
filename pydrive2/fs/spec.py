@@ -20,7 +20,7 @@ from dataclasses import dataclass, field, replace
 from functools import wraps
 from glob import has_magic
 from http.client import HTTPException, IncompleteRead
-from itertools import count, islice, pairwise
+from itertools import count, groupby, islice, pairwise
 from operator import attrgetter
 from weakref import WeakValueDictionary
 
@@ -2151,7 +2151,9 @@ class GDriveFileSystem(AbstractFileSystem):
             contents.sort(key=lambda entry: entry["name"])
             return {entry["name"]: entry for entry in _drain(contents)}
         contents.sort()
-        return contents
+        # Deduplicate after sorting; the walk above still records every Drive ID
+        # in transfer listings and the directory cache without a per-folder sort.
+        return [name for name, _ in groupby(contents)]
 
     def _plan_transfer(
         self, source, recursive, maxdepth, *, download, **kwargs
