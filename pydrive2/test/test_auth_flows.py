@@ -17,6 +17,7 @@ from hashlib import sha256
 from http.client import HTTPConnection
 from pathlib import Path
 from threading import Barrier, Event
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import fsspec
@@ -29,6 +30,7 @@ from cryptography.hazmat.primitives.serialization import pkcs12
 from filelock import Timeout
 from google.auth import jwt
 from google.auth.exceptions import RefreshError as GoogleRefreshError
+from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials
 from google_auth_httplib2 import AuthorizedHttp, Request
 
@@ -2001,3 +2003,125 @@ def test_authenticate_prints_nothing(mocker, capsys):
     auth.Authenticate("code")
     assert auth.credentials.token == "token"
     assert capsys.readouterr().out == ""
+
+
+def _make_refresh_credentials(kind, service_info, expiry):
+    if kind == "service":
+        creds = service_account.Credentials.from_service_account_info(
+            service_info, scopes=["https://www.googleapis.com/auth/drive"]
+        )
+        creds.token = "old"
+        creds.expiry = expiry
+        return creds
+    return Credentials(
+        "old",
+        refresh_token="refresh",
+        client_id="id",
+        client_secret="secret",
+        token_uri=TOKEN_URI,
+        expiry=expiry,
+    )
+
+
+@pytest.mark.parametrize("kind", ["user", "service"])
+@pytest.mark.parametrize("trigger", ["expired", "401"])
+@pytest.mark.parametrize("pair", ["metadata", "download", "mixed"])
+def test_concurrent_requests_share_one_refresh(
+    service_info, monkeypatch, kind, trigger, pair
+):
+    auth = GoogleAuth(settings_file=None)
+    expiry = datetime(2000 if trigger == "expired" else 2099, 1, 1)
+    auth.credentials = _make_refresh_credentials(kind, service_info, expiry)
+    started = Barrier(2)
+    rejected = Barrier(2)
+    exchanges = []
+
+    def respond(url, headers, body):
+        if url == TOKEN_URI:
+            if kind == "user":
+                # A second exchange with the original token would be rejected.
+                data = body.decode() if isinstance(body, bytes) else body
+                submitted = parse_qs(data)["refresh_token"]
+                if exchanges and submitted == ["refresh"]:
+                    return 400, b'{"error":"invalid_grant"}'
+                assert submitted == ["refresh"]
+            exchanges.append(url)
+            return 200, json.dumps(
+                {
+                    "access_token": "fresh",
+                    "refresh_token": "rotated",
+                    "expires_in": 3600,
+                }
+            ).encode()
+        if headers["authorization"] == "Bearer old":
+            assert trigger == "401"
+            # Both requests must reach Drive before either gets its 401.
+            rejected.wait(timeout=5)
+            return 401, b"unauthorized"
+        assert headers["authorization"] == "Bearer fresh"
+        return 200, b"ok"
+
+    def metadata(self, uri, method="GET", body=None, headers=None, **kwargs):
+        status, content = respond(uri, headers, body)
+        return httplib2.Response({"status": str(status)}), content
+
+    def download(self, request, **kwargs):
+        response = requests.Response()
+        response.status_code, response._content = respond(
+            request.url, request.headers, request.body
+        )
+        return response
+
+    monkeypatch.setattr(httplib2.Http, "request", metadata)
+    monkeypatch.setattr(requests.Session, "send", download)
+
+    def run(transport):
+        url = "https://example.test/file"
+        if transport == "metadata":
+            http = auth.Get_Http_Object()
+            started.wait(timeout=5)
+            data = http.request(url)[1]
+            assert http.credentials is auth.credentials
+            return data
+        session = auth._download_session()
+        started.wait(timeout=5)
+        data = session.get(url).content
+        assert session.credentials is auth.credentials
+        return data
+
+    transports = ("metadata", "download") if pair == "mixed" else (pair, pair)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(run, transports)) == [b"ok", b"ok"]
+    assert len(exchanges) == 1
+    if kind == "user":
+        assert auth.credentials.refresh_token == "rotated"
+
+
+def test_download_retry_keeps_total_deadline(monkeypatch):
+    auth = GoogleAuth(settings_file=None)
+    auth.credentials = Credentials("old")
+    session = auth._download_session()
+    now = 0
+    sent = []
+
+    def send(self, request, **kwargs):
+        nonlocal now
+        now += 3
+        sent.append(request.headers["authorization"])
+        response = requests.Response()
+        response.status_code = 401 if len(sent) == 1 else 200
+        return response
+
+    def refresh(request):
+        auth.credentials.token = "fresh"
+
+    monkeypatch.setattr(
+        "google.auth.transport.requests.time",
+        SimpleNamespace(time=lambda: now),
+    )
+    monkeypatch.setattr(requests.Session, "send", send)
+    monkeypatch.setattr(auth.credentials, "refresh", refresh)
+    with pytest.raises(requests.exceptions.Timeout):
+        session.get("https://example.test/file", max_allowed_time=5)
+    assert sent == ["Bearer old", "Bearer fresh"]
+    assert session.credentials is auth.credentials
