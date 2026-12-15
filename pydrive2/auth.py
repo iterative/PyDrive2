@@ -3,9 +3,9 @@ import errno
 import json
 import os
 import threading
-import weakref
 import webbrowser
 from contextlib import suppress
+from contextvars import ContextVar
 from functools import partial, wraps
 from inspect import signature
 from pathlib import Path
@@ -16,7 +16,7 @@ import requests
 from cryptography.hazmat.primitives.serialization import pkcs12
 from google.auth.crypt import RSASigner
 from google.auth.exceptions import RefreshError as GoogleRefreshError
-from google.auth.transport.requests import AuthorizedSession, TimeoutGuard
+from google.auth.transport.requests import AuthorizedSession
 from google.auth.transport.requests import Request as SessionRequest
 from google.oauth2 import credentials as user_credentials
 from google.oauth2 import service_account
@@ -94,198 +94,100 @@ def _refresh_failure(exc):
     return f"Access token refresh failed: ({code}) {description}"
 
 
-_UNSET = object()
+class _RequestCredentials:
+    """Coordinate the two google-auth callbacks for one request attempt."""
+
+    def __init__(self, credentials, lock):
+        self._credentials = credentials
+        self._lock = lock
+
+    def before_request(self, request, method, url, headers):
+        # google-auth can refresh an expired token here, before sending.
+        with self._lock:
+            self._credentials.before_request(request, method, url, headers)
+            self._sent_token = self._credentials.token
+
+    def refresh(self, request):
+        # A 401 refers to the token sent, even if a concurrent request has
+        # since replaced it. Let google-auth retry with that replacement.
+        with self._lock:
+            if (
+                self._credentials.token == self._sent_token
+                or not self._credentials.valid
+            ):
+                self._credentials.refresh(request)
+
+    # Preserve google-auth's isinstance checks for service account credentials.
+    __class__ = property(lambda self: self._credentials.__class__)
+
+    def __getattr__(self, name):
+        return getattr(self._credentials, name)
 
 
-class _SharedSessionRequest(SessionRequest):
-    """SessionRequest over a shared session whose lifecycle GoogleAuth owns."""
+class _RefreshTransport:
+    """Leave retries, deadlines and body rewinds to Google's transports."""
 
-    def __del__(self):
-        pass
-
-
-def _build_refresh_session():
-    session = requests.Session()
-    session.mount("https://", HTTPAdapter(max_retries=3))
-    return session
-
-
-def _refresh_if_stale(credentials, auth_request, previous_token):
-    if credentials.token == previous_token or not credentials.valid:
-        credentials.refresh(auth_request)
-
-
-class _DownloadSession(AuthorizedSession):
-    """Translate refresh failures and serialize refreshes on the streaming transport."""
-
-    def __init__(
-        self, credentials, timeout, bundle, refresh_session, refresh_lock
-    ):
-        self._closed = False
-        self._refresh_config = (timeout, bundle)
+    def __init__(self, *, refresh_lock, **kwargs):
         self._refresh_lock = refresh_lock
-        options: dict[str, object] = {"timeout": timeout}
+        self._active: ContextVar[_RequestCredentials] = ContextVar(
+            "request_credentials"
+        )
+        super().__init__(**kwargs)
+
+    @property
+    def credentials(self):
+        return self._active.get(self._credentials)
+
+    @credentials.setter
+    def credentials(self, value):
+        self._credentials = value
+
+    def _request_with_refresh(self, send, /, *args, **kwargs):
+        # Keep the original credentials visible outside this request, even
+        # when two threads share the service's HTTP object.
+        current = _RequestCredentials(self._credentials, self._refresh_lock)
+        token = self._active.set(current)
+        try:
+            return send(*args, **kwargs)
+        except GoogleRefreshError as exc:
+            raise RefreshError(_refresh_failure(exc)) from exc
+        finally:
+            self._active.reset(token)
+
+
+class _DownloadSession(_RefreshTransport, AuthorizedSession):
+    """Use the configured timeout and CA bundle for download refreshes."""
+
+    def __init__(self, credentials, timeout, bundle, refresh_lock):
+        self._refresh_session = requests.Session()
+        self._refresh_session.mount("https://", HTTPAdapter(max_retries=3))
+        options = {"timeout": timeout}
         if bundle is not None:
             options["verify"] = bundle
         super().__init__(
-            credentials,
+            credentials=credentials,
+            refresh_lock=refresh_lock,
             auth_request=partial(
-                _SharedSessionRequest(refresh_session), **options
+                SessionRequest(self._refresh_session), **options
             ),
             refresh_timeout=timeout,
         )
         if bundle is not None:
             self.verify = bundle
 
+    def request(self, *args, **kwargs):
+        return self._request_with_refresh(super().request, *args, **kwargs)
+
     def close(self):
-        self._closed = True
+        self._refresh_session.close()
         super().close()
+
+
+class _AuthorizedHttp(_RefreshTransport, AuthorizedHttp):
+    """Drive metadata transport."""
 
     def request(self, *args, **kwargs):
-        return self._locked_request(*args, **kwargs)
-
-    def _locked_request(
-        self,
-        method,
-        url,
-        data=None,
-        headers=None,
-        max_allowed_time=None,
-        timeout=_UNSET,
-        **kwargs,
-    ):
-        attempt = kwargs.pop("_credential_refresh_attempt", 0)
-        if timeout is _UNSET:
-            auth_request = self._auth_request
-            request_timeout = self._refresh_timeout
-        else:
-            auth_request = (
-                self._auth_request
-                if timeout is None
-                else partial(self._auth_request, timeout=timeout)
-            )
-            request_timeout = timeout
-        remaining_time = max_allowed_time
-
-        try:
-            while True:
-                request_headers = headers.copy() if headers is not None else {}
-                with (
-                    TimeoutGuard(remaining_time) as guard,
-                    self._refresh_lock,
-                ):
-                    self.credentials.before_request(
-                        auth_request, method, url, request_headers
-                    )
-                    previous_token = self.credentials.token
-                remaining_time = guard.remaining_timeout
-
-                response: requests.Response | None = None
-                try:
-                    with TimeoutGuard(remaining_time) as guard:
-                        response = requests.Session.request(
-                            self,
-                            method,
-                            url,
-                            data=data,
-                            headers=request_headers,
-                            timeout=request_timeout,
-                            **kwargs,
-                        )
-                except requests.exceptions.Timeout:
-                    if response is not None:
-                        response.close()
-                    raise
-                remaining_time = guard.remaining_timeout
-
-                if (
-                    response.status_code not in self._refresh_status_codes
-                    or attempt >= self._max_refresh_attempts
-                ):
-                    return response
-
-                response.close()
-                with (
-                    TimeoutGuard(remaining_time) as guard,
-                    self._refresh_lock,
-                ):
-                    _refresh_if_stale(
-                        self.credentials, auth_request, previous_token
-                    )
-                remaining_time = guard.remaining_timeout
-                attempt += 1
-        except GoogleRefreshError as exc:
-            raise RefreshError(_refresh_failure(exc)) from exc
-
-
-class _AuthorizedHttp(AuthorizedHttp):
-    """AuthorizedHttp that serializes refreshes and raises PyDrive2's RefreshError."""
-
-    def __init__(self, credentials, http=None, *, refresh_lock, **kwargs):
-        super().__init__(credentials, http=http, **kwargs)
-        self._refresh_lock = refresh_lock
-        self._closed = False
-
-    def close(self):
-        self._closed = True
-        super().close()
-
-    def request(
-        self,
-        uri,
-        method="GET",
-        body=None,
-        headers=None,
-        redirections=httplib2.DEFAULT_MAX_REDIRECTS,
-        connection_type=None,
-        **kwargs,
-    ):
-        # google-auth refreshes the token inside a request when it expires
-        # or when Drive answers 401.
-        attempt = kwargs.pop("_credential_refresh_attempt", 0)
-        try:
-            while True:
-                request_headers = headers.copy() if headers is not None else {}
-                with self._refresh_lock:
-                    self.credentials.before_request(
-                        self._request, method, uri, request_headers
-                    )
-                    previous_token = self.credentials.token
-
-                body_stream_position = (
-                    body.tell()
-                    if all(
-                        getattr(body, attr, None)
-                        for attr in ("read", "seek", "tell")
-                    )
-                    else None
-                )
-
-                response, content = self.http.request(
-                    uri,
-                    method,
-                    body=body,
-                    headers=request_headers,
-                    redirections=redirections,
-                    connection_type=connection_type,
-                    **kwargs,
-                )
-
-                if (
-                    response.status not in self._refresh_status_codes
-                    or attempt >= self._max_refresh_attempts
-                ):
-                    return response, content
-
-                with self._refresh_lock:
-                    _refresh_if_stale(
-                        self.credentials, self._request, previous_token
-                    )
-                if body_stream_position is not None:
-                    body.seek(body_stream_position)
-                attempt += 1
-        except GoogleRefreshError as exc:
-            raise RefreshError(_refresh_failure(exc)) from exc
+        return self._request_with_refresh(super().request, *args, **kwargs)
 
 
 _auth_creation_lock = threading.Lock()
@@ -348,20 +250,9 @@ def LoadAuth(decoratee):
             http = getattr(self.auth.thread_local, "http", None)
             if http is None or (
                 isinstance(http, AuthorizedHttp)
-                and (
-                    http.credentials is not self.auth.credentials
-                    or getattr(http, "_closed", False)
-                )
+                and http.credentials is not self.auth.credentials
             ):
-                old_http = http
                 self.auth.thread_local.http = self.auth.Get_Http_Object()
-                if isinstance(old_http, _AuthorizedHttp):
-                    with self.auth._transport_lock:
-                        self.auth._transports.discard(old_http)
-                if isinstance(old_http, AuthorizedHttp) and not getattr(
-                    old_http, "_closed", False
-                ):
-                    old_http.close()
             self.http = self.auth.thread_local.http
 
         return decoratee(self, *args, **kwargs)
@@ -418,14 +309,6 @@ class GoogleAuth(ApiAttributeMixin):
         ApiAttributeMixin.__init__(self)
         self.thread_local = threading.local()
         self._refresh_lock = threading.RLock()
-        self._transport_lock = threading.Lock()
-        self._transports: weakref.WeakSet[
-            _DownloadSession | _AuthorizedHttp
-        ] = weakref.WeakSet()
-        self._refresh_session: requests.Session | None = None
-        self._refresh_session_config: (
-            tuple[float | None, str | None] | None
-        ) = None
         self.client_config = {}
 
         if settings is None and settings_file:
@@ -1052,7 +935,7 @@ class GoogleAuth(ApiAttributeMixin):
             if isinstance(self.http, AuthorizedHttp):
                 self.http = self.http.http
             self.http = _AuthorizedHttp(
-                self.credentials,
+                credentials=self.credentials,
                 http=self.http,
                 refresh_lock=self._refresh_lock,
             )
@@ -1066,86 +949,25 @@ class GoogleAuth(ApiAttributeMixin):
         :return: The http object to be used in each call.
         :rtype: httplib2.Http
         """
-        http = _AuthorizedHttp(
-            self.credentials,
+        return _AuthorizedHttp(
+            credentials=self.credentials,
             http=self._build_http(),
             refresh_lock=self._refresh_lock,
         )
-        with self._transport_lock:
-            self._transports.add(http)
-        return http
 
     def _download_session(self):
         """This thread's requests session, which can stream a download."""
-        credentials = self.credentials
-        timeout = self.http_timeout
-        bundle = _ca_bundle()
-        config = (timeout, bundle)
         session = getattr(self.thread_local, "session", None)
         # As with the thread's HTTP object, a new login gets a new session.
-        if (
-            session is None
-            or (
-                isinstance(session, AuthorizedSession)
-                and session.credentials is not credentials
-            )
-            or (
-                isinstance(session, _DownloadSession)
-                and (session._closed or session._refresh_config != config)
-            )
+        if session is None or (
+            isinstance(session, AuthorizedSession)
+            and session.credentials is not self.credentials
         ):
-            old_session = session
-            old_refresh = None
-            with self._transport_lock:
-                if (
-                    self._refresh_session is None
-                    or self._refresh_session_config != config
-                ):
-                    old_refresh = self._refresh_session
-                    self._refresh_session = _build_refresh_session()
-                    self._refresh_session_config = config
-                session = _DownloadSession(
-                    credentials,
-                    timeout,
-                    bundle,
-                    self._refresh_session,
-                    self._refresh_lock,
-                )
-                if isinstance(old_session, _DownloadSession):
-                    self._transports.discard(old_session)
-                self._transports.add(session)
+            session = _DownloadSession(
+                self.credentials,
+                self.http_timeout,
+                _ca_bundle(),
+                self._refresh_lock,
+            )
             self.thread_local.session = session
-            if old_refresh is not None:
-                with self._refresh_lock:
-                    old_refresh.close()
-            if isinstance(old_session, AuthorizedSession) and not getattr(
-                old_session, "_closed", False
-            ):
-                old_session.close()
         return session
-
-    def close(self):
-        """Close HTTP connections and streaming sessions owned by this auth."""
-        with self._transport_lock:
-            transports = list(self._transports)
-            self._transports.clear()
-            refresh_session = self._refresh_session
-            self._refresh_session = None
-            self._refresh_session_config = None
-
-        for transport in transports:
-            if not transport._closed:
-                transport.close()
-        with self._refresh_lock:
-            if refresh_session is not None:
-                refresh_session.close()
-            http = self.http
-            if http is not None and callable(getattr(http, "close", None)):
-                http.close()
-
-        thread_session = getattr(self.thread_local, "session", None)
-        if isinstance(thread_session, _DownloadSession):
-            del self.thread_local.session
-        thread_http = getattr(self.thread_local, "http", None)
-        if isinstance(thread_http, _AuthorizedHttp):
-            del self.thread_local.http

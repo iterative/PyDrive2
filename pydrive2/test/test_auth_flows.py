@@ -1,13 +1,11 @@
 import copy
 import errno
-import gc
 import json
 import os
 import pickle
 import socket
 import subprocess
 import sys
-import time
 import traceback
 import uuid
 import webbrowser
@@ -18,7 +16,7 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from http.client import HTTPConnection
 from pathlib import Path
-from threading import Barrier, Event, Lock
+from threading import Barrier, Event
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlencode, urlparse
 
@@ -41,7 +39,6 @@ from pydrive2.auth import (
     AuthenticationError,
     GoogleAuth,
     InvalidCredentialsError,
-    LoadAuth,
     RefreshError,
 )
 from pydrive2.drive import GoogleDrive
@@ -2008,11 +2005,6 @@ def test_authenticate_prints_nothing(mocker, capsys):
     assert capsys.readouterr().out == ""
 
 
-def _clear_ca_env(monkeypatch):
-    for name in ("HTTPLIB2_CA_CERTS", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
-        monkeypatch.delenv(name, raising=False)
-
-
 def _make_refresh_credentials(kind, service_info, expiry):
     if kind == "service":
         creds = service_account.Credentials.from_service_account_info(
@@ -2031,554 +2023,105 @@ def _make_refresh_credentials(kind, service_info, expiry):
     )
 
 
-def test_download_session_closes_replaced_session_on_credential_change(mocker):
-    auth = GoogleAuth(settings_file=None)
-    auth.credentials = Credentials("first")
-    first = auth._download_session()
-    shared_refresh = first._auth_request.func.session
-    close_first = mocker.spy(first, "close")
-    close_refresh = mocker.spy(shared_refresh, "close")
-
-    auth.credentials = Credentials("second")
-    second = auth._download_session()
-
-    assert second is not first
-    assert close_first.call_count == 1
-    assert close_refresh.call_count == 0
-    assert second._auth_request.func.session is shared_refresh
-
-    # Garbage-collecting replaced or exited-thread sessions must not close the
-    # shared refresh session owned by GoogleAuth.
-    del first, close_first
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        pool.submit(auth._download_session).result()
-    gc.collect()
-    assert close_refresh.call_count == 0
-    auth.close()
-    assert close_refresh.call_count == 1
-
-
-def test_google_auth_close_closes_sessions_refresh_session_and_http(mocker):
-    auth = GoogleAuth(settings_file=None)
-    auth.credentials = Credentials("token")
-    auth.Authorize()
-    main_session = auth._download_session()
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        worker_session = pool.submit(auth._download_session).result()
-    http_obj = auth.Get_Http_Object()
-    refresh_session = auth._refresh_session
-    assert refresh_session is not None
-
-    close_main = mocker.spy(main_session, "close")
-    close_worker = mocker.spy(worker_session, "close")
-    close_refresh = mocker.spy(refresh_session, "close")
-    close_http_obj = mocker.spy(http_obj, "close")
-    close_auth_http = mocker.spy(auth.http, "close")
-
-    auth.close()
-    auth.close()
-
-    assert close_main.call_count == 1
-    assert close_worker.call_count == 1
-    assert close_refresh.call_count == 1
-    assert close_http_obj.call_count == 1
-    assert close_auth_http.call_count == 2
-    assert auth._refresh_session is None
-
-    reopened = auth._download_session()
-    assert reopened is not main_session
-    assert reopened._auth_request.func.session is not refresh_session
-    auth.close()
-
-
-def test_load_auth_and_worker_transports_recreate_without_double_close(mocker):
-    class _Caller:
-        def __init__(self, auth):
-            self.auth = auth
-            self.http = None
-
-        @LoadAuth
-        def fetch(self):
-            return self.http
-
-    auth = GoogleAuth(settings_file=None)
-    auth.credentials = Credentials("first", expiry=datetime(2099, 1, 1))
-    auth.Authorize()
-    caller = _Caller(auth)
-
-    # Credential change replaces and closes the thread-local HTTP object.
-    first_http = caller.fetch()
-    close_first_http = mocker.spy(first_http, "close")
-    auth.credentials = Credentials("second", expiry=datetime(2099, 1, 1))
-    auth.Authorize()
-    second_http = caller.fetch()
-    assert second_http is not first_http
-    assert close_first_http.call_count == 1
-
-    # On a long-lived worker thread, auth.close() marks cached transports closed
-    # so the worker recreates them without closing the old ones a second time.
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        worker_http = pool.submit(caller.fetch).result()
-        worker_session = pool.submit(auth._download_session).result()
-        close_worker_http = mocker.spy(worker_http, "close")
-        close_worker_session = mocker.spy(worker_session, "close")
-
-        auth.close()
-        assert close_worker_http.call_count == 1
-        assert close_worker_session.call_count == 1
-
-        reopened_http = pool.submit(caller.fetch).result()
-        reopened_session = pool.submit(auth._download_session).result()
-
-    assert reopened_http is not worker_http
-    assert reopened_session is not worker_session
-    assert close_worker_http.call_count == 1
-    assert close_worker_session.call_count == 1
-    auth.close()
-
-
-def test_filesystem_close_closes_only_owned_auth(
-    mocker, service_info, token_endpoint
+@pytest.mark.parametrize("kind", ["user", "service"])
+@pytest.mark.parametrize("trigger", ["expired", "401"])
+@pytest.mark.parametrize("pair", ["metadata", "download", "mixed"])
+def test_concurrent_requests_share_one_refresh(
+    service_info, monkeypatch, kind, trigger, pair
 ):
-    owned_user = GDriveFileSystem(
-        "root",
-        client_id="id",
-        client_secret="secret",
-        client_json=Credentials("token").to_json(),
-        skip_instance_cache=True,
-    )
-    close_owned_user = mocker.spy(owned_user.client.auth, "close")
-    owned_user.close()
-    assert close_owned_user.call_count == 1
+    auth = GoogleAuth(settings_file=None)
+    expiry = datetime(2000 if trigger == "expired" else 2099, 1, 1)
+    auth.credentials = _make_refresh_credentials(kind, service_info, expiry)
+    started = Barrier(2)
+    rejected = Barrier(2)
+    exchanges = []
 
-    owned_service = GDriveFileSystem(
-        "root",
-        use_service_account=True,
-        client_json=json.dumps(service_info),
-        skip_instance_cache=True,
-    )
-    close_owned_service = mocker.spy(owned_service.client.auth, "close")
-    owned_service.close()
-    assert close_owned_service.call_count == 1
+    def respond(url, headers, body):
+        if url == TOKEN_URI:
+            if kind == "user":
+                # A second exchange with the original token would be rejected.
+                data = body.decode() if isinstance(body, bytes) else body
+                submitted = parse_qs(data)["refresh_token"]
+                if exchanges and submitted == ["refresh"]:
+                    return 400, b'{"error":"invalid_grant"}'
+                assert submitted == ["refresh"]
+            exchanges.append(url)
+            return 200, json.dumps(
+                {
+                    "access_token": "fresh",
+                    "refresh_token": "rotated",
+                    "expires_in": 3600,
+                }
+            ).encode()
+        if headers["authorization"] == "Bearer old":
+            assert trigger == "401"
+            # Both requests must reach Drive before either gets its 401.
+            rejected.wait(timeout=5)
+            return 401, b"unauthorized"
+        assert headers["authorization"] == "Bearer fresh"
+        return 200, b"ok"
 
-    external_auth = GoogleAuth(settings_file=None)
-    external_auth.credentials = Credentials("token")
-    close_external = mocker.spy(external_auth, "close")
-    borrowed = GDriveFileSystem(
-        "root", google_auth=external_auth, skip_instance_cache=True
-    )
-    borrowed.close()
-    assert close_external.call_count == 0
-    external_auth.close()
+    def metadata(self, uri, method="GET", body=None, headers=None, **kwargs):
+        status, content = respond(uri, headers, body)
+        return httplib2.Response({"status": str(status)}), content
 
+    def download(self, request, **kwargs):
+        response = requests.Response()
+        response.status_code, response._content = respond(
+            request.url, request.headers, request.body
+        )
+        return response
 
-def test_download_sessions_share_refresh_session_and_rebuild_on_config_change(
-    monkeypatch, mocker, tmp_path
-):
-    _clear_ca_env(monkeypatch)
-    auth = GoogleAuth(settings_file=None, http_timeout=30)
-    auth.credentials = Credentials("token")
-    barrier = Barrier(3)
+    monkeypatch.setattr(httplib2.Http, "request", metadata)
+    monkeypatch.setattr(requests.Session, "send", download)
 
-    def get_session():
+    def run(transport):
+        url = "https://example.test/file"
+        if transport == "metadata":
+            http = auth.Get_Http_Object()
+            started.wait(timeout=5)
+            data = http.request(url)[1]
+            assert http.credentials is auth.credentials
+            return data
         session = auth._download_session()
-        barrier.wait(timeout=5)
-        return session
+        started.wait(timeout=5)
+        data = session.get(url).content
+        assert session.credentials is auth.credentials
+        return data
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        sessions = list(pool.map(lambda _: get_session(), range(3)))
-
-    assert len({id(s) for s in sessions}) == 3
-    refresh_sessions = {s._auth_request.func.session for s in sessions}
-    assert len(refresh_sessions) == 1
-    first_refresh = next(iter(refresh_sessions))
-    close_first_refresh = mocker.spy(first_refresh, "close")
-
-    # Changing http_timeout rebuilds and closes the old shared refresh session.
-    auth.http_timeout = 12
-    after_timeout = auth._download_session()
-    second_refresh = after_timeout._auth_request.func.session
-    assert second_refresh is not first_refresh
-    assert close_first_refresh.call_count == 1
-    assert second_refresh.get_adapter("https://").max_retries.total == 3
-
-    # Changing CA bundle also rebuilds and closes the previous refresh session.
-    close_second_refresh = mocker.spy(second_refresh, "close")
-    bundle = tmp_path / "ca.pem"
-    bundle.write_text("dummy")
-    monkeypatch.setenv("REQUESTS_CA_BUNDLE", str(bundle))
-    after_bundle = auth._download_session()
-    third_refresh = after_bundle._auth_request.func.session
-    assert third_refresh is not second_refresh
-    assert close_second_refresh.call_count == 1
-    assert after_bundle.verify == str(bundle)
-    assert after_bundle._auth_request.keywords["verify"] == str(bundle)
-    auth.close()
+    transports = ("metadata", "download") if pair == "mixed" else (pair, pair)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(run, transports)) == [b"ok", b"ok"]
+    assert len(exchanges) == 1
+    if kind == "user":
+        assert auth.credentials.refresh_token == "rotated"
 
 
-class _MockRefreshAdapter(requests.adapters.BaseAdapter):
-    def __init__(self, handler):
-        super().__init__()
-        self.handler = handler
+def test_download_retry_keeps_total_deadline(monkeypatch):
+    auth = GoogleAuth(settings_file=None)
+    auth.credentials = Credentials("old")
+    session = auth._download_session()
+    now = 0
+    sent = []
 
     def send(self, request, **kwargs):
-        status, body = self.handler(request)
-        resp = requests.Response()
-        resp.status_code = status
-        resp._content = body
-        resp.url = request.url
-        resp.request = request
-        return resp
+        nonlocal now
+        now += 3
+        sent.append(request.headers["authorization"])
+        response = requests.Response()
+        response.status_code = 401 if len(sent) == 1 else 200
+        return response
 
-    def close(self):
-        pass
+    def refresh(request):
+        auth.credentials.token = "fresh"
 
-
-@pytest.mark.parametrize("transport", ["download_session", "authorized_http"])
-@pytest.mark.parametrize("trigger", ["expired", "401"])
-@pytest.mark.parametrize("kind", ["user", "service"])
-def test_concurrent_transport_refresh_is_serialized_under_refresh_lock(
-    service_info, monkeypatch, transport, trigger, kind
-):
-    _clear_ca_env(monkeypatch)
-    auth = GoogleAuth(settings_file=None)
-    expiry = (
-        datetime(2000, 1, 1) if trigger == "expired" else datetime(2099, 1, 1)
-    )
-    auth.credentials = _make_refresh_credentials(kind, service_info, expiry)
-
-    workers = 4
-    start_barrier = Barrier(workers)
-    unauthorized_barrier = Barrier(workers)
-    state_lock = Lock()
-    state = {"in_flight": 0}
-    in_flight_peaks = []
-
-    def exchange_token():
-        with state_lock:
-            state["in_flight"] += 1
-            in_flight_peaks.append(state["in_flight"])
-        time.sleep(0.05)
-        with state_lock:
-            state["in_flight"] -= 1
-        return 200, json.dumps(
-            {"access_token": "fresh", "expires_in": 3600}
-        ).encode()
-
-    def handle_resource(auth_header):
-        if auth_header == "Bearer old":
-            unauthorized_barrier.wait(timeout=5)
-            return 401, b"unauthorized"
-        assert auth_header == "Bearer fresh"
-        return 200, b"ok"
-
-    if transport == "download_session":
-        auth._download_session()._auth_request.func.session.mount(
-            "https://", _MockRefreshAdapter(lambda _req: exchange_token())
-        )
-        download_adapter = _MockRefreshAdapter(
-            lambda req: handle_resource(req.headers.get("authorization"))
-        )
-
-        def run(_):
-            session = auth._download_session()
-            session.mount("https://", download_adapter)
-            start_barrier.wait(timeout=5)
-            resp = session.get("https://example.test/file")
-            return resp.status_code, resp.content
-    else:
-
-        def fake_http_request(self, uri, method="GET", headers=None, **kwargs):
-            if uri == TOKEN_URI:
-                status, payload = exchange_token()
-                return httplib2.Response({"status": str(status)}), payload
-            status, payload = handle_resource(
-                (headers or {}).get("authorization")
-            )
-            return httplib2.Response({"status": str(status)}), payload
-
-        monkeypatch.setattr(httplib2.Http, "request", fake_http_request)
-
-        def run(_):
-            http = auth.Get_Http_Object()
-            start_barrier.wait(timeout=5)
-            resp, content = http.request("https://example.test/drive")
-            return resp.status, content
-
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        results = list(pool.map(run, range(workers)))
-
-    assert results == [(200, b"ok")] * workers
-    assert max(in_flight_peaks) == 1
-    assert len(in_flight_peaks) == 1
-    auth.close()
-
-
-@pytest.mark.parametrize(
-    (
-        "before_costs",
-        "download_costs",
-        "refresh_cost",
-        "max_allowed_time",
-        "expected_requests",
-        "expected_refreshes",
-        "expected_closed",
-        "should_timeout",
-    ),
-    [
-        pytest.param(
-            [5.0],
-            [],
-            0.0,
-            5.0,
-            0,
-            0,
-            [],
-            True,
-            id="expires-during-before-request",
-        ),
-        pytest.param(
-            [2.0],
-            [3.0],
-            0.0,
-            5.0,
-            1,
-            0,
-            [401],
-            True,
-            id="expires-during-initial-request",
-        ),
-        pytest.param(
-            [1.0],
-            [2.0],
-            2.0,
-            5.0,
-            1,
-            1,
-            [401],
-            True,
-            id="expires-during-401-refresh",
-        ),
-        pytest.param(
-            [1.0, 0.5],
-            [1.5, 1.0],
-            1.0,
-            5.0,
-            2,
-            1,
-            [401, 200],
-            True,
-            id="expires-during-retry-after-401",
-        ),
-        pytest.param(
-            [1.0, 0.5],
-            [1.5, 1.0],
-            1.0,
-            5.5,
-            2,
-            1,
-            [401],
-            False,
-            id="succeeds-within-budget-across-401-retry",
-        ),
-    ],
-)
-def test_download_session_enforces_max_allowed_time_across_steps(
-    monkeypatch,
-    before_costs,
-    download_costs,
-    refresh_cost,
-    max_allowed_time,
-    expected_requests,
-    expected_refreshes,
-    expected_closed,
-    should_timeout,
-):
-    _clear_ca_env(monkeypatch)
-    now = [1000.0]
     monkeypatch.setattr(
         "google.auth.transport.requests.time",
-        SimpleNamespace(time=lambda: now[0]),
+        SimpleNamespace(time=lambda: now),
     )
-
-    auth = GoogleAuth(settings_file=None)
-    creds = Credentials(
-        "old",
-        refresh_token="refresh",
-        client_id="id",
-        client_secret="secret",
-        token_uri=TOKEN_URI,
-        expiry=datetime(2099, 1, 1),
-    )
-    orig_before_request = creds.before_request
-    remaining_before = list(before_costs)
-
-    def timed_before_request(request, method, url, headers):
-        now[0] += remaining_before.pop(0)
-        return orig_before_request(request, method, url, headers)
-
-    monkeypatch.setattr(creds, "before_request", timed_before_request)
-    auth.credentials = creds
-
-    refresh_calls = []
-    download_calls = []
-    closed_statuses = []
-    remaining_downloads = list(download_costs)
-
-    def handle_token(request):
-        refresh_calls.append(request.url)
-        now[0] += refresh_cost
-        payload = json.dumps(
-            {"access_token": "fresh", "expires_in": 3600}
-        ).encode()
-        return 200, payload
-
-    def handle_download(request):
-        download_calls.append(request.headers.get("authorization"))
-        now[0] += remaining_downloads.pop(0)
-        if request.headers.get("authorization") == "Bearer old":
-            return 401, b"unauthorized"
-        return 200, b"ok"
-
-    class _TrackingResponseAdapter(_MockRefreshAdapter):
-        def send(self, request, **kwargs):
-            resp = super().send(request, **kwargs)
-            orig_close = resp.close
-
-            def tracked_close():
-                closed_statuses.append(resp.status_code)
-                orig_close()
-
-            resp.close = tracked_close
-            return resp
-
-    session = auth._download_session()
-    session._auth_request.func.session.mount(
-        "https://", _MockRefreshAdapter(handle_token)
-    )
-    session.mount("https://", _TrackingResponseAdapter(handle_download))
-
-    if should_timeout:
-        with pytest.raises(requests.exceptions.Timeout):
-            session.get(
-                "https://example.test/file", max_allowed_time=max_allowed_time
-            )
-    else:
-        resp = session.get(
-            "https://example.test/file", max_allowed_time=max_allowed_time
-        )
-        assert resp.status_code == 200
-        assert resp.content == b"ok"
-
-    assert len(download_calls) == expected_requests
-    assert len(refresh_calls) == expected_refreshes
-    assert closed_statuses == expected_closed
-    auth.close()
-
-
-def test_concurrent_mixed_transport_401_refreshes_once_with_token_rotation(
-    monkeypatch,
-):
-    _clear_ca_env(monkeypatch)
-    auth = GoogleAuth(settings_file=None)
-    auth.credentials = Credentials(
-        "old",
-        refresh_token="refresh-1",
-        client_id="id",
-        client_secret="secret",
-        token_uri=TOKEN_URI,
-        expiry=datetime(2099, 1, 1),
-    )
-
-    start_barrier = Barrier(2)
-    unauthorized_barrier = Barrier(2)
-    state_lock = Lock()
-    state = {"refresh_token": "refresh-1", "in_flight": 0}
-    in_flight_peaks = []
-    refresh_exchanges = []
-
-    def exchange_token(body):
-        raw = body.decode("utf-8") if isinstance(body, bytes) else (body or "")
-        submitted = parse_qs(raw).get("refresh_token", [None])[0]
-        with state_lock:
-            state["in_flight"] += 1
-            in_flight_peaks.append(state["in_flight"])
-            refresh_exchanges.append(submitted)
-            valid = submitted == state["refresh_token"]
-            if valid:
-                state["refresh_token"] = "refresh-2"
-        time.sleep(0.05)
-        with state_lock:
-            state["in_flight"] -= 1
-        if not valid:
-            return 400, json.dumps({"error": "invalid_grant"}).encode()
-        payload = json.dumps(
-            {
-                "access_token": "fresh",
-                "refresh_token": "refresh-2",
-                "expires_in": 3600,
-            }
-        ).encode()
-        return 200, payload
-
-    def handle_token_request(request):
-        return exchange_token(request.body)
-
-    def handle_download(request):
-        auth_header = request.headers.get("authorization")
-        if auth_header == "Bearer old":
-            unauthorized_barrier.wait(timeout=5)
-            return 401, b"unauthorized"
-        assert auth_header == "Bearer fresh"
-        return 200, b"payload"
-
-    def fake_http_request(
-        self, uri, method="GET", body=None, headers=None, **kwargs
-    ):
-        if uri == TOKEN_URI:
-            status, payload = exchange_token(body)
-            return httplib2.Response({"status": str(status)}), payload
-        lowered = {k.lower(): v for k, v in (headers or {}).items()}
-        auth_header = lowered.get("authorization")
-        if auth_header == "Bearer old":
-            unauthorized_barrier.wait(timeout=5)
-            return httplib2.Response({"status": "401"}), b"unauthorized"
-        assert auth_header == "Bearer fresh"
-        return httplib2.Response({"status": "200"}), b'{"id": "meta"}'
-
-    monkeypatch.setattr(httplib2.Http, "request", fake_http_request)
-    auth._download_session()._auth_request.func.session.mount(
-        "https://", _MockRefreshAdapter(handle_token_request)
-    )
-    download_adapter = _MockRefreshAdapter(handle_download)
-
-    def run_metadata():
-        http = auth.Get_Http_Object()
-        start_barrier.wait(timeout=5)
-        resp, content = http.request(
-            "https://example.test/drive/v3/files/meta"
-        )
-        return resp.status, content
-
-    def run_download():
-        session = auth._download_session()
-        session.mount("https://", download_adapter)
-        start_barrier.wait(timeout=5)
-        resp = session.get(
-            "https://example.test/drive/v3/files/meta?alt=media"
-        )
-        return resp.status_code, resp.content
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        metadata_future = pool.submit(run_metadata)
-        download_future = pool.submit(run_download)
-        metadata_result = metadata_future.result()
-        download_result = download_future.result()
-
-    assert metadata_result == (200, b'{"id": "meta"}')
-    assert download_result == (200, b"payload")
-    assert refresh_exchanges == ["refresh-1"]
-    assert max(in_flight_peaks) == 1
-    assert auth.credentials.token == "fresh"
-    assert auth.credentials.refresh_token == "refresh-2"
-    auth.close()
+    monkeypatch.setattr(requests.Session, "send", send)
+    monkeypatch.setattr(auth.credentials, "refresh", refresh)
+    with pytest.raises(requests.exceptions.Timeout):
+        session.get("https://example.test/file", max_allowed_time=5)
+    assert sent == ["Bearer old", "Bearer fresh"]
+    assert session.credentials is auth.credentials

@@ -1183,7 +1183,6 @@ class GDriveFileSystem(AbstractFileSystem):
         self._alias_ids: dict[str, str] = {}
         self._forget_new_ids()
 
-        self._owns_auth = not google_auth
         if not google_auth:
             if use_service_account:
                 if not (client_json or client_json_file_path):
@@ -1218,11 +1217,6 @@ class GDriveFileSystem(AbstractFileSystem):
         self.client = GoogleDrive(google_auth)
         self._trash_only = trash_only
         self._acknowledge_abuse = acknowledge_abuse
-
-    def close(self):
-        """Close HTTP transports owned by this filesystem."""
-        if self._owns_auth:
-            self.client.auth.close()
 
     @classmethod
     def _get_kwargs_from_urls(cls, path):
