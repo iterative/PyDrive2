@@ -16,7 +16,7 @@ import time
 from contextlib import closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from functools import partial, wraps
+from functools import wraps
 from glob import has_magic
 from http.client import HTTPException, IncompleteRead
 from itertools import count, islice, pairwise
@@ -944,11 +944,14 @@ def _gdrive_retry(
 class _UploadSession:
     """The Google client checks Drive's offset when retrying the same request."""
 
-    def __init__(self, request, recover):
-        self.initial = request
-        self.request = copy.copy(request) if request.resumable else request
+    def __init__(self, recover=None):
         self.recover = recover
         self.restarts = 0
+
+    def __call__(self, execute, request):
+        self.initial = request
+        self.request = copy.copy(request) if request.resumable else request
+        return _gdrive_retry(lambda: execute(self.request), upload=self)()
 
     def expired(self, exc):
         return (
@@ -972,14 +975,6 @@ class _UploadSession:
             return restart
         # A rate limit rejected the request before creating the file.
         return not isinstance(exc, ApiRequestError) or exc.error["code"] >= 500
-
-
-def _upload_with_retries(execute, request, *, recover=None):
-    upload = _UploadSession(request, recover)
-    return _gdrive_retry(
-        lambda: execute(upload.request),
-        upload=upload,
-    )()
 
 
 def _destination_mode(path):
@@ -2377,7 +2372,7 @@ class GDriveFileSystem(AbstractFileSystem):
         item = self.client.CreateFile(metadata)
         item.content = stream
         try:
-            item._Upload(None, None, retry=_upload_with_retries)
+            item._Upload(None, None, retry=_UploadSession())
         except ApiRequestError as exc:
             if exc.error.get("code") == 403 and (
                 exc.GetField("reason")
@@ -2418,10 +2413,11 @@ class GDriveFileSystem(AbstractFileSystem):
     def _gdrive_upload_fobj(self, name, parent_id, stream):
         item = self.client.CreateFile({"name": name, "parents": [parent_id]})
         item.content = stream
-        recover = partial(self._find_uploaded_file, name, parent_id, stream)
-        item._Upload(
-            None, None, retry=partial(_upload_with_retries, recover=recover)
-        )
+
+        def recover():
+            return self._find_uploaded_file(name, parent_id, stream)
+
+        item._Upload(None, None, retry=_UploadSession(recover))
         return item
 
     def _find_uploaded_file(self, name, parent_id, stream):
