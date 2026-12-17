@@ -304,19 +304,23 @@ immediately on the same Drive ID, up to twice. If all three attempts
 return that conflict, the caller receives the third error. Moving a file
 to the trash returns the first conflict.
 
-A write may have reached Drive before the connection failed, so the
-filesystem makes it safe to send again:
+A new upload lets Drive assign the file ID. If a small upload times out,
+loses its connection, or gets a server error, Drive may have already saved
+the file. Before trying again, the filesystem looks in the same folder
+for a file with the exact name, size and MD5 checksum. A match counts as
+success. A pre-existing file with identical content can also match. If no
+match is visible, the filesystem creates a file again, which can leave a
+duplicate. A rate limit alone needs no lookup.
 
-- A new folder, an upload or a copy is sent with a file ID that Drive
-  generated beforehand. Drive refuses a second file with that ID, and the
-  filesystem then uses the one the first attempt made.
-- A move, a rename or a move to the trash has the same result when Drive
-  receives it twice.
-- A removal that finds the file already gone on a repeat is done.
+During a resumable upload the filesystem continues from the offset Drive
+confirms. If the session expires, it checks for a completed new file in
+the same way before restarting. An upload can restart up to three times.
+Replacements always retry against the known file ID while it exists.
 
-Drive creates a Google Docs file only with an ID of its own. A copy of one
-is not repeated after a connection failure or a server error, because Drive
-may have made the copy.
+Repeating a folder creation or a server-side copy after a lost response can
+leave duplicates. A move, a rename or a move to the trash has the same
+result when Drive receives it twice. A removal that finds the file already
+gone on a repeat is done.
 
 The HTTP library can itself send a request again when a connection closes
 before any answer arrives. A permanent removal that worked can then end in

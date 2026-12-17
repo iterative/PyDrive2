@@ -5,14 +5,12 @@ import io
 import ipaddress
 import json
 import logging
-import multiprocessing
 import os
 import posixpath
 import re
 import shutil
 import ssl
 import stat
-import sys
 import tempfile
 import time
 import tracemalloc
@@ -3960,7 +3958,6 @@ def test_copy_creates_missing_directories_and_copies_on_drive(mock_drive):
     assert json.loads(nested_folder[2])["parents"] == ["new"]
     assert urlsplit(copy[0]).path == "/drive/v3/files/source/copy"
     assert json.loads(copy[2]) == {
-        "id": "new-3",
         "name": "copy",
         "parents": ["nested"],
     }
@@ -4252,7 +4249,7 @@ def test_upload_checks_for_completion_after_losing_the_final_response(
 
 
 @pytest.mark.parametrize("code", [404, 410])
-def test_expired_upload_restarts_only_with_the_same_file_id(
+def test_expired_upload_checks_destination_before_restarting(
     mock_drive, mocker, upload_stream, code
 ):
     mocker.patch("time.sleep")
@@ -4261,14 +4258,27 @@ def test_expired_upload_restarts_only_with_the_same_file_id(
         SESSION,
         ACK,
         error_response(code, "gone"),
+        listing(),
         fresh,
         ACK,
         UPLOADED,
     )
     filesystem(drive).upload_fobj(upload_stream, "root/large")
-    assert [
-        json.loads(body)["id"] for _, m, body, _ in requests if m == "POST"
-    ] == ["new-1", "new-1"]
+    assert [m for _, m, *_ in requests] == [
+        "POST",
+        "PUT",
+        "PUT",
+        "GET",
+        "POST",
+        "PUT",
+        "PUT",
+    ]
+    assert "name='large'" in query(requests[3])["q"][0]
+    assert all(
+        "id" not in json.loads(body)
+        for _, m, body, _ in requests
+        if m == "POST"
+    )
     assert [path for m, path in sent(requests) if m == "PUT"] == [
         "session",
         "session",
@@ -4291,6 +4301,8 @@ def test_expired_upload_stops_after_three_restarts(
                     ({"status": "308", "range": f"bytes=0-{n * PART - 1}"}, "")
                 )
         responses.append(error_response(410, "gone"))
+        if attempt < 3:
+            responses.append(listing())
     drive, requests = mock_drive(*responses)
     stream = io.BytesIO(bytes(5 * PART)) if advance else upload_stream
     with pytest.raises(ApiRequestError) as caught:
@@ -4315,6 +4327,7 @@ def test_upload_only_resets_retries_after_new_progress(
         failure,
         ACK,
         error_response(410, "gone"),
+        listing(),
         SESSION,
         ACK,
         failure,
@@ -4343,37 +4356,117 @@ def test_upload_exhausting_chunk_retries_does_not_restart(
     assert sleep.call_count == 15
 
 
-def test_upload_without_a_generated_id_can_resume_but_cannot_restart(
-    mock_drive, mocker, upload_stream
-):
-    mocker.patch("time.sleep")
-    drive, requests = mock_drive(
-        error_response(403, "generatedIdNotSupported"),
-        SESSION,
-        ACK,
-        error_response(503, "backendError"),
-        error_response(404, "notFound"),
-    )
-    with pytest.raises(ApiRequestError) as caught:
-        filesystem(drive).upload_fobj(upload_stream, "root/large")
-    assert caught.value.error["code"] == 404
-    assert [r[1] for r in requests] == ["POST", "POST", "PUT", "PUT", "PUT"]
-    assert requests[-1][3]["Content-Range"] == f"bytes */{PART + 4}"
+def uploaded_file(name, data):
+    return {
+        "id": "done",
+        "name": name,
+        "parents": ["root"],
+        "mimeType": "application/octet-stream",
+        "size": str(len(data)),
+        "md5Checksum": hashlib.md5(data, usedforsecurity=False).hexdigest(),
+    }
 
 
 def test_expired_upload_recovers_a_completed_create(
     mock_drive, mocker, upload_stream
 ):
     mocker.patch("time.sleep")
+    completed = uploaded_file("large", upload_stream.getvalue())
     drive, requests = mock_drive(
         SESSION,
         ACK,
-        error_response(410, "gone"),
-        error_response(409, "fileIdInUse"),
-        UPLOADED,
+        error_response(503, "backendError"),
+        error_response(404, "notFound"),
+        listing(completed),
     )
-    filesystem(drive).upload_fobj(upload_stream, "root/large")
-    assert sent(requests)[-1] == ("GET", "new-1")
+    item = filesystem(drive).upload_fobj(upload_stream, "root/large")
+    assert item.uploaded and item["id"] == "done"
+    assert [r[1] for r in requests] == ["POST", "PUT", "PUT", "PUT", "GET"]
+    assert requests[-2][3]["Content-Range"] == f"bytes */{PART + 4}"
+
+
+def test_upload_retries_create_if_only_unrelated_items_exist(
+    mock_drive, mocker
+):
+    mocker.patch("time.sleep")
+    completed = uploaded_file("note", b"data")
+    attempts, fail = fail_requests({1}, ConnectionResetError())
+    drive, _ = mock_drive(
+        listing(
+            dict(completed, name="NOTE", id="case"),
+            dict(completed, id="shortcut", mimeType=SHORTCUT_MIME_TYPE),
+            dict(completed, id="other", size="5"),
+            dict(uploaded_file("note", b"old!"), id="old"),
+        ),
+        response(completed),
+        on_request=fail,
+    )
+    fs = filesystem(drive)
+    fs.pipe_file("root/note", b"data")
+    assert sent(attempts) == [
+        ("POST", "files"),
+        ("GET", "files"),
+        ("POST", "files"),
+    ]
+
+
+def test_upload_accepts_a_match_on_a_later_page_without_resending(
+    mock_drive, mocker
+):
+    mocker.patch("time.sleep")
+    completed = uploaded_file("note", b"data")
+    attempts, fail = fail_requests({1}, TimeoutError())
+    drive, _ = mock_drive(
+        response({"files": [folder("note", "D")], "nextPageToken": "next"}),
+        listing(completed),
+        response(uploaded_file("note", b"new")),
+        on_request=fail,
+    )
+    fs = filesystem(drive)
+    item = fs.upload_fobj(io.BytesIO(b"data"), "root/note")
+    assert item.uploaded and item["id"] == "done"
+    fs.pipe_file("root/note", b"new")
+    assert sent(attempts) == [
+        ("POST", "files"),
+        ("GET", "files"),
+        ("GET", "files"),
+        ("PATCH", "done"),
+    ]
+    assert query(attempts[1])["q"] == [
+        "('root' in parents) and trashed=false and name='note'"
+    ]
+
+
+@pytest.mark.parametrize("code", [403, 429, 503])
+def test_new_upload_only_looks_up_after_an_ambiguous_failure(
+    mock_drive, mocker, code
+):
+    mocker.patch("time.sleep")
+    drive, requests = mock_drive(
+        error_response(
+            code, "backendError" if code == 503 else "rateLimitExceeded"
+        ),
+        *([listing()] if code == 503 else []),
+        response({"id": "file"}),
+    )
+    filesystem(drive).pipe_file("root/note", b"data")
+    assert [r[1] for r in requests] == (
+        ["POST", "GET", "POST"] if code == 503 else ["POST", "POST"]
+    )
+    assert requests[0][:3] == requests[-1][:3]
+
+
+def test_failed_upload_lookup_cannot_trigger_a_blind_create(
+    mock_drive, mocker
+):
+    mocker.patch("time.sleep")
+    drive, requests = mock_drive(
+        error_response(503, "backendError"),
+        response({"files": [], "incompleteSearch": True}),
+    )
+    with pytest.raises(OSError, match="Incomplete Drive listing"):
+        filesystem(drive).pipe_file("root/note", b"data")
+    assert [r[1] for r in requests] == ["POST", "GET"]
 
 
 def test_repeated_session_404_does_not_create_a_duplicate(
@@ -5289,7 +5382,7 @@ def test_recursive_put_uploads_files_and_creates_empty_folders(
     filesystem(drive).put(str(tmp_path / "source"), "root/up", recursive=True)
     up, upload, empty = (r for r in requests if r[1] == "POST")
     assert json.loads(up[2])["name"] == "up"
-    assert b'{"name": "a.txt", "parents": ["U"], "id": "new-2"}' in upload[2]
+    assert b'{"name": "a.txt", "parents": ["U"]}' in upload[2]
     assert b"data" in upload[2]
     assert json.loads(empty[2])["parents"] == ["U"]
 
@@ -5308,7 +5401,6 @@ def test_recursive_copy_puts_the_contents_of_a_folder_into_the_root(
     copy = requests[-1]
     assert urlsplit(copy[0]).path == "/drive/v3/files/A/copy"
     assert json.loads(copy[2]) == {
-        "id": "new-1",
         "name": "a.txt",
         "parents": ["root"],
     }
@@ -5496,13 +5588,11 @@ def test_makedirs_creates_empty_drive_folders(mock_drive):
     assert len(requests) == cold_requests
     assert [json.loads(req[2]) for req in requests if req[1] == "POST"] == [
         {
-            "id": "new-1",
             "name": "parent",
             "parents": ["shared"],
             "mimeType": FOLDER_MIME_TYPE,
         },
         {
-            "id": "new-2",
             "name": "leaf",
             "parents": ["A"],
             "mimeType": FOLDER_MIME_TYPE,
@@ -6704,41 +6794,25 @@ def test_mv_that_keeps_getting_a_server_error_sends_its_change_sixteen_times(
     ] * 16
 
 
-def test_copy_without_an_id_of_ours_is_not_repeated_after_a_server_error(
-    mock_drive, mocker
+@pytest.mark.parametrize("operation", ["mkdir", "cp_file"])
+def test_folder_and_copy_retry_the_create_directly(
+    mock_drive, mocker, operation
 ):
     mocker.patch("time.sleep")
-    drive, requests = mock_drive(
-        listing(NOTE),
-        error_response(403, "generatedIdNotSupported"),
-        error_response(503, "backendError"),
+    attempts, fail = fail_requests({2}, ConnectionResetError())
+    drive, _ = mock_drive(
+        listing() if operation == "mkdir" else listing(NOTE),
+        response({"id": "made"}),
+        on_request=fail,
     )
-    with pytest.raises(ApiRequestError):
-        filesystem(drive).cp_file("root/note", "root/copy")
-    copies = [json.loads(request[2]) for request in requests[1:]]
-    assert copies == [
-        {"id": "new-1", "name": "copy", "parents": ["root"]},
-        {"name": "copy", "parents": ["root"]},
-    ]
-
-
-def test_copy_without_an_id_of_ours_is_repeated_after_a_rate_limit(
-    mock_drive, mocker
-):
-    mocker.patch("time.sleep")
-    drive, requests = mock_drive(
-        listing(NOTE),
-        error_response(403, "generatedIdNotSupported"),
-        error_response(429, "rateLimitExceeded"),
-        response({"id": "copy"}),
-    )
-    filesystem(drive).cp_file("root/note", "root/copy")
-    copies = [json.loads(request[2]) for request in requests[1:]]
-    assert copies == [
-        {"id": "new-1", "name": "copy", "parents": ["root"]},
-        {"name": "copy", "parents": ["root"]},
-        {"name": "copy", "parents": ["root"]},
-    ]
+    fs = filesystem(drive)
+    if operation == "mkdir":
+        fs.mkdir("root/dir")
+    else:
+        fs.cp_file("root/note", "root/copy")
+    assert [r[1] for r in attempts] == ["GET", "POST", "POST"]
+    assert attempts[1][:3] == attempts[2][:3]
+    assert "id" not in json.loads(attempts[1][2])
 
 
 def test_upload_is_not_tried_again_when_the_callback_fails(mock_drive, mocker):
@@ -6774,42 +6848,13 @@ def test_rmdir_whose_emptiness_check_keeps_timing_out_reads_it_four_times(
     assert [request[1] for request in attempts] == ["GET"] * 5
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="forks the test process")
-def test_mkdir_in_a_forked_child_does_not_send_an_id_the_parent_holds(
-    mock_drive, request
-):
-    drive, requests = mock_drive(*[listing(), response({"id": "made"})] * 2)
+def test_new_uploads_send_only_the_file_creates(mock_drive):
+    drive, requests = mock_drive(response({"id": "A"}), response({"id": "B"}))
     fs = filesystem(drive)
-    fs.mkdir("root/first")
-    fork = multiprocessing.get_context("fork")
-    sent_by_child = fork.SimpleQueue()
-
-    def make_a_folder():
-        fs.mkdir("root/second")
-        sent_by_child.put(json.loads(requests[-1][2])["id"])
-
-    child = fork.Process(target=make_a_folder)
-    child.start()
-    request.addfinalizer(child.kill)
-    child.join(timeout=60)
-    assert child.exitcode == 0
-    fs.mkdir("root/second")
-    assert sent_by_child.get() != json.loads(requests[-1][2])["id"]
-
-
-def test_one_request_for_ids_covers_many_new_folders(mock_drive):
-    asked = []
-    drive, _ = mock_drive(
-        *[listing(), response({"id": "made"})] * 3,
-        on_request=lambda request: asked.append(
-            urlsplit(request[0]).path.endswith("/generateIds")
-        ),
-    )
-    fs = filesystem(drive)
-    fs.mkdir("root/a")
-    fs.mkdir("root/b")
-    fs.mkdir("root/c")
-    assert asked.count(True) == 1
+    fs.pipe_file("root/a", b"one")
+    fs.pipe_file("root/b", b"two")
+    assert sent(requests) == [("POST", "files"), ("POST", "files")]
+    assert all(b'"id"' not in r[2] for r in requests)
 
 
 GOOGLE_DOC = {

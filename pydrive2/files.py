@@ -908,9 +908,7 @@ class GoogleDriveFile(ApiResource):
         self._Upload(param, media_mime_type)
 
     @LoadAuth
-    def _Upload(self, param, media_mime_type, new_id=None, *, retry=None):
-        # new_id is an ID from files.generateIds, for a create. Drive answers
-        # 409 to a second create with it, so the request is safe to repeat.
+    def _Upload(self, param, media_mime_type, *, retry=None):
         params = dict(param or {}, supportsAllDrives=True)
         params["fields"] = params.get("fields") or DEFAULT_FILE_FIELDS
         body = self.GetChanges()
@@ -941,11 +939,9 @@ class GoogleDriveFile(ApiResource):
             request = files.update(fileId=file_id, body=body, **params)
         else:
             params["fields"] = _ensure_field(params["fields"], "id")
-            if new_id is not None:
-                body["id"] = new_id
             request = files.create(body=body, **params)
-        if retry is not None and request.resumable is not None:
-            metadata = retry(self._Execute, request, file_id or new_id)
+        if retry is not None:
+            metadata = retry(self._Execute, request)
         else:
             metadata = self._Execute(request)
         if (
@@ -1015,6 +1011,7 @@ class GoogleDriveFile(ApiResource):
         )
         self._Execute(self.auth.service.files().delete(**params))
 
+    @LoadAuth
     def Copy(self, target_folder=None, new_name=None, param=None):
         """Creates a copy of this file. Folders cannot be copied.
 
@@ -1028,11 +1025,6 @@ class GoogleDriveFile(ApiResource):
         :return: the copied file
         :rtype: GoogleDriveFile
         """
-        return self._Copy(target_folder, new_name, param)
-
-    @LoadAuth
-    def _Copy(self, target_folder, new_name, param, new_id=None):
-        # new_id is an ID from files.generateIds, as in _Upload.
         params = dict(param or {}, supportsAllDrives=True)
         params["fields"] = _ensure_field(
             params.get("fields") or DEFAULT_FILE_FIELDS, "id"
@@ -1042,8 +1034,6 @@ class GoogleDriveFile(ApiResource):
             body["parents"] = [target_folder["id"]]
         if new_name is not None:
             body["name"] = new_name
-        if new_id is not None:
-            body["id"] = new_id
         request = self.auth.service.files().copy(
             fileId=self._FileId(), body=body, **params
         )
