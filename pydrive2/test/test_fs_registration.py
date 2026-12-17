@@ -183,7 +183,6 @@ def test_copy_to_implicit_root(mock_drive):
     fs.cp_file("root/source", "gdrive:///copy")
     _, copy = requests
     assert json.loads(copy[2]) == {
-        "id": "new-1",
         "name": "copy",
         "parents": ["root"],
     }
