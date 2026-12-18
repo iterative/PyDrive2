@@ -1811,10 +1811,16 @@ def test_local_service_key_is_relative_to_test_directory(
     )
 
 
-def test_settings_file_passed_by_path_is_used(tmp_path):
+def test_settings_file_is_streamed_from_the_given_path(tmp_path, mocker):
+    import yaml
+
+    load = mocker.spy(yaml, "load")
     path = tmp_path / "custom.yaml"
     path.write_text("save_credentials: false\nget_refresh_token: true\n")
     assert GoogleAuth(path).settings["get_refresh_token"] is True
+    (stream,) = load.call_args.args
+    assert stream.name == str(path)
+    assert stream.closed
 
 
 def test_explicit_settings_file_that_does_not_exist_raises_with_its_path(
