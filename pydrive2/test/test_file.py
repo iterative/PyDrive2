@@ -1,12 +1,14 @@
 import filecmp
 import hashlib
 import os
-from functools import partial
+import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from itertools import count
 from pathlib import Path
 from time import time
 
 import pytest
+import timeout_decorator
 from googleapiclient import errors
 
 from pydrive2.auth import GoogleAuth
@@ -22,7 +24,6 @@ from pydrive2.test.test_util import (
     create_file,
     delete_file,
     pydrive_retry,
-    run_in_parallel,
     upload_in_parts,
 )
 
@@ -1006,13 +1007,7 @@ def test_content_file_by_id_of_a_google_doc_exports_pdf(
 
 
 def _parallel_uploader(
-    service_auth,
-    temp_file,
-    new_file,
-    num_of_uploads,
-    num_of_workers,
-    *,
-    timeout=320,
+    service_auth, temp_file, new_file, num_of_uploads, num_of_workers
 ):
     """
     :returns: list[str] of file IDs
@@ -1039,11 +1034,12 @@ def _parallel_uploader(
     )
     assert len(files) == 0
 
-    run_in_parallel(
-        [partial(pydrive_retry, file.Upload) for file in upload_files],
-        max_workers=num_of_workers,
-        timeout=timeout,
-    )
+    with ThreadPoolExecutor(max_workers=num_of_workers) as pool:
+        futures = [
+            pool.submit(pydrive_retry, file.Upload) for file in upload_files
+        ]
+        for future in as_completed(futures):
+            future.result()
 
     file_ids = [file["id"] for file in upload_files]
     assert len(set(file_ids)) == num_of_uploads
@@ -1063,9 +1059,7 @@ def _parallel_uploader(
     return file_ids
 
 
-def _parallel_downloader(
-    service_auth, temp_file, file_ids, num_of_workers, *, timeout=320
-):
+def _parallel_downloader(service_auth, temp_file, file_ids, num_of_workers):
     drive = GoogleDrive(service_auth)
 
     # Create list of gdrive_files.
@@ -1079,20 +1073,26 @@ def _parallel_downloader(
     for file_obj in download_files:
         assert not delete_file(file_obj["name"])
 
-    run_in_parallel(
-        [
-            partial(pydrive_retry, file_obj.GetContentFile, file_obj["name"])
+    with ThreadPoolExecutor(max_workers=num_of_workers) as pool:
+        futures = [
+            pool.submit(
+                pydrive_retry, file_obj.GetContentFile, file_obj["name"]
+            )
             for file_obj in download_files
-        ],
-        max_workers=num_of_workers,
-        timeout=timeout,
-    )
+        ]
+        for future in as_completed(futures):
+            future.result()
 
     # Ensure all files were downloaded.
     for file_obj in download_files:
         assert delete_file(file_obj["name"])
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="timeout_decorator doesn't support Windows",
+)
+@timeout_decorator.timeout(320)
 def test_Parallel_Insert_File_Passed_HTTP(service_auth, temp_file, new_file):
     files = _parallel_uploader(
         service_auth, temp_file, new_file, FILE_UPLOAD_COUNT, 10

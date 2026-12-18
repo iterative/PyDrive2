@@ -1811,60 +1811,6 @@ def test_local_service_key_is_relative_to_test_directory(
     )
 
 
-@pytest.mark.parametrize("raw", ["", "   "])
-def test_empty_credentials_env_falls_back_to_local_service_key(
-    tmp_path, monkeypatch, raw
-):
-    monkeypatch.setenv(test_util.GDRIVE_USER_CREDENTIALS_DATA, raw)
-    monkeypatch.setattr(test_util, "LOCAL_PATH", tmp_path)
-    monkeypatch.setattr(test_util, "TESTS_ROOTDIR", tmp_path / "test")
-    (tmp_path / "local.yaml").write_text(
-        "service_config:\n  client_json_file_path: credentials/key.json\n"
-    )
-
-    settings = test_util.auth_test_settings("local.yaml", tmp_path)
-    assert (
-        Path(settings["service_config"]["client_json_file_path"])
-        == tmp_path / "test/credentials/key.json"
-    )
-
-
-def test_service_credentials_json_uses_env_or_local_settings(
-    tmp_path, monkeypatch
-):
-    monkeypatch.setattr(test_util, "LOCAL_PATH", tmp_path)
-    monkeypatch.setattr(test_util, "SETTINGS_PATH", tmp_path)
-    monkeypatch.setattr(test_util, "TESTS_ROOTDIR", tmp_path)
-    key_file = tmp_path / "service.json"
-    key_file.write_text('{"client_email": "local@example.test"}')
-    (tmp_path / "default.yaml").write_text(
-        "service_config:\n  client_json_file_path: service.json\n"
-    )
-
-    monkeypatch.setenv(test_util.GDRIVE_USER_CREDENTIALS_DATA, "  ")
-    assert (
-        test_util.service_credentials_json()
-        == '{"client_email": "local@example.test"}'
-    )
-
-    monkeypatch.setenv(
-        test_util.GDRIVE_USER_CREDENTIALS_DATA,
-        '{"client_email": "env@example.test"}',
-    )
-    assert (
-        test_util.service_credentials_json()
-        == '{"client_email": "env@example.test"}'
-    )
-
-    monkeypatch.delenv(test_util.GDRIVE_USER_CREDENTIALS_DATA)
-    (tmp_path / "key_dir").mkdir()
-    (tmp_path / "default.yaml").write_text(
-        "service_config:\n  client_json_dict: {}\n  client_json_file_path: key_dir\n"
-    )
-    with pytest.raises(RuntimeError, match="service-account JSON key"):
-        test_util.service_credentials_json()
-
-
 def test_settings_file_passed_by_path_is_used(tmp_path):
     path = tmp_path / "custom.yaml"
     path.write_text("save_credentials: false\nget_refresh_token: true\n")

@@ -73,10 +73,6 @@ jobs:
           echo "::error::Drive test credentials are unavailable for this run."
           exit 1
         fi
-        if [[ "${{ matrix.os }}" == "ubuntu-latest" && -z "$GDRIVE_SHARED_DRIVE_ID" ]]; then
-          echo "::error::Shared drive test folder ID is unavailable for this run."
-          exit 1
-        fi
         python -m pytest -rs -m "not manual and drive"
 
   lowest:

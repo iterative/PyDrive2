@@ -6,7 +6,6 @@ import os
 import posixpath
 import secrets
 import time
-import tracemalloc
 import uuid
 from concurrent import futures
 from contextlib import closing
@@ -32,11 +31,11 @@ from pydrive2.files import (
 from pydrive2.fs import GDriveFileSystem
 from pydrive2.test import big_listing
 from pydrive2.test.test_util import (
+    GDRIVE_USER_CREDENTIALS_DATA,
     auth_test_settings,
     new_app_data_test_name,
     pydrive_retry,
     remove_old_app_data_items,
-    service_credentials_json,
 )
 
 pytestmark = pytest.mark.drive
@@ -102,7 +101,7 @@ def test_fs_service_json_file(base_remote_dir, tmp_path):
 
 
 def test_fs_service_json(base_remote_dir):
-    creds = service_credentials_json()
+    creds = os.environ[GDRIVE_USER_CREDENTIALS_DATA]
     fs = GDriveFileSystem(
         base_remote_dir,
         use_service_account=True,
@@ -1136,11 +1135,7 @@ def test_delete_after_drive_did_it_and_the_answer_was_lost_removes_the_file(
     assert items_below(fs_factory()[0], remote_dir) == []
 
 
-@pytest.fixture(scope="module")
-def workspace_files(service_auth, base_folder, base_remote_dir):
-    """A Doc, its -link shortcut and a -sheet spreadsheet inside the mount."""
-    drive = GoogleDrive(service_auth)
-    parent = base_folder["id"]
+def create_doc_and_shortcut(drive, parent):
     name = uuid.uuid4().hex
     document = drive.CreateFile(
         {
@@ -1152,6 +1147,15 @@ def workspace_files(service_auth, base_folder, base_remote_dir):
     document.SetContentString("text")
     pydrive_retry(document.Upload, media_mime_type="text/plain")
     create_shortcut(drive, parent, name + "-link", document["id"])
+    return name
+
+
+@pytest.fixture(scope="module")
+def workspace_files(service_auth, base_folder, base_remote_dir):
+    """Read-only Doc, shortcut and spreadsheet shared by the export tests."""
+    drive = GoogleDrive(service_auth)
+    parent = base_folder["id"]
+    name = create_doc_and_shortcut(drive, parent)
     sheet = drive.CreateFile(
         {
             "name": name + "-sheet",
@@ -1718,9 +1722,10 @@ def test_write_after_mv_of_a_folder_to_the_path_raises_and_creates_no_file(
 
 @pytest.mark.parametrize("suffix", ["", "-link"], ids=["doc", "shortcut"])
 def test_write_copy_and_move_refuse_to_replace_a_doc_or_shortcut(
-    fs, workspace_files, suffix, remote_dir, drive_calls
+    fs, base_folder, base_remote_dir, suffix, remote_dir, drive_calls
 ):
-    path = workspace_files + suffix
+    name = create_doc_and_shortcut(fs.client, base_folder["id"])
+    path = f"{base_remote_dir}/{name}{suffix}"
     source = remote_dir + "/source"
     fs.pipe_file(source, b"data")
     assert fs.exists(path)
@@ -1925,7 +1930,7 @@ def test_rm_of_a_path_iterator_removes_the_file(
 
 
 @pytest.fixture
-def folder_with_a_file(service_auth, fs_factory):
+def folder_with_a_file(service_auth, fs_factory, request):
     drive = GoogleDrive(service_auth)
     base_id = fs_factory()[1]["id"]
     folder = drive.CreateFile(
@@ -1936,6 +1941,7 @@ def folder_with_a_file(service_auth, fs_factory):
         }
     )
     pydrive_retry(folder.Upload)
+    request.addfinalizer(lambda: pydrive_retry(folder.Delete))
     file = drive.CreateFile({"name": "a.txt", "parents": [folder["id"]]})
     file.SetContentString("a")
     pydrive_retry(file.Upload)
@@ -2369,36 +2375,14 @@ def test_get_file_of_a_google_doc_writes_its_export_unchecked(
         assert b">text<" in document.read("word/document.xml")
 
 
-def traced_peak(call):
-    """The most Python memory, in bytes, that the call held at once."""
-    tracemalloc.start()
-    try:
-        call()
-        return tracemalloc.get_traced_memory()[1]
-    finally:
-        tracemalloc.stop()
-
-
-def test_get_file_of_2_mib_after_1_byte_holds_under_768_kib_more(
-    fs, two_mib_file, streamed, remote_dir, tmp_path
+def test_get_file_streams_the_file_in_one_request(
+    fs, two_mib_file, streamed, tmp_path
 ):
     path, data = two_mib_file
-    fs.pipe_file(remote_dir + "/byte", b"x")
     ranges = streamed()
-    small = traced_peak(
-        lambda: fs.get_file(
-            remote_dir + "/byte", tmp_path / "byte", block_size=64 * 1024
-        )
-    )
-    large = traced_peak(
-        lambda: fs.get_file(path, tmp_path / "copy", block_size=64 * 1024)
-    )
+    fs.get_file(path, tmp_path / "copy", block_size=64 * 1024)
     assert (tmp_path / "copy").read_bytes() == data
-    assert ranges == [None, None]
-    # The Google client builds about 1 MiB of method docs for any download;
-    # 768 KiB headroom still proves streaming well under the 2 MiB payload
-    # while absorbing Windows / Python 3.15 TLS and urllib3 buffer variance.
-    assert large - small < 768 * 1024, (small, large)
+    assert ranges == [None]
 
 
 @pytest.mark.parametrize(

@@ -1,14 +1,10 @@
-import json
 import os
 import posixpath
-import queue
 import random
 import re
-import threading
 import time
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
-from itertools import chain
 from pathlib import Path
 from uuid import uuid4
 
@@ -30,15 +26,7 @@ GDRIVE_USER_CREDENTIALS_DATA = "GDRIVE_USER_CREDENTIALS_DATA"
 
 # Each live session creates one folder in root with this name prefix.
 RUN_FOLDER_PREFIX = "pydrive2-test-"
-RUN_FOLDER_PROPERTIES = {"pydrive2TestRun": "true"}
 _RUN_FOLDER_NAME = re.compile(re.escape(RUN_FOLDER_PREFIX) + r"[0-9a-f]{32}")
-_RUN_ROOT_FILE_NAME = re.compile(
-    re.escape(RUN_FOLDER_PREFIX) + r"[0-9a-f]{32}-root-file"
-)
-SHARED_DRIVE_FOLDER_PREFIX = "pydrive2-shared-test-"
-_SHARED_DRIVE_FOLDER_NAME = re.compile(
-    re.escape(SHARED_DRIVE_FOLDER_PREFIX) + r"[0-9a-f]{32}"
-)
 
 TESTS_ROOTDIR = os.path.dirname(__file__)
 SETTINGS_PATH = posixpath.join(TESTS_ROOTDIR, "settings/")
@@ -56,7 +44,7 @@ def auth_test_settings(filename, tmp_path):
         settings["client_config_file"] = str(Path(TESTS_ROOTDIR, client_file))
     service = settings.get("service_config")
     data = os.getenv(GDRIVE_USER_CREDENTIALS_DATA)
-    if service and data and data.strip():
+    if service and data is not None:
         keyfile = tmp_path / "service.json"
         keyfile.write_text(data, encoding="utf-8")
         service["client_json_file_path"] = str(keyfile)
@@ -66,33 +54,6 @@ def auth_test_settings(filename, tmp_path):
             if isinstance(path, str) and path:
                 service[field] = str(Path(TESTS_ROOTDIR, path))
     return settings
-
-
-def service_credentials_json(filename="default.yaml"):
-    """Return the service-account JSON string from env or test settings."""
-    data = os.getenv(GDRIVE_USER_CREDENTIALS_DATA)
-    if data and data.strip():
-        return data
-    local = Path(LOCAL_PATH, filename)
-    settings_path = local if local.exists() else Path(SETTINGS_PATH, filename)
-    settings = LoadSettingsFile(settings_path) or {}
-    service = settings.get("service_config")
-    if isinstance(service, dict):
-        raw_json = service.get("client_json")
-        if isinstance(raw_json, str) and raw_json.strip():
-            return raw_json
-        json_dict = service.get("client_json_dict")
-        if isinstance(json_dict, dict) and json_dict:
-            return json.dumps(json_dict)
-        path = service.get("client_json_file_path")
-        if isinstance(path, str) and path:
-            keyfile = Path(TESTS_ROOTDIR, path)
-            if keyfile.is_file():
-                return keyfile.read_text(encoding="utf-8")
-    raise RuntimeError(
-        f"Set {GDRIVE_USER_CREDENTIALS_DATA} or configure a readable "
-        f"service-account JSON key in {settings_path}"
-    )
 
 
 class PyDriveRetriableError(Exception):
@@ -143,21 +104,6 @@ def upload_in_parts(monkeypatch, part_size):
     return uploads
 
 
-def pydrive_list_item(drive, query, max_results=1000, fields=None):
-    param = {"q": query, "pageSize": max_results}
-    if fields is not None:
-        param["fields"] = fields
-
-    file_list = drive.ListFile(param)
-
-    # Isolate and decorate fetching of remote drive items in pages
-    def get_list():
-        return pydrive_retry(next, file_list, None)
-
-    # Fetch pages until None is received, lazily flatten the thing
-    return chain.from_iterable(iter(get_list, None))
-
-
 def delete_run_folder(folder):
     def delete():
         try:
@@ -176,78 +122,32 @@ def delete_run_folder(folder):
 
 
 def new_run_folder_metadata(**extra):
-    """Build Drive metadata for a live test session run folder."""
     return {
         "name": RUN_FOLDER_PREFIX + uuid4().hex,
         "mimeType": FOLDER_MIME_TYPE,
-        "properties": dict(RUN_FOLDER_PROPERTIES),
+        "properties": {"pydrive2TestRun": "true"},
         **extra,
     }
 
 
-def _has_run_folder_marker(item):
-    properties = item.get("properties")
-    return isinstance(properties, dict) and all(
-        properties.get(key) == value
-        for key, value in RUN_FOLDER_PROPERTIES.items()
-    )
-
-
 def remove_old_run_folders(drive):
-    """Delete stale run folders and root test files older than a day."""
+    """Delete the run folders in root that are more than a day old."""
     cutoff = datetime.now(UTC) - timedelta(days=1)
     query = (
-        "'root' in parents and trashed = false"
+        f"'root' in parents and trashed = false"
+        f" and mimeType = '{FOLDER_MIME_TYPE}'"
         f" and name contains '{RUN_FOLDER_PREFIX}'"
         f" and createdTime < '{cutoff:%Y-%m-%dT%H:%M:%S}Z'"
     )
-    items = list(
-        pydrive_list_item(
-            drive,
-            query,
-            fields="files(id,name,mimeType,properties)",
-        )
-    )
-    # Finish paging before deleting anything from the result set.
-    for item in items:
-        name = item["name"]
-        # Drive matches the start of any word in the name, not of the name.
-        if item.get("mimeType") == FOLDER_MIME_TYPE:
-            if not (
-                _RUN_FOLDER_NAME.fullmatch(name)
-                and _has_run_folder_marker(item)
-            ):
-                continue
-        elif not _RUN_ROOT_FILE_NAME.fullmatch(name):
-            continue
-        delete_run_folder(item)
-
-
-def remove_old_shared_drive_folders(drive, parent_id, drive_id):
-    """Trash marked test folders left in a shared drive by cancelled CI runs."""
-    cutoff = datetime.now(UTC) - timedelta(days=1)
     listing = drive.ListFile(
-        {
-            "corpora": "drive",
-            "driveId": drive_id,
-            "q": (
-                f"'{parent_id}' in parents and trashed = false"
-                f" and mimeType = '{FOLDER_MIME_TYPE}'"
-                f" and name contains '{SHARED_DRIVE_FOLDER_PREFIX}'"
-                f" and createdTime < '{cutoff:%Y-%m-%dT%H:%M:%S}Z'"
-            ),
-            "fields": "files(id,name)",
-        }
+        {"q": query, "fields": "files(id,name,properties)"}
     )
-    # Finish paging before trashing anything from the result set.
     for folder in pydrive_retry(listing.GetList):
-        if not _SHARED_DRIVE_FOLDER_NAME.fullmatch(folder["name"]):
-            continue
-        try:
-            pydrive_retry(folder.Trash)
-        except ApiRequestError as error:
-            if error.error["code"] != 404:
-                raise
+        if (
+            _RUN_FOLDER_NAME.fullmatch(folder["name"])
+            and folder.get("properties", {}).get("pydrive2TestRun") == "true"
+        ):
+            delete_run_folder(folder)
 
 
 def CreateRandomFileName():
@@ -297,68 +197,3 @@ def delete_file(path):
         os.remove(path)
         return True
     return False
-
-
-def run_in_parallel(tasks, *, max_workers, timeout):
-    """Run callables in daemon workers and fail promptly on timeout.
-
-    Unlike ``ThreadPoolExecutor``, timing out neither waits for stalled
-    workers nor registers an atexit join that can block test-process exit.
-    """
-    if max_workers < 1:
-        raise ValueError("max_workers must be at least 1")
-    if timeout <= 0:
-        raise ValueError("timeout must be positive")
-    pending: queue.SimpleQueue = queue.SimpleQueue()
-    for index, task in enumerate(tasks):
-        pending.put((index, task))
-    total = pending.qsize()
-    if total == 0:
-        return []
-
-    done: queue.SimpleQueue = queue.SimpleQueue()
-    stop = threading.Event()
-    results = [None] * total
-
-    def worker():
-        while not stop.is_set():
-            try:
-                index, task = pending.get_nowait()
-            except queue.Empty:
-                return
-            try:
-                value = task()
-            except Exception as exc:  # noqa: BLE001 - re-raised in caller
-                stop.set()
-                done.put((index, None, exc))
-                return
-            done.put((index, value, None))
-
-    threads = [
-        threading.Thread(target=worker, daemon=True)
-        for _ in range(min(max_workers, total))
-    ]
-    for thread in threads:
-        thread.start()
-
-    deadline = time.monotonic() + timeout
-    try:
-        for completed in range(total):
-            try:
-                index, value, exc = done.get(
-                    timeout=max(0.0, deadline - time.monotonic())
-                )
-            except queue.Empty:
-                raise TimeoutError(
-                    f"{total - completed} of {total} parallel tasks did not "
-                    f"finish within {timeout}s"
-                ) from None
-            if exc is not None:
-                raise exc
-            results[index] = value
-    finally:
-        stop.set()
-
-    for thread in threads:
-        thread.join(timeout=max(0.0, deadline - time.monotonic()))
-    return results
