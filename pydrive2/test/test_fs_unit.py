@@ -5479,14 +5479,13 @@ def test_bounded_rm_propagates_enotempty_from_the_delete_request(mock_drive):
         if request[1] == "PATCH":
             raise OSError(errno.ENOTEMPTY, "delete failed")
 
+    metadata = response({"mimeType": FOLDER_MIME_TYPE, "parents": ["root"]})
     drive, _ = mock_drive(
-        listing(folder("dir", "D")),
-        listing(),
-        listing(),
-        on_request=fail_delete,
+        metadata, listing(), metadata, listing(), on_request=fail_delete
     )
+    fs = filesystem(drive, "FolderID")
     with pytest.raises(OSError, match="delete failed"):
-        filesystem(drive).rm("root/dir", recursive=True, maxdepth=1)
+        fs.rm("FolderID", recursive=True, maxdepth=1)
 
 
 def test_rm_of_a_folder_this_account_cannot_trash_lists_nothing(mock_drive):
