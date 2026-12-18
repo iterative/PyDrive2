@@ -999,28 +999,16 @@ def test_content_file_by_id_of_a_google_doc_exports_pdf(
 def _parallel_uploader(
     service_auth, temp_file, new_file, num_of_uploads, num_of_workers
 ):
-    """
-    :returns: dict[str, str] mapping uploaded file IDs to expected contents
-    """
+    """Upload distinct payloads under one name and return them by file ID."""
     drive = GoogleDrive(service_auth)
-    first_content = "some string"
-    second_content = "another string"
-    first_file = temp_file("first_file", first_content)
-    second_file = temp_file("second_file", second_content)
-
-    # Create list of gdrive_files.
-    upload_files = []
     remote_name = test_util.CreateRandomFileName()
-    for i in range(num_of_uploads):
-        file_name, content = (
-            (first_file, first_content)
-            if i % 2 == 0
-            else (second_file, second_content)
-        )
-        up_file = new_file()
-        up_file["name"] = remote_name
-        up_file.SetContentFile(file_name)
-        upload_files.append((up_file, content))
+    contents = [f"payload {i}" for i in range(num_of_uploads)]
+    upload_files = []
+    for content in contents:
+        file = new_file()
+        file["name"] = remote_name
+        file.SetContentFile(temp_file(content=content))
+        upload_files.append(file)
 
     # Ensure there are no files with the random file name.
     files = pydrive_retry(
@@ -1032,14 +1020,13 @@ def _parallel_uploader(
 
     with ThreadPoolExecutor(max_workers=num_of_workers) as pool:
         futures = [
-            pool.submit(pydrive_retry, file.Upload) for file, _ in upload_files
+            pool.submit(pydrive_retry, file.Upload) for file in upload_files
         ]
         for future in as_completed(futures):
             future.result()
 
-    expected_contents = {file["id"]: content for file, content in upload_files}
-    file_ids = list(expected_contents)
-    assert len(file_ids) == num_of_uploads
+    file_ids = [file["id"] for file in upload_files]
+    assert len(set(file_ids)) == num_of_uploads
 
     def check_uploaded_files():
         # A successful upload can take time to appear in title searches.
@@ -1053,23 +1040,21 @@ def _parallel_uploader(
         assert sorted([file["id"] for file in files]) == sorted(file_ids)
 
     pydrive_retry(check_uploaded_files)
-    return expected_contents
+    return dict(zip(file_ids, contents, strict=True))
 
 
-def _parallel_downloader(
-    service_auth, temp_file, expected_contents, num_of_workers
-):
+def _parallel_downloader(service_auth, temp_file, expected, num_of_workers):
     drive = GoogleDrive(service_auth)
 
     # Create list of gdrive_files.
     download_files = []
-    for file_id, expected in expected_contents.items():
+    for file_id in expected:
         file1 = drive.CreateFile({"id": file_id})
         file1["name"] = temp_file()
-        download_files.append((file1, expected))
+        download_files.append(file1)
 
     # Ensure files don't exist yet.
-    for file_obj, _ in download_files:
+    for file_obj in download_files:
         assert not delete_file(file_obj["name"])
 
     with ThreadPoolExecutor(max_workers=num_of_workers) as pool:
@@ -1077,15 +1062,13 @@ def _parallel_downloader(
             pool.submit(
                 pydrive_retry, file_obj.GetContentFile, file_obj["name"]
             )
-            for file_obj, _ in download_files
+            for file_obj in download_files
         ]
         for future in as_completed(futures):
             future.result()
 
-    # Ensure all files were downloaded with their uploaded payloads.
-    for file_obj, expected in download_files:
-        with open(file_obj["name"], encoding="utf-8") as downloaded:
-            assert downloaded.read() == expected
+    for file_obj in download_files:
+        assert Path(file_obj["name"]).read_text() == expected[file_obj["id"]]
         assert delete_file(file_obj["name"])
 
 

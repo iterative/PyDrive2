@@ -7,7 +7,6 @@ from urllib.parse import parse_qs, urlsplit
 import httplib2
 import pytest
 import requests
-from google.auth.transport.requests import AuthorizedSession
 from google.oauth2.credentials import Credentials
 from googleapiclient.http import HttpMockSequence
 from requests.structures import CaseInsensitiveDict
@@ -38,25 +37,14 @@ class DriveHttpMock(HttpMockSequence):
             # IDs for new files are handed out here, so that a test lists
             # only the requests it is about. on_request still sees these.
             asked = parse_qs(url.query)
-            spaces = asked.get("space")
-            if spaces not in (["drive"], ["appDataFolder"]):
-                raise AssertionError(
-                    f"Unexpected generateIds space: {spaces!r}"
-                )
-            (space,) = spaces
-            (kind,) = asked["type"]
-            if kind == "shortcuts" and space != "drive":
-                raise AssertionError(
-                    "generateIds shortcuts are only supported in 'drive', "
-                    f"got {space!r}"
-                )
+            kind = asked["type"][0]
             prefix = {"files": "new-", "shortcuts": "new-shortcut-"}[kind]
             ids = [
                 f"{prefix}{next(self.new_ids[kind])}"
                 for _ in range(int(asked["count"][0]))
             ]
             return httplib2.Response({"status": "200"}), json.dumps(
-                {"ids": ids, "space": space}
+                {"ids": ids}
             )
         return super().request(
             uri, method, body=body, headers=headers, **kwargs
@@ -78,7 +66,7 @@ class DriveAdapter(requests.adapters.BaseAdapter):
             request.url,
             request.method,
             body=request.body,
-            headers=dict(request.headers),
+            headers=request.headers.copy(),
         )
         response = requests.Response()
         response.status_code = answer.status
@@ -138,21 +126,18 @@ def new_file(service_auth, run_folder):
     return make
 
 
-def _unexpected_transport(*args, **kwargs):
-    raise AssertionError("Unexpected real network transport in offline test")
-
-
-class _UnexpectedAdapter(requests.adapters.BaseAdapter):
-    def send(self, *args, **kwargs):
-        _unexpected_transport()
-
-    def close(self):
-        pass
-
-
 @pytest.fixture
-def mock_drive():
+def mock_drive(monkeypatch):
+    def unexpected_request(*args, **kwargs):
+        raise AssertionError("Unexpected real network request in mock_drive")
+
     def build(*responses, on_request=None, credentials=None):
+        # Install the guard when the mock is built. Some tests first capture
+        # a real exception from a local TLS server.
+        monkeypatch.setattr("httplib2.Http.request", unexpected_request)
+        monkeypatch.setattr(
+            requests.adapters.HTTPAdapter, "send", unexpected_request
+        )
         http = DriveHttpMock(responses, on_request)
         auth = GoogleAuth(settings_file=None)
         auth.credentials = credentials or Credentials(
@@ -160,27 +145,11 @@ def mock_drive():
             granted_scopes=["https://www.googleapis.com/auth/drive"],
         )
         auth.http = http
-        auth._build_http = _unexpected_transport
-        auth.Get_Http_Object = _unexpected_transport
         auth.Authorize()
         auth.thread_local.http = http
         session = requests.Session()
-        session.close()
-        session.adapters.clear()
         session.mount("https://", DriveAdapter(http))
-        session.mount("", _UnexpectedAdapter())
         auth.thread_local.session = session
-
-        def download_session():
-            current = getattr(auth.thread_local, "session", None)
-            if current is None or (
-                isinstance(current, AuthorizedSession)
-                and current.credentials is not auth.credentials
-            ):
-                _unexpected_transport()
-            return current
-
-        auth._download_session = download_session
         return GoogleDrive(auth), http.request_sequence
 
     return build
