@@ -919,7 +919,7 @@ def _gdrive_retry(
                     drive_retries -= 1
                 else:
                     raise
-                logger.debug("Retrying GDrive API call, error: %s.", exc)
+                logger.debug(f"Retrying GDrive API call, error: {exc}.")
                 time.sleep(min(0.5 * 1.618**retries, 20))
                 retries += 1
 
@@ -1245,12 +1245,13 @@ class GDriveFileSystem(AbstractFileSystem):
         ).rstrip("/")
 
     def _split_file_path(self, path):
-        _, base = self._split_mounted_path(path)
+        root, base = self._split_mounted_path(path)
         if not base:
             raise ValueError(
                 "To create a Drive file, specify a folder ID and name"
             )
-        return posixpath.split(base)
+        parent, name = posixpath.split(base)
+        return posixpath.join(root, parent), name
 
     def _resolver(self):
         resolver = _PathResolver(self)
@@ -1521,19 +1522,16 @@ class GDriveFileSystem(AbstractFileSystem):
             self._alias_ids[folder_id] = item["id"]
         return self._alias_ids[folder_id]
 
-    def _get_item_id(self, path):
+    def _get_item_id(self, path, create=False):
         _, base = self._split_mounted_path(path)
-        match, _ = self._lookup_path(base)
-        return _select_item_id(path, match.ids)
-
-    def _resolve_write_parents(self, parent_base):
-        """Resolve or create parent folders for a write."""
-        if parent_base:
-            return self._resolver().directory(parent_base, create=True).folders
-        if self.root not in _ROOT_ALIASES:
+        if create and base:
+            match = self._resolver().directory(base, create=True)
+            return _select_item_id(path, match.folders)
+        if create and self.root not in _ROOT_ALIASES:
             # Drive accepts new files in a trashed folder.
             self._get_root_metadata(missing_error=PermissionError)
-        return [self.root]
+        match, _ = self._lookup_path(base)
+        return _select_item_id(path, match.ids)
 
     def _lookup_item(self, path):
         item_id, mime_type, _ = self._lookup_listed_item(path)
@@ -1776,8 +1774,8 @@ class GDriveFileSystem(AbstractFileSystem):
             return True
 
     def info(self, path):
-        root, base = self._split_mounted_path(path)
-        if not base and root not in _ROOT_ALIASES:
+        bucket, base = self._split_mounted_path(path)
+        if not base and bucket not in _ROOT_ALIASES:
             gdrive_file = self._get_root_metadata(
                 path,
                 fresh=True,
@@ -1788,35 +1786,35 @@ class GDriveFileSystem(AbstractFileSystem):
             with _translate_not_found(path):
                 match, _ = self._lookup_path(base)
             item_id = _select_item_id(path, match.ids)
-            name = posixpath.join(root, base).rstrip("/")
+            name = posixpath.join(bucket, base).rstrip("/")
             if item_id in match.folders:
                 return _directory_entry(name + "/")
             item = next(item for item in match.files if item.id == item_id)
             return item.entry(name)
         else:
             with _translate_not_found(path):
-                gdrive_file = self.client.CreateFile({"id": root})
+                gdrive_file = self.client.CreateFile({"id": bucket})
                 _gdrive_retry_repeatable(gdrive_file.FetchMetadata)(
                     fields=_INFO_FIELDS
                 )
 
-        return _file_entry(root, gdrive_file)
+        return _file_entry(bucket, gdrive_file)
 
     def ls(self, path, detail=False):
-        root, base = self._split_mounted_path(path)
+        bucket, base = self._split_mounted_path(path)
 
-        root_path = posixpath.join(root, base)
-        if not base and root not in _ROOT_ALIASES:
+        root_path = posixpath.join(bucket, base)
+        if not base and bucket not in _ROOT_ALIASES:
             cached = self._root_metadata
             if not cached or cached.get("mimeType") != FOLDER_MIME_TYPE:
-                metadata = self._get_root_metadata(
+                root = self._get_root_metadata(
                     path,
                     fresh=True,
                     fields=f"driveId,trashed,{_INFO_FIELDS}",
                     missing_error=PermissionError,
                 )
-                if metadata["mimeType"] != FOLDER_MIME_TYPE:
-                    return [_file_entry(root, metadata, detail)]
+                if root["mimeType"] != FOLDER_MIME_TYPE:
+                    return [_file_entry(bucket, root, detail)]
 
         match, generation = self._lookup_path(base, folders_only=True)
         if not match.folders and match.files:
@@ -2264,7 +2262,7 @@ class GDriveFileSystem(AbstractFileSystem):
         if isinstance(lpath, str):
             check_contained(lpath, lpaths)
         callback.set_size(len(lpaths))
-        for dst, src in callback.wrap(zip(lpaths, rpaths, strict=True)):
+        for dst, src in callback.wrap(zip(lpaths, rpaths)):
             with (
                 callback.branched(src, dst) as child,
                 self._using_listed_item(
@@ -2312,7 +2310,7 @@ class GDriveFileSystem(AbstractFileSystem):
         paths2 = self._transfer_destinations(
             path1, paths1, path2, dest_is_dir=dest_is_dir
         )
-        for p1, p2 in zip(paths1, paths2, strict=True):
+        for p1, p2 in zip(paths1, paths2):
             try:
                 with self._using_listed_item(p1, listed.lookup(p1)):
                     self.cp_file(p1, p2, **kwargs)
@@ -2349,8 +2347,13 @@ class GDriveFileSystem(AbstractFileSystem):
 
     def upload_fobj(self, stream, rpath, callback=None, **kwargs):
         """Write a file, replacing one this filesystem knows at the path."""
-        parent_base, name = self._split_file_path(rpath)
-        parents = self._resolve_write_parents(parent_base)
+        parent, name = self._split_file_path(rpath)
+        _, parent_base = self._split_mounted_path(parent)
+        parents = (
+            self._resolver().directory(parent_base, create=True).folders
+            if parent_base
+            else [self._get_item_id(parent, create=True)]
+        )
         parent_id = min(parents)
         if callback:
             stream = _ReadProgress(stream, callback.relative_update)
@@ -2465,8 +2468,13 @@ class GDriveFileSystem(AbstractFileSystem):
             return
         if self._split_mounted_path(lpath)[1] == base:
             return
-        parent_base, name = self._split_file_path(rpath)
-        parents = self._resolve_write_parents(parent_base)
+        parent, name = self._split_file_path(rpath)
+        _, parent_base = self._split_mounted_path(parent)
+        parents = (
+            self._resolver().directory(parent_base, create=True).folders
+            if parent_base
+            else [self._get_item_id(parent, create=True)]
+        )
         parent_id = min(parents)
         with self._writing_to(parent_id, base):
             replaced = None
