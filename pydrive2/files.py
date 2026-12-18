@@ -27,6 +27,19 @@ from .auth import LoadAuth
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+__all__ = [
+    "DEFAULT_FILE_FIELDS",
+    "FOLDER_MIME_TYPE",
+    "MIME_TYPE_TO_BOM",
+    "SHORTCUT_MIME_TYPE",
+    "ApiRequestError",
+    "FileNotDownloadableError",
+    "FileNotUploadedError",
+    "GoogleDriveFile",
+    "GoogleDriveFileList",
+    "MediaIoReadable",
+]
+
 FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
 SHORTCUT_MIME_TYPE = "application/vnd.google-apps.shortcut"
 DEFAULT_FILE_FIELDS = (
@@ -43,7 +56,7 @@ _EXPORT_FORMAT_REFUSALS = _EXPORT_FILE_REFUSALS | {
 _EXPORT_REFUSALS = _EXPORT_FORMAT_REFUSALS | {"badRequest"}
 _NO_CONTENT_TYPES = frozenset({FOLDER_MIME_TYPE, SHORTCUT_MIME_TYPE})
 
-WORKSPACE_EXPORT_TYPES = frozenset(
+_WORKSPACE_EXPORT_TYPES = frozenset(
     {
         "application/vnd.google-apps.document",
         "application/vnd.google-apps.spreadsheet",
@@ -256,7 +269,7 @@ class GoogleDriveFileList(_FileMetadataPages):
         ]
 
 
-class IoBuffer:
+class _IoBuffer:
     """Lightweight retention of one chunk."""
 
     def __init__(self):
@@ -287,7 +300,7 @@ class MediaIoReadable:
         :raises: ApiRequestError
         """
         self.done = False
-        self._fd = IoBuffer()
+        self._fd = _IoBuffer()
         self.downloader = MediaIoBaseDownload(
             self._fd, request, chunksize=chunksize
         )
@@ -743,7 +756,7 @@ class GoogleDriveFile(ApiResource):
             raise FileNotDownloadableError(
                 "Folders and shortcuts have no content"
             )
-        if source_type not in WORKSPACE_EXPORT_TYPES:
+        if source_type not in _WORKSPACE_EXPORT_TYPES:
             request = files.get_media(
                 fileId=file_id,
                 acknowledgeAbuse=acknowledge_abuse,

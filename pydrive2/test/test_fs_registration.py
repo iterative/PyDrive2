@@ -9,9 +9,8 @@ import fsspec
 import pytest
 
 from pydrive2.auth import AuthError
-from pydrive2.files import ApiRequestError
-from pydrive2.fs import GDriveFileSystem
-from pydrive2.fs.spec import FOLDER_MIME_TYPE, GDriveAuthError
+from pydrive2.files import FOLDER_MIME_TYPE, ApiRequestError
+from pydrive2.fs import GDriveAuthError, GDriveFileSystem
 from pydrive2.test.http_mock import error_response, query, response
 
 
@@ -241,3 +240,15 @@ def test_filesystem_login_failure_can_be_caught_as_an_auth_error(tmp_path):
             client_json_file_path=str(tmp_path / "missing.json"),
         )
     assert isinstance(error.value, GDriveAuthError)
+
+
+def test_public_api_exports():
+    from pydrive2 import apiattr, auth, drive, files, fs, settings
+
+    assert fs.GDriveAuthError is fs.spec.GDriveAuthError
+    assert "GDriveAuthError" in fs.__all__
+    assert "InvalidCredentialsError" in auth.__all__
+    for module in (apiattr, auth, drive, files, settings, fs, fs.spec):
+        assert module.__all__
+        for name in module.__all__:
+            assert hasattr(module, name), f"{module.__name__} missing {name}"

@@ -94,6 +94,15 @@ SETTINGS_STRUCT = {
     "save_credentials_key": {"type": str, "required": False},
 }
 
+__all__ = [
+    "SETTINGS_FILE",
+    "SETTINGS_STRUCT",
+    "InvalidConfigError",
+    "LoadSettingsFile",
+    "SettingsError",
+    "ValidateSettings",
+]
+
 
 class SettingsError(IOError):
     """Error while loading/saving settings"""
