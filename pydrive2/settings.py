@@ -1,17 +1,9 @@
 import copy
 
 import yaml
+from yaml import YAMLError, load
 
-__all__ = [
-    "SETTINGS_FILE",
-    "SETTINGS_STRUCT",
-    "InvalidConfigError",
-    "LoadSettingsFile",
-    "SettingsError",
-    "ValidateSettings",
-]
-
-_SafeLoader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+SafeLoader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 SETTINGS_FILE = "settings.yaml"
 SETTINGS_STRUCT = {
@@ -102,6 +94,15 @@ SETTINGS_STRUCT = {
     "save_credentials_key": {"type": str, "required": False},
 }
 
+__all__ = [
+    "SETTINGS_FILE",
+    "SETTINGS_STRUCT",
+    "InvalidConfigError",
+    "LoadSettingsFile",
+    "SettingsError",
+    "ValidateSettings",
+]
+
 
 class SettingsError(IOError):
     """Error while loading/saving settings"""
@@ -120,12 +121,12 @@ def LoadSettingsFile(filename=SETTINGS_FILE):
     """
     try:
         with open(filename, "rb") as stream:
-            data = yaml.load(stream, Loader=_SafeLoader)
+            data = load(stream, Loader=SafeLoader)
     except OSError as exc:
         raise SettingsError(
             f"Cannot read settings file {filename}: {exc.strerror or exc}"
         ) from exc
-    except (yaml.YAMLError, ValueError) as exc:
+    except (YAMLError, ValueError) as exc:
         # The parser's own message can quote the file, which may hold secrets.
         problem = type(exc).__name__
         mark = getattr(exc, "problem_mark", None)

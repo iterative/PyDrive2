@@ -807,6 +807,10 @@ class _NotRetried(Exception):
     """Carries an error out of a retry loop that must not repeat it."""
 
 
+class _DirectoryNotEmpty(OSError):
+    """Drive listed a child during the emptiness check for removal."""
+
+
 @contextmanager
 def _unwrap_not_retried():
     try:
@@ -3070,7 +3074,7 @@ class GDriveFileSystem(AbstractFileSystem):
             if pages.metadata.get("incompleteSearch"):
                 raise OSError(errno.EIO, "Incomplete Drive listing", path)
             if page:
-                raise OSError(
+                raise _DirectoryNotEmpty(
                     errno.ENOTEMPTY, os.strerror(errno.ENOTEMPTY), path
                 )
         self._require_scopes_that_list_everything(path)
@@ -3215,11 +3219,9 @@ class GDriveFileSystem(AbstractFileSystem):
                     file=file,
                     require_empty=is_folder,
                 )
-            except OSError as exc:
-                if is_folder and exc.errno == errno.ENOTEMPTY:
-                    # Its remaining children and their ancestors stay in place.
-                    continue
-                raise
+            except _DirectoryNotEmpty:
+                # Its remaining children and their ancestors stay in place.
+                continue
 
     def _refuse_drive_root(self, path, *, fresh=False):
         """Raise for a Drive root, else return the metadata of a mount root."""
