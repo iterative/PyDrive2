@@ -1262,13 +1262,12 @@ class GDriveFileSystem(AbstractFileSystem):
         ).rstrip("/")
 
     def _split_file_path(self, path):
-        root, base = self._split_mounted_path(path)
+        _, base = self._split_mounted_path(path)
         if not base:
             raise ValueError(
                 "To create a Drive file, specify a folder ID and name"
             )
-        parent, name = posixpath.split(base)
-        return posixpath.join(root, parent), name
+        return posixpath.split(base)
 
     def _resolver(self):
         resolver = _PathResolver(self)
@@ -1656,14 +1655,8 @@ class GDriveFileSystem(AbstractFileSystem):
             self._alias_ids[folder_id] = item["id"]
         return self._alias_ids[folder_id]
 
-    def _get_item_id(self, path, create=False):
+    def _get_item_id(self, path):
         _, base = self._split_mounted_path(path)
-        if create and base:
-            match = self._resolver().directory(base, create=True)
-            return _select_item_id(path, match.folders)
-        if create and self.root not in _ROOT_ALIASES:
-            # Drive accepts new files in a trashed folder.
-            self._get_root_metadata(missing_error=PermissionError)
         match, _ = self._lookup_path(base)
         return _select_item_id(path, match.ids)
 
@@ -2457,15 +2450,17 @@ class GDriveFileSystem(AbstractFileSystem):
         return None
 
     def _resolve_write_parents(self, rpath):
-        parent, name = self._split_file_path(rpath)
-        _, parent_base = self._split_mounted_path(parent)
+        parent_base, name = self._split_file_path(rpath)
         if parent_base:
             resolver = self._resolver()
             parents = resolver.directory(parent_base, create=True).folders
             dir_generation = resolver.generation
         else:
             dir_generation = self._dirs.generation
-            parents = [self._get_item_id(parent, create=True)]
+            if self.root not in _ROOT_ALIASES:
+                # Drive accepts new files in a trashed folder.
+                self._get_root_metadata(missing_error=PermissionError)
+            parents = [self.root]
         return parents, parent_base, name, dir_generation
 
     def _write_target(

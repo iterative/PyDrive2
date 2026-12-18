@@ -7727,21 +7727,55 @@ def test_exists_learns_file_beside_a_listed_folder(mock_drive):
     assert urlsplit(requests[-1][0]).path.endswith("/files/A")
 
 
-def test_copy_refuses_a_bare_mount_trashed_after_source_lookup(mock_drive):
+@pytest.mark.parametrize("operation", ["upload", "copy"])
+@pytest.mark.parametrize(
+    "mount,error",
+    [
+        (response(dict(folder("dir", "D"), trashed=True)), FileNotFoundError),
+        (error_response(404, "notFound"), PermissionError),
+    ],
+    ids=["trashed", "missing"],
+)
+def test_write_checks_the_mount_before_creating_a_file(
+    mock_drive, operation, mount, error
+):
     def invalidate_mount(request):
         if "q" in query(request):
             fs.invalidate_cache("D")
 
-    drive, requests = mock_drive(
-        response(folder("dir", "D")),
-        listing(NOTE),
-        response(dict(folder("dir", "D"), trashed=True)),
-        on_request=invalidate_mount,
+    # A copy may have cached the mount while looking up the source.
+    source = (
+        [response(folder("dir", "D")), listing(NOTE)]
+        if operation == "copy"
+        else []
     )
+    drive, requests = mock_drive(*source, mount, on_request=invalidate_mount)
     fs = filesystem(drive, "D")
-    with pytest.raises(FileNotFoundError):
-        fs.cp_file("D/note", "D/copy")
-    assert sent(requests) == [("GET", "D"), ("GET", "files"), ("GET", "D")]
+    with pytest.raises(error):
+        if operation == "copy":
+            fs.cp_file("D/note", "D/copy")
+        else:
+            fs.upload_fobj(io.BytesIO(b"data"), "D/file")
+    assert sent(requests) == (
+        [("GET", "D"), ("GET", "files"), ("GET", "D")]
+        if operation == "copy"
+        else [("GET", "D")]
+    )
+
+
+@pytest.mark.parametrize("root", ["root", "appDataFolder", "D"])
+def test_upload_checks_a_folder_id_once_and_skips_root_aliases(
+    mock_drive, root
+):
+    metadata = [response(folder("dir", root))] if root == "D" else []
+    drive, requests = mock_drive(
+        *metadata, response({"id": "A"}), response({"id": "B"})
+    )
+    fs = filesystem(drive, root)
+    fs.upload_fobj(io.BytesIO(b"a"), f"{root}/a")
+    fs.upload_fobj(io.BytesIO(b"b"), f"{root}/b")
+    checks = [("GET", root)] if root == "D" else []
+    assert sent(requests) == checks + [("POST", "files")] * 2
 
 
 def test_write_after_upload_overlaps_rename_rechecks_the_lower_id(mock_drive):
