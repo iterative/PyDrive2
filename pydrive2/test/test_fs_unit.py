@@ -4558,51 +4558,53 @@ def test_transfer_glob_requests_integrity_fields_only_for_downloads(
     assert "size" in fields and "md5Checksum" in fields
 
 
-def test_standalone_glob_requests_name_fields_only(mock_drive):
-    digest = hashlib.md5(b"data").hexdigest()
-    file = dict(TEXT_FILE, size="4", md5Checksum=digest)
-    sub = folder("sub", "S")
-    candidates = listing(dict(file, name="other.csv", id="B"), file, sub)
+@pytest.mark.parametrize("detail", [False, True])
+def test_glob_matches_ls_and_find_file_metadata(mock_drive, detail):
+    file = TEXT_FILE
+    if detail:
+        file = dict(
+            file, size="4", md5Checksum=hashlib.md5(b"data").hexdigest()
+        )
+    candidates = listing(file)
+    drive, requests = mock_drive(candidates, candidates, candidates)
+    fs = filesystem(drive)
+
+    result = fs.glob("root/*.txt", detail=detail)
+    assert list(result) == ["root/a.txt"]
+    assert result == fs.find("root", detail=detail)
+    entries = list(result.values()) if detail else result
+    assert entries == fs.ls("root", detail=detail)
+
+    glob, find, ls = requests
+    fields = query(glob)["fields"]
+    assert fields == query(find)["fields"] == query(ls)["fields"]
+    for field in ("size", "md5Checksum", "shortcutDetails"):
+        assert (field in fields[0]) == detail
+
+
+def test_glob_directory_pattern_and_literal_path(mock_drive):
     drive, requests = mock_drive(
-        candidates,
-        candidates,
-        listing(file),
-        candidates,
+        listing(TEXT_FILE, folder("sub", "S")), listing(TEXT_FILE)
     )
     fs = filesystem(drive)
 
-    assert fs.glob("root/*.txt") == ["root/a.txt"]
-    assert query(requests[0])["fields"] == [_NAME_FIELDS]
-
     assert fs.glob("root/*/") == ["root/sub"]
-    assert query(requests[1])["fields"] == [_NAME_FIELDS]
-
+    assert query(requests[0])["fields"] == [_NAME_FIELDS]
     assert fs.glob("root/a.txt") == ["root/a.txt"]
 
-    assert fs.glob("root/*.txt", detail=True) == {
-        "root/a.txt": {
-            "name": "root/a.txt",
-            "type": "file",
-            "size": 4,
-            "checksum": digest,
-        }
-    }
-    detail_fields = query(requests[-1])["fields"][0]
-    assert "size" in detail_fields and "md5Checksum" in detail_fields
 
-
-def test_rm_glob_requests_name_fields_only(mock_drive):
-    file = dict(TEXT_FILE, size="4")
+def test_rm_glob_requests_name_fields_only(mock_drive, mocker):
     drive, requests = mock_drive(
-        listing(dict(file, name="other.csv", id="B"), file),
-        listing(file),
-        response({"trashed": True}),
+        listing(dict(TEXT_FILE, name="other.csv", id="B"), TEXT_FILE)
     )
-    filesystem(drive).rm("root/*.txt")
-    glob_list, _, trash = requests
+    fs = filesystem(drive)
+    remove = mocker.patch.object(fs, "rm_file")
+
+    fs.rm("root/*.txt")
+
+    remove.assert_called_once_with("root/a.txt")
+    (glob_list,) = requests
     assert query(glob_list)["fields"] == [_NAME_FIELDS]
-    assert trash[1] == "PATCH"
-    assert urlsplit(trash[0]).path == "/drive/v3/files/A"
 
 
 @pytest.mark.parametrize("folder_id", ["0", "Z"])

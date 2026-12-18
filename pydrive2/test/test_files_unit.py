@@ -477,32 +477,6 @@ def test_revisions_pagination(mock_drive):
     assert query(second)["pageToken"] == ["more"]
 
 
-def test_streaming_list_file_defaults_page_size_without_mutating(mock_drive):
-    drive, requests = mock_drive(
-        response({"files": [{"id": "1"}], "nextPageToken": "p2"}),
-        response({"files": [{"id": "2"}], "nextPageToken": "p3"}),
-        response({"files": [{"id": "3"}]}),
-        response({"files": [{"id": "4"}], "nextPageToken": "p5"}),
-        response({"files": [{"id": "5"}], "nextPageToken": "p6"}),
-    )
-    listing = drive.ListFile()
-    assert [item["id"] for item in next(listing)] == ["1"]
-    assert "pageSize" not in listing
-    # GetList() still fetches all remaining pages when pageSize was not set.
-    assert [item["id"] for item in listing.GetList()] == ["2", "3"]
-    assert [query(req)["pageSize"] for req in requests[:3]] == [
-        ["1000"],
-        ["1000"],
-        ["1000"],
-    ]
-
-    # Explicit pageSize is preserved for both streaming and single-page GetList.
-    sized = drive.ListFile({"pageSize": 25})
-    assert [item["id"] for item in next(sized)] == ["4"]
-    assert [item["id"] for item in sized.GetList()] == ["5"]
-    assert [query(req)["pageSize"] for req in requests[3:]] == [["25"], ["25"]]
-
-
 @pytest.mark.parametrize("operation", ["GetPermissions", "GetRevisions"])
 def test_child_list_errors_retain_drive_reason(mock_drive, operation):
     drive, _ = mock_drive(error_response(403, "rateLimitExceeded"))

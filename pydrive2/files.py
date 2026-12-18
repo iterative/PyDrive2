@@ -228,8 +228,6 @@ class _FileMetadataPages(ApiResourceList):
         params = dict(
             self, supportsAllDrives=True, includeItemsFromAllDrives=True
         )
-        if params.get("pageSize") is None:
-            params["pageSize"] = 1000
         fields = params.get("fields") or f"files({DEFAULT_FILE_FIELDS})"
         # Keep the cursor even when the caller selects only file fields.
         params["fields"] = _ensure_field(fields, "nextPageToken")
