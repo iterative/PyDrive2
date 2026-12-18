@@ -65,21 +65,19 @@ an existing cache from an earlier release, see :doc:`upgrading`.
 Request timeout
 ---------------
 
-Drive requests and token refreshes use a socket timeout of 60 seconds. A
-connect, send or read that makes no progress for that long fails: a Drive
-call using httplib2 raises ``TimeoutError`` (and other httplib2 refresh
-transport errors raise ``google.auth.exceptions.TransportError``). Streaming
-downloads use Requests, which can raise ``requests.exceptions.Timeout`` or
-another ``OSError`` subclass when reading the response, and
-``google.auth.exceptions.TransportError`` when a token refresh times out or
-fails on the transport. A request that keeps making
-progress can take longer. Change the limit with
-``GoogleAuth(http_timeout=120)``, or pass ``http_timeout=None`` to wait
-without a limit. ``GDriveFileSystem`` takes the same option for the
-sign-in it does itself.
+Drive requests and token refreshes time out after 60 seconds without
+progress. A transfer that keeps making progress can take longer. Set
+``GoogleAuth(http_timeout=120)`` to change the limit or pass
+``http_timeout=None`` to wait indefinitely. ``GDriveFileSystem`` accepts
+the same option when it signs in itself.
 
-The timeout does not cover the browser sign-in: ``LocalWebserverAuth()``
-and ``CommandLineAuth()`` exchange the authorization code over a separate
+A stalled Drive API call can raise ``TimeoutError``. Streaming downloads
+use Requests and can raise ``requests.exceptions.Timeout`` or another
+``OSError`` subclass. Network errors during token refresh can also raise
+``google.auth.exceptions.TransportError``.
+
+The timeout does not cover browser sign-in. ``LocalWebserverAuth()`` and
+``CommandLineAuth()`` exchange the authorization code over a separate
 connection.
 
 CA certificates
@@ -92,10 +90,9 @@ against each library's default bundle when none is set. A directory of
 certificates applies only to Requests (``fs.open()``, ``fs.get_file()``, and
 download token refreshes), because httplib2 accepts only a file.
 
-Interactive sign-in flows (``LocalWebserverAuth()``, ``CommandLineAuth()``,
-and ``Authenticate()`` / ``Auth()``) use ``InstalledAppFlow`` over
-``requests``, so they follow ``REQUESTS_CA_BUNDLE`` and ``CURL_CA_BUNDLE``
-rather than ``HTTPLIB2_CA_CERTS``.
+Interactive sign-in uses Requests for the authorization code exchange.
+It checks ``REQUESTS_CA_BUNDLE`` and then ``CURL_CA_BUNDLE``.
+``HTTPLIB2_CA_CERTS`` has no effect on this step.
 
 Settings reference
 ------------------

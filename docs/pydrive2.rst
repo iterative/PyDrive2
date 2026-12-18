@@ -50,11 +50,8 @@ pydrive2.settings module
 pydrive2.fs package
 -------------------
 
-.. autoclass:: pydrive2.fs.GDriveFileSystem
+.. automodule:: pydrive2.fs
     :members:
     :special-members: __init__
     :undoc-members:
-    :show-inheritance:
-
-.. autoexception:: pydrive2.fs.spec.GDriveAuthError
     :show-inheritance:

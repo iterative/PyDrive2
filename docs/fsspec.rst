@@ -42,6 +42,10 @@ folder that the account can access:
     fs = fsspec.filesystem("gdrive", path="FOLDER_ID", **options)
     names = fs.ls("FOLDER_ID")
 
+``ls()`` lists one directory or returns a single entry for a file.
+``find()`` searches recursively. Set ``maxdepth=1`` for immediate children
+or ``withdirs=True`` to include directories.
+
 Removing folders
 ----------------
 
@@ -105,21 +109,19 @@ earlier process wrote, call ``fs.exists(path)`` before writing.
 If the same filesystem removes a file while a lookup is in progress,
 the lookup still returns its answer and skips updating the overwrite cache.
 
-Writing to the path of a known folder raises ``IsADirectoryError``, and to
-the path of a known Google Docs file or shortcut ``PermissionError``.
-Overwriting a cached file updates its Drive file ID directly without a
-pre-check, so cached overwrites assume a single writer (or coordinated
-external writers) for that path. If another client permanently removed the
-known file, Drive returns 404; if it trashed, moved or renamed the file,
-Drive applies the upload to that original file ID before returning its
-updated metadata. In either case, PyDrive2 drops the stale entry, checks
-any remaining known targets at the path, and creates a new file (leaving a
-moved, renamed or trashed file with the new content). Call
-``fs.invalidate_cache(path)`` before writing if another client may have
-moved, renamed or trashed the file. Threads that write one path
-through the same filesystem instance take turns. Other instances and other
-clients do not wait, so two of them can still create two files with the same
-name.
+Writing to a known folder raises ``IsADirectoryError``. Writing to a known
+Google Workspace file or shortcut raises ``PermissionError``.
+
+PyDrive2 updates a known file by ID without checking its path first. If
+another client moves, renames or trashes it, the original file may receive
+the new content before PyDrive2 detects the change. PyDrive2 then looks for
+another target at the path and creates a file only if none is found.
+
+If another client may have changed the path, call ``fs.invalidate_cache(path)``
+and then ``fs.exists(path)`` before writing. Invalidating alone forgets the
+target and can lead to a duplicate. Writes to one path take turns within
+a filesystem instance. Coordinate writers across instances or processes
+to avoid races.
 
 ``cp_file()`` and ``mv()`` can replace an existing regular file. The old
 file goes to the trash after the copy or move succeeds. With
@@ -158,11 +160,7 @@ or remove it. After a move, the source is already at the destination.
 Listings
 --------
 
-The filesystem extra requires fsspec 2026.9.0 or newer. ``ls()`` defaults to
-``detail=False`` (returning path strings), unlike fsspec's general default
-and ``gdrive-fsspec`` (which default to ``detail=True``); pass
-``detail=True`` to receive entry dictionaries. Calling ``ls()`` on a file
-returns a single-element list for that file. Use
+The filesystem extra requires fsspec 2026.9.0 or newer. Use
 ``find(path, detail=True)`` to request metadata. The second positional
 argument specifies traversal depth. Directory names returned by ``ls()``
 and ``info()`` end in a slash. ``find(withdirs=True)`` returns directory
@@ -187,7 +185,7 @@ Drive limits the exported content to 10 MB. If Drive refuses an export
 because it is too large, the requested format is unavailable, or downloading
 that item is restricted, a direct read raises
 :class:`~pydrive2.files.FileNotDownloadableError` (a ``RuntimeError``
-subclass, not an ``OSError``).
+subclass).
 
 Listings show Drive's names, so ``cat_file()`` reads every path that
 ``ls()`` or ``find()`` returns. When ``get()`` names a local file after
@@ -228,12 +226,9 @@ depth limit applies across shortcuts. A shortcut to a missing or
 inaccessible target is also skipped when discovered in a folder.
 Reading a folder shortcut as bytes raises ``FileNotDownloadableError``.
 
-Calling ``get_file(rpath, lpath)`` directly still exports Google Docs,
-Sheets, Slides and Drawings and follows file shortcuts, but it writes to
-``lpath`` as given without appending an export extension and does not follow
-folder shortcuts (calling ``get_file()`` on a folder shortcut raises
-``FileNotDownloadableError``, while a real folder creates the local
-directory ``lpath``).
+``get_file(rpath, lpath)`` uses the exact local name you supply, even for
+exports. It follows file shortcuts, creates a local directory for a real
+folder and raises ``FileNotDownloadableError`` for a folder shortcut.
 
 To read a Doc in another format, use the core API, for example
 ``drive.CreateFile({"id": doc_id}).GetContentString(mimetype="text/plain")``.
@@ -430,20 +425,12 @@ You can also pass the service-account key as a JSON string.
 If your service account uses `domain-wide delegation`_, set
 ``client_user_email`` to the email address of the user it should act as.
 
-Existing GoogleAuth
-~~~~~~~~~~~~~~~~~~~
+Reusing a login
+~~~~~~~~~~~~~~~
 
-Pass an already-configured :class:`~pydrive2.auth.GoogleAuth` instance as
-``google_auth`` to reuse its credentials and ``http_timeout``:
-
-.. code-block:: python
-
-    from pydrive2.auth import GoogleAuth
-    from pydrive2.fs import GDriveFileSystem
-
-    gauth = GoogleAuth()
-    gauth.LocalWebserverAuth()
-    fs = GDriveFileSystem("root", google_auth=gauth)
+If you already authenticated a :class:`~pydrive2.auth.GoogleAuth` instance,
+use ``GDriveFileSystem("root", google_auth=gauth)`` to reuse its credentials
+and timeout.
 
 Additional parameters
 ---------------------
@@ -455,9 +442,9 @@ Additional parameters
     Acknowledge the risk when downloading a file flagged as abusive.
     See :ref:`abusive-files`.
 :http_timeout (float | None):
-    Seconds a Drive request may make no progress before it fails
-    (default: 60). ``None`` waits without a limit. Used when the
-    filesystem signs in itself; ignored when ``google_auth`` is supplied.
+    Seconds a Drive request can go without progress before it fails
+    (default: 60). ``None`` waits indefinitely. A supplied ``google_auth``
+    keeps its own timeout.
 
 Using filesystem
 ----------------
@@ -469,9 +456,8 @@ Using filesystem
         for name in files:
             print(f"{parent}/{name}")
 
-``mkdir(path)`` defaults to ``create_parents=True`` (creating missing
-parents while still raising ``FileExistsError`` if ``path`` exists); pass
-``mkdir(path, create_parents=False)`` to require an existing parent.
+``mkdir(path)`` creates missing parents by default. Pass
+``create_parents=False`` to require an existing parent.
 ``makedirs(path, exist_ok=True)`` creates missing parents and accepts an
 existing directory. The filesystem caches directory IDs to speed up
 repeated lookups. After an external move or deletion, use
@@ -488,16 +474,14 @@ to ``fs.open()`` or ``fs.get_file()`` to take another number of bytes at a
 time. A download holds about two blocks in memory, whatever the size of
 the file. Closing a file before its end closes the connection.
 ``fs.head()``, ``fs.tail()`` and ``fs.cat_file(path, start, end)``
-download only the bytes they return, with three exceptions. On a
-filesystem opened at a file ID, or for a shortcut to a file (whose target
-size is not in the listing), a negative ``end`` downloads from ``start`` to
-the end of the file before slicing (for example, a positive ``start`` with a
-negative ``end`` reads through EOF). A read with ``compression`` downloads
-blocks from the beginning of the file. Drive exports a Google Workspace
-file whole. A writer buffers data locally, using a
-temporary file for larger uploads. Calling ``flush()`` flushes the
-local buffer. Closing the writer uploads the file to Drive and reports any
-upload error.
+request only the bytes they need, with a few exceptions. When the file
+size is unknown, as for a file shortcut or a bare ID, a negative ``end``
+can require reading through the end of the file. Compressed reads download
+blocks from the beginning. Drive exports Google Workspace files whole.
+
+Writers buffer data locally and use a temporary file for larger uploads.
+``flush()`` only flushes the local buffer. By default, closing the writer
+uploads the file and reports any upload error.
 
 Filesystem instance offers a large number of methods for getting information
 about and manipulating files, refer to fsspec docs on
