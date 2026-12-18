@@ -66,7 +66,7 @@ class DriveAdapter(requests.adapters.BaseAdapter):
             request.url,
             request.method,
             body=request.body,
-            headers=dict(request.headers),
+            headers=request.headers.copy(),
         )
         response = requests.Response()
         response.status_code = answer.status
@@ -127,14 +127,24 @@ def new_file(service_auth, run_folder):
 
 
 @pytest.fixture
-def mock_drive():
+def mock_drive(monkeypatch):
+    def unexpected_request(*args, **kwargs):
+        raise AssertionError("Unexpected real network request in mock_drive")
+
     def build(*responses, on_request=None, credentials=None):
+        # Install the guard when the mock is built. Some tests first capture
+        # a real exception from a local TLS server.
+        monkeypatch.setattr("httplib2.Http.request", unexpected_request)
+        monkeypatch.setattr(
+            requests.adapters.HTTPAdapter, "send", unexpected_request
+        )
         http = DriveHttpMock(responses, on_request)
         auth = GoogleAuth(settings_file=None)
         auth.credentials = credentials or Credentials(
             "test-token",
             granted_scopes=["https://www.googleapis.com/auth/drive"],
         )
+        auth.http = http
         auth.Authorize()
         auth.thread_local.http = http
         session = requests.Session()
