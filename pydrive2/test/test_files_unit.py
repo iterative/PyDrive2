@@ -510,6 +510,42 @@ def read_string(file, tmp_path, **kwargs):
     return file.GetContentString(**kwargs).encode()
 
 
+@pytest.mark.parametrize("read", [read_stream, read_disk])
+@pytest.mark.parametrize("acknowledge_abuse", [False, True])
+def test_download_passes_acknowledge_abuse(
+    mock_drive, tmp_path, read, acknowledge_abuse
+):
+    body = b"flagged-content"
+    drive, requests = mock_drive(
+        ({"status": "200", "content-length": str(len(body))}, body)
+    )
+    file = drive.CreateFile({"id": "abusive"})
+    assert read(file, tmp_path, acknowledge_abuse=acknowledge_abuse) == body
+    (download,) = requests
+    assert query(download)["acknowledgeAbuse"] == [
+        "true" if acknowledge_abuse else "false"
+    ]
+
+
+def test_get_content_file_reports_progress_for_each_chunk(
+    mock_drive, tmp_path
+):
+    drive, _ = mock_drive(
+        ({"status": "206", "content-range": "bytes 0-1/5"}, b"ab"),
+        ({"status": "206", "content-range": "bytes 2-3/5"}, b"cd"),
+        ({"status": "206", "content-range": "bytes 4-4/5"}, b"e"),
+    )
+    dest = tmp_path / "chunked.bin"
+    progress = []
+    drive.CreateFile({"id": "blob"}).GetContentFile(
+        dest,
+        callback=lambda done, total: progress.append((done, total)),
+        chunksize=2,
+    )
+    assert dest.read_bytes() == b"abcde"
+    assert progress == [(2, 5), (4, 5), (5, 5)]
+
+
 @pytest.mark.parametrize("read", [read_disk, read_stream, read_string])
 @pytest.mark.parametrize(
     ("source", "target"),
@@ -1119,39 +1155,3 @@ def test_get_list_after_a_thousand_files_keeps_under_1600_bytes_each(
     assert len(files) == 1000
     # CPython 3.11 retains about 1,530 bytes per file here (2,118 on main).
     assert kept / len(files) < 1600
-
-
-@pytest.mark.parametrize("read", [read_stream, read_disk])
-@pytest.mark.parametrize("acknowledge_abuse", [False, True])
-def test_download_passes_acknowledge_abuse(
-    mock_drive, tmp_path, read, acknowledge_abuse
-):
-    body = b"flagged-content"
-    drive, requests = mock_drive(
-        ({"status": "200", "content-length": str(len(body))}, body)
-    )
-    file = drive.CreateFile({"id": "abusive"})
-    assert read(file, tmp_path, acknowledge_abuse=acknowledge_abuse) == body
-    (download,) = requests
-    assert query(download)["acknowledgeAbuse"] == [
-        "true" if acknowledge_abuse else "false"
-    ]
-
-
-def test_get_content_file_reports_progress_for_each_chunk(
-    mock_drive, tmp_path
-):
-    drive, _ = mock_drive(
-        ({"status": "206", "content-range": "bytes 0-1/5"}, b"ab"),
-        ({"status": "206", "content-range": "bytes 2-3/5"}, b"cd"),
-        ({"status": "206", "content-range": "bytes 4-4/5"}, b"e"),
-    )
-    dest = tmp_path / "chunked.bin"
-    progress = []
-    drive.CreateFile({"id": "blob"}).GetContentFile(
-        dest,
-        callback=lambda done, total: progress.append((done, total)),
-        chunksize=2,
-    )
-    assert dest.read_bytes() == b"abcde"
-    assert progress == [(2, 5), (4, 5), (5, 5)]

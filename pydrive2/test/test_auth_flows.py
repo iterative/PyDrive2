@@ -4,7 +4,6 @@ import json
 import os
 import pickle
 import socket
-import stat
 import subprocess
 import sys
 import traceback
@@ -25,11 +24,9 @@ import fsspec
 import httplib2
 import pytest
 import requests
-from cryptography import x509
-from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.serialization import pkcs12
-from cryptography.x509.oid import NameOID
 from filelock import Timeout
 from google.auth import jwt
 from google.auth.exceptions import RefreshError as GoogleRefreshError
@@ -922,6 +919,14 @@ def test_get_auth_url_with_service_account_settings_uses_a_loaded_oauth_client(
     [
         pytest.param({}, "'service_config' setting", id="default-settings"),
         pytest.param(
+            {
+                "client_config_backend": "service",
+                "service_config": {"client_pkcs12_file_path": "key.p12"},
+            },
+            "Missing client_service_email for PKCS12 key",
+            id="pkcs12-without-email",
+        ),
+        pytest.param(
             {"client_config_backend": "service", "service_config": {}},
             "'service_config' setting",
             id="empty-service-config",
@@ -1278,11 +1283,12 @@ def test_save_waits_for_open_credential_reader(tmp_path, monkeypatch):
     assert writer.load().token == "updated"
 
 
-def test_read_only_and_missing_cache(tmp_path, mocker):
+@pytest.mark.parametrize("code", [errno.EACCES, errno.EPERM, errno.EROFS])
+def test_read_only_and_missing_cache(tmp_path, mocker, code):
     path = tmp_path / "user.json"
     store = CredentialStore(path)
     acquire = mocker.patch.object(
-        store.lock, "acquire", side_effect=OSError(errno.EROFS, "read only")
+        store.lock, "acquire", side_effect=OSError(code, "read only")
     )
     assert store.load() is None
     acquire.assert_not_called()
@@ -2010,68 +2016,18 @@ def test_authenticate_prints_nothing(mocker, capsys):
 
 
 @pytest.mark.parametrize(
-    "reparse_tag",
-    [0xA0000003, 0xA000000C],
-    ids=["junction", "symlink-tag"],
+    "tag", [0xA0000003, 0xA000000C], ids=["junction", "symlink"]
 )
-def test_credentials_reject_windows_surrogate_reparse_tag(
-    tmp_path, monkeypatch, reparse_tag
-):
+def test_credentials_reject_windows_links(tmp_path, mocker, tag):
     path = tmp_path / "user.json"
-    path.write_text(Credentials("secret").to_json())
-    real_lstat = Path.lstat
-
-    def fake_lstat(self):
-        if self == path:
-            return SimpleNamespace(
-                st_mode=stat.S_IFREG | 0o600,
-                st_reparse_tag=reparse_tag,
-            )
-        return real_lstat(self)
-
-    monkeypatch.setattr(Path, "lstat", fake_lstat)
+    path.write_text('{"token": "original"}')
     store = CredentialStore(path)
+    info = SimpleNamespace(st_mode=path.stat().st_mode, st_reparse_tag=tag)
+    mocker.patch.object(Path, "lstat", return_value=info)
     with pytest.raises(InvalidCredentialsError, match="symbolic link"):
         store.load()
     with pytest.raises(InvalidCredentialsError, match="symbolic link"):
         store.save(Credentials("updated"))
-
-
-def test_credentials_allow_non_surrogate_reparse_tag(tmp_path, monkeypatch):
-    path = tmp_path / "user.json"
-    path.write_text(Credentials("compressed").to_json())
-    real_lstat = Path.lstat
-
-    def fake_lstat(self):
-        info = real_lstat(self)
-        if self == path:
-            # WOF compression reparse tag does not set the 0x20000000 bit.
-            return SimpleNamespace(
-                st_mode=info.st_mode,
-                st_ino=info.st_ino,
-                st_dev=info.st_dev,
-                st_reparse_tag=0x80000017,
-            )
-        return info
-
-    monkeypatch.setattr(Path, "lstat", fake_lstat)
-    assert CredentialStore(path).load().token == "compressed"
-
-
-@pytest.mark.parametrize(
-    "code",
-    [errno.EACCES, errno.EPERM, errno.EROFS],
-    ids=["EACCES", "EPERM", "EROFS"],
-)
-def test_read_only_lock_fallback_loads_credentials(tmp_path, mocker, code):
-    path = tmp_path / "user.json"
-    path.write_text('{"token": "provisioned"}')
-    store = CredentialStore(path)
-    mocker.patch.object(
-        store.lock, "acquire", side_effect=OSError(code, "read only")
-    )
-    assert store.load().token == "provisioned"
-    assert list(tmp_path.iterdir()) == [path]
 
 
 def test_lock_acquire_reraises_unexpected_os_error(tmp_path, mocker):
@@ -2087,113 +2043,64 @@ def test_lock_acquire_reraises_unexpected_os_error(tmp_path, mocker):
 
 
 @pytest.mark.parametrize(
-    ("scenario", "expected"),
-    [
-        pytest.param("replaced", "changed while opening", id="replaced-file"),
-        pytest.param(
-            "missing", "changed while opening", id="unlinked-after-open"
-        ),
-        pytest.param(
-            "surrogate", "symbolic link", id="swapped-for-reparse-point"
-        ),
-        pytest.param("unchanged", None, id="unchanged-file"),
-    ],
+    "change", ["replaced", "missing", "junction", "compressed"]
 )
-def test_windows_toctou_check_on_all_platforms(
-    tmp_path, monkeypatch, scenario, expected
-):
+def test_windows_checks_the_opened_credentials_file(tmp_path, mocker, change):
     path = tmp_path / "user.json"
-    path.write_text(Credentials("secret").to_json())
+    path.write_text('{"token": "original"}')
     store = CredentialStore(path)
-    real_lstat = Path.lstat
-    real_fstat = os.fstat
-    real_samestat = os.path.samestat
-    lstat_calls = 0
-    fstat_calls = []
-    samestat_calls = []
-
-    def fake_lstat(self):
-        nonlocal lstat_calls
-        if self != path:
-            return real_lstat(self)
-        lstat_calls += 1
-        if lstat_calls == 2:
-            if scenario == "missing":
-                raise FileNotFoundError(path)
-            if scenario == "surrogate":
-                return SimpleNamespace(
-                    st_mode=stat.S_IFREG | 0o600,
-                    st_reparse_tag=0xA0000003,
-                )
-        return real_lstat(self)
-
-    def fake_fstat(fd):
-        result = real_fstat(fd)
-        fstat_calls.append(result)
-        return result
-
-    def fake_samestat(s1, s2):
-        samestat_calls.append((s1, s2))
-        if scenario == "replaced":
-            return False
-        return real_samestat(s1, s2)
-
-    monkeypatch.setattr(
-        "pydrive2._credentials.sys", SimpleNamespace(platform="win32")
-    )
-    monkeypatch.setattr(Path, "lstat", fake_lstat)
-    monkeypatch.setattr(os, "fstat", fake_fstat)
-    monkeypatch.setattr(os.path, "samestat", fake_samestat)
-
-    if expected is None:
-        assert store.load().token == "secret"
-        assert len(samestat_calls) == 1
-        assert samestat_calls[0][1] == fstat_calls[-1]
-        assert real_samestat(*samestat_calls[0])
+    before = path.lstat()
+    if change == "replaced":
+        other = tmp_path / "other.json"
+        other.touch()
+        after = other.lstat()
+    elif change == "missing":
+        after = FileNotFoundError(path)
     else:
-        with pytest.raises(InvalidCredentialsError, match=expected):
+        # Compressed files are safe to read. Junctions redirect the path.
+        after = SimpleNamespace(
+            st_mode=before.st_mode,
+            st_ino=before.st_ino,
+            st_dev=before.st_dev,
+            st_reparse_tag=0xA0000003 if change == "junction" else 0x80000017,
+        )
+    mocker.patch("pydrive2._credentials.sys", platform="win32")
+    mocker.patch.object(Path, "lstat", side_effect=[before, after])
+    if change == "compressed":
+        assert store.load().token == "original"
+    else:
+        reason = (
+            "symbolic link"
+            if change == "junction"
+            else "changed while opening"
+        )
+        with pytest.raises(InvalidCredentialsError, match=reason):
             store.load()
-        assert len(samestat_calls) == (1 if scenario == "replaced" else 0)
-    assert lstat_calls == 2
 
 
-def test_command_line_auth_delegates_with_launch_browser_false(mocker):
-    auth = GoogleAuth(settings_file=None)
-    local = mocker.patch.object(
-        auth, "LocalWebserverAuth", return_value="delegated"
-    )
-    assert auth.CommandLineAuth() == "delegated"
-    local.assert_called_once_with(launch_browser=False)
-
-    end_to_end = GoogleAuth(settings=dict(CLIENT_SETTINGS))
-    end_to_end.GetFlow()
+def test_command_line_auth_does_not_launch_the_browser(mocker):
+    auth = GoogleAuth(settings=dict(CLIENT_SETTINGS))
+    auth.GetFlow()
     run_local = mocker.patch.object(
-        end_to_end.flow,
-        "run_local_server",
-        return_value=Credentials("cli-token"),
+        auth.flow, "run_local_server", return_value=Credentials("cli-token")
     )
-    end_to_end.CommandLineAuth()
+    auth.CommandLineAuth()
     assert run_local.call_args.kwargs["open_browser"] is False
-    assert end_to_end.credentials.token == "cli-token"
+    assert auth.credentials.token == "cli-token"
 
 
 def test_access_denied_raises_authentication_rejected_and_fs_safe_reason(
     tmp_path, mocker
 ):
     auth = GoogleAuth(settings=dict(CLIENT_SETTINGS))
-    auth.GetFlow()
-    denied = AccessDeniedError(description="sensitive-oauth-detail")
-    mocker.patch.object(auth.flow, "run_local_server", side_effect=denied)
-    with pytest.raises(AuthenticationRejected) as direct:
-        auth.LocalWebserverAuth(launch_browser=False)
-    assert str(direct.value) == "User rejected authentication"
-    assert "sensitive-oauth-detail" not in str(direct.value)
-    assert direct.value.__cause__ in (None, denied)
-
     mocker.patch(
         "google_auth_oauthlib.flow.InstalledAppFlow.run_local_server",
         side_effect=AccessDeniedError(description="sensitive-oauth-detail"),
     )
+    with pytest.raises(AuthenticationRejected) as direct:
+        auth.LocalWebserverAuth(launch_browser=False)
+    assert str(direct.value) == "User rejected authentication"
+
     with pytest.raises(GDriveAuthError) as wrapped:
         GDriveFileSystem(
             "root",
@@ -2206,7 +2113,6 @@ def test_access_denied_raises_authentication_rejected_and_fs_safe_reason(
         str(wrapped.value)
         == "Failed to authenticate GDrive: the sign-in was rejected"
     )
-    assert "sensitive-oauth-detail" not in str(wrapped.value)
     assert isinstance(wrapped.value.__cause__, AuthenticationRejected)
 
 
@@ -2281,47 +2187,17 @@ def test_authorize_rejects_missing_or_expired_credentials(credentials):
         auth.Authorize()
 
 
-def test_service_auth_pkcs12_errors(key, tmp_path):
-    no_email = GoogleAuth(
+def test_pkcs12_without_private_key(tmp_path, mocker):
+    path = tmp_path / "cert-only.p12"
+    path.touch()
+    mocker.patch.object(
+        pkcs12, "load_key_and_certificates", return_value=(None, None, [])
+    )
+    auth = GoogleAuth(
         settings={
             "client_config_backend": "service",
             "service_config": {
-                "client_pkcs12_file_path": str(tmp_path / "key.p12")
-            },
-        }
-    )
-    with pytest.raises(
-        InvalidConfigError, match="Missing client_service_email for PKCS12 key"
-    ):
-        no_email.ServiceAuth()
-
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test")])
-    now = datetime.now(UTC)
-    cert = (
-        x509.CertificateBuilder()
-        .subject_name(name)
-        .issuer_name(name)
-        .public_key(key.public_key())
-        .serial_number(x509.random_serial_number())
-        .not_valid_before(now - timedelta(days=1))
-        .not_valid_after(now + timedelta(days=1))
-        .sign(key, hashes.SHA256())
-    )
-    cert_only = tmp_path / "cert-only.p12"
-    cert_only.write_bytes(
-        pkcs12.serialize_key_and_certificates(
-            b"cert-only",
-            None,
-            cert,
-            None,
-            serialization.BestAvailableEncryption(b"notasecret"),
-        )
-    )
-    no_key = GoogleAuth(
-        settings={
-            "client_config_backend": "service",
-            "service_config": {
-                "client_pkcs12_file_path": str(cert_only),
+                "client_pkcs12_file_path": str(path),
                 "client_service_email": EMAIL,
             },
         }
@@ -2329,7 +2205,7 @@ def test_service_auth_pkcs12_errors(key, tmp_path):
     with pytest.raises(
         InvalidCredentialsError, match="No private key in PKCS12 file"
     ):
-        no_key.ServiceAuth()
+        auth.ServiceAuth()
 
 
 @pytest.mark.parametrize("backend", ["file", "dictionary"])

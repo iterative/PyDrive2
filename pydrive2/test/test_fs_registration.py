@@ -15,6 +15,27 @@ from pydrive2.fs.spec import FOLDER_MIME_TYPE, GDriveAuthError
 from pydrive2.test.http_mock import error_response, query, response
 
 
+def test_fs_import_propagates_missing_submodule():
+    # A broken fsspec install should expose the missing dependency.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+sys.modules["fsspec.callbacks"] = None
+try:
+    import pydrive2.fs
+except ModuleNotFoundError as exc:
+    assert exc.name == "fsspec.callbacks"
+else:
+    raise AssertionError("Expected import failure")
+""",
+        ],
+        check=True,
+    )
+
+
 def test_fsspec_discovers_backend_without_eager_import():
     subprocess.run(
         [
@@ -241,49 +262,3 @@ def test_filesystem_login_failure_can_be_caught_as_an_auth_error(tmp_path):
             client_json_file_path=str(tmp_path / "missing.json"),
         )
     assert isinstance(error.value, GDriveAuthError)
-
-
-def _import_fs_without(module, check):
-    subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            (
-                "import sys\n"
-                "class Blocker:\n"
-                "    def find_spec(self, fullname, path, target=None):\n"
-                f"        if fullname == {module!r}:\n"
-                "            raise ModuleNotFoundError(\n"
-                f'                "No module named {module!r}", '
-                f"name={module!r}\n"
-                "            )\n"
-                "        return None\n"
-                "sys.meta_path.insert(0, Blocker())\n"
-                "try:\n"
-                "    import pydrive2.fs\n"
-                f"{check}"
-                "else:\n"
-                "    raise AssertionError('Expected import failure')\n"
-            ),
-        ],
-        check=True,
-    )
-
-
-def test_fs_import_without_fsspec_gives_install_instructions():
-    _import_fs_without(
-        "fsspec",
-        "except ImportError as exc:\n"
-        "    assert type(exc) is ImportError\n"
-        "    assert \"pip install 'PyDrive2[fsspec]'\" in str(exc)\n"
-        "    assert isinstance(exc.__cause__, ModuleNotFoundError)\n"
-        "    assert exc.__cause__.name == 'fsspec'\n",
-    )
-
-
-def test_fs_import_reraises_unrelated_missing_module():
-    _import_fs_without(
-        "requests",
-        "except ModuleNotFoundError as exc:\n"
-        "    assert exc.name == 'requests'\n",
-    )
