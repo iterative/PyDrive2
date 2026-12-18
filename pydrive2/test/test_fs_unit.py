@@ -50,7 +50,7 @@ from pydrive2.files import (
     FileNotDownloadableError,
 )
 from pydrive2.fs import GDriveFileSystem
-from pydrive2.fs.spec import FOLDER_MIME_TYPE
+from pydrive2.fs.spec import _NAME_FIELDS, FOLDER_MIME_TYPE
 from pydrive2.fs.utils import IterStream
 from pydrive2.test.http_mock import error_response, query, response
 
@@ -4558,6 +4558,55 @@ def test_transfer_glob_requests_integrity_fields_only_for_downloads(
     assert "size" in fields and "md5Checksum" in fields
 
 
+@pytest.mark.parametrize("detail", [False, True])
+def test_glob_matches_ls_and_find_file_metadata(mock_drive, detail):
+    file = TEXT_FILE
+    if detail:
+        file = dict(
+            file, size="4", md5Checksum=hashlib.md5(b"data").hexdigest()
+        )
+    candidates = listing(file)
+    drive, requests = mock_drive(candidates, candidates, candidates)
+    fs = filesystem(drive)
+
+    result = fs.glob("root/*.txt", detail=detail)
+    assert list(result) == ["root/a.txt"]
+    assert result == fs.find("root", detail=detail)
+    entries = list(result.values()) if detail else result
+    assert entries == fs.ls("root", detail=detail)
+
+    glob, find, ls = requests
+    fields = query(glob)["fields"]
+    assert fields == query(find)["fields"] == query(ls)["fields"]
+    for field in ("size", "md5Checksum", "shortcutDetails"):
+        assert (field in fields[0]) == detail
+
+
+def test_glob_directory_pattern_and_literal_path(mock_drive):
+    drive, requests = mock_drive(
+        listing(TEXT_FILE, folder("sub", "S")), listing(TEXT_FILE)
+    )
+    fs = filesystem(drive)
+
+    assert fs.glob("root/*/") == ["root/sub"]
+    assert query(requests[0])["fields"] == [_NAME_FIELDS]
+    assert fs.glob("root/a.txt") == ["root/a.txt"]
+
+
+def test_rm_glob_requests_name_fields_only(mock_drive, mocker):
+    drive, requests = mock_drive(
+        listing(dict(TEXT_FILE, name="other.csv", id="B"), TEXT_FILE)
+    )
+    fs = filesystem(drive)
+    remove = mocker.patch.object(fs, "rm_file")
+
+    fs.rm("root/*.txt")
+
+    remove.assert_called_once_with("root/a.txt")
+    (glob_list,) = requests
+    assert query(glob_list)["fields"] == [_NAME_FIELDS]
+
+
 @pytest.mark.parametrize("folder_id", ["0", "Z"])
 def test_copy_of_a_glob_checks_the_type_of_the_lowest_same_name_id(
     mock_drive, folder_id
@@ -4595,7 +4644,8 @@ def test_get_after_a_subclass_changes_glob_downloads_only_its_matches(
     assert len(requests) == 2
 
 
-def test_transfer_glob_preserves_metadata_for_an_overridden_find(mock_drive):
+@pytest.mark.parametrize("operation", ["glob", "copy"])
+def test_glob_preserves_metadata_for_an_overridden_find(mock_drive, operation):
     class NonemptyFileSystem(GDriveFileSystem):
         def find(self, *args, detail=False, **kwargs):
             paths = super().find(*args, detail=detail, **kwargs)
@@ -4605,18 +4655,23 @@ def test_transfer_glob_preserves_metadata_for_an_overridden_find(mock_drive):
                 }
             return paths
 
-    drive, requests = mock_drive(
+    responses = [
         listing(
             dict(TEXT_FILE, size="4"),
             dict(TEXT_FILE, id="B", name="empty", size="0"),
-        ),
-        response({"id": "copy"}),
-    )
+        )
+    ]
+    if operation == "copy":
+        responses.append(response({"id": "copy"}))
+    drive, requests = mock_drive(*responses)
     fs = NonemptyFileSystem(
         "root", google_auth=drive.auth, skip_instance_cache=True
     )
-    fs.copy("root/*", ["root/out"])
-    assert urlsplit(requests[-1][0]).path == "/drive/v3/files/A/copy"
+    if operation == "glob":
+        assert fs.glob("root/*") == ["root/a.txt"]
+    else:
+        fs.copy("root/*", ["root/out"])
+        assert urlsplit(requests[-1][0]).path == "/drive/v3/files/A/copy"
     assert "size" in query(requests[0])["fields"][0]
 
 

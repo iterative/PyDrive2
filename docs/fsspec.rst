@@ -151,11 +151,16 @@ or remove it. After a move, the source is already at the destination.
 Listings
 --------
 
-The filesystem extra requires fsspec 2026.9.0 or newer. Use
-``find(path, detail=True)`` to request metadata. The second positional
-argument specifies traversal depth. Directory names returned by ``ls()``
-and ``info()`` end in a slash. ``find(withdirs=True)`` returns directory
-paths without a trailing slash, like fsspec's other traversal methods.
+The filesystem extra requires fsspec 2026.9.0 or newer. By default,
+``ls()``, ``find()`` and ``glob()`` return paths. Pass ``detail=True`` to
+include file size and checksum when available. For example,
+``fs.glob("root/*.csv", detail=True)`` maps matching paths to their
+metadata, as ``find()`` does. Detailed ``ls()`` returns a list of entries.
+The second positional argument to ``find()`` specifies traversal depth.
+
+Directory names returned by ``ls()`` and ``info()`` end in a slash.
+``find(withdirs=True)`` returns directory paths without a trailing slash,
+like fsspec's other traversal methods.
 When several Drive items share a path, detailed ``find()`` reports the
 matching file with the lowest Drive ID. With ``withdirs=True``, folders
 also participate in that choice, as they do in ``info()``. The search
