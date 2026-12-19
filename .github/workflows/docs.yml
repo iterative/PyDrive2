@@ -4,35 +4,55 @@ on:
   push:
     branches: [main]
   pull_request:
+  release:
+    types: [published]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # setuptools-scm uses release tags to version the installed package.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Build
+        run: |
+          pip install -U -r docs/requirements.txt
+          pip install ".[fsspec]"
+          sphinx-build -W --keep-going docs dist/site -b dirhtml -a
+
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+        with:
+          name: docs-site
+          path: dist/site
+
+  publish:
+    needs: build
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     permissions:
       contents: write
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v7
-      with:
-        # setuptools-scm uses release tags to version the installed package.
-        fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        with:
+          name: docs-site
+          path: dist/site
 
-    - uses: actions/setup-python@v7
-      with:
-        python-version: '3.12'
-
-    - name: Build
-      run: |
-        pip install -U -r docs/requirements.txt
-        pip install ".[fsspec]"
-        sphinx-build -W --keep-going docs dist/site -b dirhtml -a
-
-    - name: Publish
-      if: ${{ github.event_name == 'push' && github.ref_name == 'main' }}
-      uses: peaceiris/actions-gh-pages@v4
-      with:
-        github_token: ${{ secrets.GITHUB_TOKEN }}
-        publish_dir: dist/site
+      - name: Publish
+        uses: peaceiris/actions-gh-pages@84c30a85c19949d7eee79c4ff27748b70285e453 # v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: dist/site
