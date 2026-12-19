@@ -96,8 +96,8 @@ Filesystem paths and listings
   unsupported open modes now raise ``ValueError``.
 
 The filesystem caches folders returned by ``ls()``. If another client
-moves or removes a folder, list its parent again or call
-``fs.invalidate_cache("root/data")`` before checking the old path.
+moves or removes a folder, use ``fs.exists("root/data", refresh=True)``
+to check its old path against Drive. This also rechecks parent folders.
 
 Creating and removing folders
 -----------------------------
@@ -125,9 +125,15 @@ the filesystem has written, copied or looked up by path. An unknown path
 still creates a file and can produce a duplicate. To replace a file from
 another process, call ``fs.exists(path)`` before writing.
 
-``flush()`` now flushes only the local buffer. Use a ``with`` block and
-handle upload errors around the whole block. By default the upload
-happens when the writer closes.
+``flush()`` now flushes only the local buffer. Use a
+``with fs.open(path, "wb") as writer:`` block. A successful exit uploads
+the file. An exception leaving the block discards the unfinished write. Handle
+upload errors around the whole block. Calling ``close()`` explicitly
+also uploads the file.
+
+Use ``fs.open()`` to avoid uploading partial data. The top-level
+``fsspec.open()`` wrapper calls ``close()`` even on failure. Drive writes
+do not support fsspec transactions or ``autocommit=False``.
 
 Call ``fs.cp_file(src, dst)`` to work with both versions. For keyword
 calls, change ``lpath`` and ``rpath`` to ``path1`` and ``path2``.

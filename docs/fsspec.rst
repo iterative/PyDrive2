@@ -117,11 +117,12 @@ another client moves, renames or trashes it, the original file may receive
 the new content before PyDrive2 detects the change. PyDrive2 then looks for
 another target at the path and creates a file only if none is found.
 
-If another client may have changed the path, call ``fs.invalidate_cache(path)``
-and then ``fs.exists(path)`` before writing. Invalidating alone forgets the
-target and can lead to a duplicate. Writes to one path take turns within
-a filesystem instance. Coordinate writers across instances or processes
-to avoid races.
+If another client may have changed the file or moved a parent folder,
+call ``fs.exists(path, refresh=True)`` before writing. This checks the path
+against Drive and remembers the current file. Calling
+``fs.invalidate_cache(path)`` alone forgets the target and can lead to a
+duplicate. Writes to one path take turns within a filesystem instance.
+Coordinate writers across instances or processes to avoid races.
 
 ``cp_file()`` and ``mv()`` can replace an existing regular file. The old
 file goes to the trash after the copy or move succeeds. With
@@ -172,6 +173,9 @@ visits every matching folder. If a file and a folder both match the
 starting path, the default ``withdirs=False`` lists only files inside
 the folder.
 
+Each path appears once in ``find()``. A listing from ``ls()`` can contain
+several entries with the same name.
+
 .. _fsspec-google-files:
 
 Google files and shortcuts
@@ -187,8 +191,8 @@ that item is restricted, a direct read raises
 :class:`~pydrive2.files.FileNotDownloadableError` (a ``RuntimeError``
 subclass).
 
-Listings show Drive's names, so ``cat_file()`` reads every path that
-``ls()`` or ``find()`` returns. When ``get()`` names a local file after
+Listings show Drive's names. Pass the listed file path to ``cat_file()``
+without adding an extension. When ``get()`` names a local file after
 the Drive item, it adds the extension. This also applies when an explicitly
 supplied destination has the same basename as the Drive item. A different
 local basename is used as given.
@@ -238,14 +242,13 @@ Directory cache
 
 Named directory lookups reuse cached Drive IDs. Listing a parent refreshes
 the folders seen under that parent. If a listing discovers a folder under
-a new name, its cached children follow the folder's Drive ID. If another
-client moves, trashes, or deletes a folder, call
-``fs.invalidate_cache("root/empty")`` before looking up its old path again.
-The next lookup checks Drive for all folders with that name, including any
-same-name folder that still exists.
+a new name, its cached children follow the folder's Drive ID.
 
-For a known named folder, ``info()`` and ``isdir()`` can answer from the
-cached ID without contacting Drive.
+For a known folder, ``info()`` and ``isdir()`` can answer from the cache.
+To check the current path and its parent folders, pass ``refresh=True``
+to ``exists()``, ``info()`` or ``ls()``. For example, after someone replaces
+``root/data``, use ``fs.ls("root/data/reports", refresh=True)`` to list
+the reports in the new folder.
 
 Between calls the filesystem keeps folder IDs and the files that writes
 can replace (see `Writing files`_). ``invalidate_cache(path)`` forgets the
@@ -474,14 +477,14 @@ to ``fs.open()`` or ``fs.get_file()`` to take another number of bytes at a
 time. A download holds about two blocks in memory, whatever the size of
 the file. Closing a file before its end closes the connection.
 ``fs.head()``, ``fs.tail()`` and ``fs.cat_file(path, start, end)``
-request only the bytes they need, with a few exceptions. When the file
-size is unknown, as for a file shortcut or a bare ID, a negative ``end``
-can require reading through the end of the file. Compressed reads download
-blocks from the beginning. Drive exports Google Workspace files whole.
-
-Writers buffer data locally and use a temporary file for larger uploads.
-``flush()`` only flushes the local buffer. By default, closing the writer
-uploads the file and reports any upload error.
+request only the bytes they need, with a few exceptions. If the size
+is unknown, a negative ``end`` can require reading through the end of the
+file, for example when reading by ID. A read with ``compression`` downloads
+blocks from the beginning of the file. Drive exports a Google Workspace
+file whole. A writer buffers data locally, using a
+temporary file for larger uploads. Calling ``flush()`` flushes the
+local buffer. Closing the writer uploads the file to Drive and reports any
+upload error.
 
 Filesystem instance offers a large number of methods for getting information
 about and manipulating files, refer to fsspec docs on
