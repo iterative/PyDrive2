@@ -7998,7 +7998,7 @@ def test_mv_of_bare_mount_into_child_path_raises(
     mock_drive, mount_id, mime_type, exc_type, expected_errno, filename
 ):
     drive, requests = mock_drive(
-        response({"id": mount_id, "mimeType": mime_type})
+        response({"id": mount_id, "mimeType": mime_type, "parents": ["P"]})
     )
     with pytest.raises(exc_type) as error:
         filesystem(drive, mount_id).mv(mount_id, f"{mount_id}/sub")
@@ -8257,7 +8257,7 @@ class _StatefulDriveHttp:
                     {"files": matched}
                 )
             if method == "POST" and path.endswith(("/copy", "/files")):
-                new_id = payload["id"]
+                new_id = payload.get("id") or self.next_ids.pop(0)
                 new_item = {
                     "id": new_id,
                     "name": payload["name"],
@@ -8383,6 +8383,9 @@ def test_replacement_cleanup_coordinates_with_concurrent_move_of_old_target(
 
     assert fs._get_item_id("root/dir/saved") == "A"
     assert fs._get_item_id("root/dir/dst") == expected_dst_id
+    assert not fs._item_busy
+    assert not fs._item_left
+    assert not fs._item_scopes
 
 
 @pytest.mark.parametrize("operation", ["mv", "cp_file"])
@@ -8482,11 +8485,11 @@ def test_concurrent_move_waits_for_in_flight_cleanup_and_moves_replacement(
     real_delete = fs._gdrive_delete_file
     real_claim = fs._claim_item
 
-    def pause_in_cleanup(item_id, *, empty_directory=None):
+    def pause_in_cleanup(item_id, *args, **kwargs):
         if item_id == "A":
             cleanup_started.set()
             claim_reached.wait(timeout=5)
-        return real_delete(item_id, empty_directory=empty_directory)
+        return real_delete(item_id, *args, **kwargs)
 
     @contextmanager
     def sync_move_claim(item_id, path, since_seq, *, allow_reentrant=False):
@@ -8563,15 +8566,62 @@ def test_reentrant_mv_during_replacement_cleanup_does_not_livelock(
     reentered = False
     real_delete = fs._gdrive_delete_file
 
-    def delete_with_reentrant_mv(item_id, *, empty_directory=None):
+    def delete_with_reentrant_mv(item_id, *args, **kwargs):
         nonlocal reentered
         if item_id == "A" and not reentered:
             reentered = True
             fs.mv("root/dir/dst", "root/dir/saved")
-        return real_delete(item_id, empty_directory=empty_directory)
+        return real_delete(item_id, *args, **kwargs)
 
     monkeypatch.setattr(fs, "_gdrive_delete_file", delete_with_reentrant_mv)
     fs.mv("root/dir/src", "root/dir/dst")
     assert reentered
     assert "A" not in http.items
     assert http.items["B"]["name"] == "dst"
+
+
+@pytest.mark.parametrize("operation", ["mv", "cp_file"])
+@pytest.mark.parametrize("trash_only", [True, False])
+def test_replacement_cleans_up_file_moved_into_destination_before_lookup(
+    mock_drive, monkeypatch, operation, trash_only
+):
+    fs, drive, http = _stateful_fs(
+        mock_drive, dst_id="O", trash_only=trash_only
+    )
+    http.items["A"] = dict(
+        WRITTEN_FILE, name="incoming", id="A", parents=["D"]
+    )
+
+    before_lookup = Event()
+    moved_in = Event()
+    real_lookup_replacement = fs._lookup_replacement
+
+    def pause_first_dst_lookup(path):
+        if path == "dir/dst" and not before_lookup.is_set():
+            before_lookup.set()
+            assert moved_in.wait(timeout=5)
+        return real_lookup_replacement(path)
+
+    monkeypatch.setattr(fs, "_lookup_replacement", pause_first_dst_lookup)
+
+    def move_into_dst():
+        drive.auth.thread_local.http = http
+        assert before_lookup.wait(timeout=5)
+        try:
+            fs.mv("root/dir/incoming", "root/dir/dst")
+        finally:
+            moved_in.set()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(move_into_dst)
+        getattr(fs, operation)("root/dir/src", "root/dir/dst")
+        future.result(timeout=5)
+
+    expected_dst_id = "B" if operation == "mv" else "C"
+    if trash_only:
+        assert http.items["A"].get("trashed") is True
+    else:
+        assert "A" not in http.items
+    assert not http.items[expected_dst_id].get("trashed")
+    assert http.items[expected_dst_id]["name"] == "dst"
+    assert fs._get_item_id("root/dir/dst") == expected_dst_id
