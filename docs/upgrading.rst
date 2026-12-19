@@ -5,8 +5,13 @@ PyDrive2 2.0 requires Python 3.11 or newer, authenticates with google-auth,
 and uses Google Drive API v3. Drive file and folder IDs remain valid.
 The optional filesystem backend requires fsspec 2026.9.0 or newer.
 
-PyDrive2 no longer installs ``appdirs``, ``funcy`` or ``tqdm``. If your
-project imports one of them, add it to your own dependencies.
+Review any dependency pins carried over from 1.x. If you use
+``oauth2client``, ``pyOpenSSL``, ``appdirs``, ``funcy`` or ``tqdm``, add them
+to your own dependencies. PyDrive2 no longer installs them. The wheel
+also omits ``pydrive2.test``.
+
+If you use ``gdrive-fsspec``, installing PyDrive2 changes which backend
+handles ``gdrive://`` URLs. See :doc:`fsspec` to select a backend explicitly.
 
 Credentials
 -----------
@@ -25,6 +30,23 @@ forward the callback port or sign in locally and transfer the saved credentials.
 After sign-in, ``gauth.credentials`` is a google-auth credentials object.
 If you read the access token directly, change
 ``gauth.credentials.access_token`` to ``gauth.credentials.token``.
+
+For a custom web login, keep the same ``GoogleAuth`` instance from
+``GetAuthUrl()`` through ``Auth(code)``. Its ``InstalledAppFlow`` holds the
+PKCE verifier needed for the callback. See :doc:`oauth`.
+
+After ``Authorize()``, ``gauth.http`` and the result of
+``gauth.Get_Http_Object()`` are ``google_auth_httplib2.AuthorizedHttp``
+wrappers. Access the underlying ``httplib2.Http`` through ``.http``.
+
+Catch ``pydrive2.auth.RefreshError`` if Google rejects a token refresh
+during an API request or streaming download.
+
+Only signed-in user credentials can be saved. Saving service-account
+credentials or ``None``, or loading malformed or 1.x credentials, raises
+``InvalidCredentialsError``. A missing or empty cache leaves
+``gauth.credentials`` set to ``None``. Give PyDrive2 write access to the
+cache directory so it can lock and replace the token file.
 
 A settings file that cannot be read or parsed now raises ``SettingsError``.
 It used to be ignored, and the default settings were used. A path that you
@@ -52,69 +74,90 @@ account its own cache, pass ``save_credentials_file`` or
 file. Changing these on an existing instance raises ``InvalidConfigError``
 at the next sign-in, ``Refresh()``, load or save.
 
-Drive requests and token refreshes now use a socket timeout of 60 seconds:
-a connection that makes no progress for that long fails. They used to wait
-without a limit. Pass ``GoogleAuth(http_timeout=None)`` to keep the old
-behaviour. The browser sign-in is not covered.
+Drive requests and token refreshes now time out after 60 seconds without
+progress. Pass ``GoogleAuth(http_timeout=None)`` to keep waiting without
+a limit. This setting does not cover browser sign-in.
 
 .. _filesystem-directory-lookups:
 
-Filesystem directories
-----------------------
+Filesystem paths and listings
+-----------------------------
+
+- ``ls(path)`` still returns paths by default. Listing a file now returns
+  one entry for that file, including when mounted at its ID. In 1.x the
+  result was empty.
+- Use ``fs.find(path, detail=True)`` to request metadata. The second
+  positional argument now sets ``maxdepth``, so ``fs.find(path, True)``
+  raises ``TypeError``.
+- For a trashed file or folder ID, ``exists()`` returns ``False`` and
+  ``info()`` raises ``FileNotFoundError``. Drive may still allow a file to
+  be read by ID.
+- Paths outside the mount, missing filenames on creation and
+  unsupported open modes now raise ``ValueError``.
+
+The filesystem caches folders returned by ``ls()``. If another client
+moves or removes a folder, use ``fs.exists("root/data", refresh=True)``
+to check its old path against Drive. This also rechecks parent folders.
+
+Creating and removing folders
+-----------------------------
 
 ``fs.mkdir(path)`` and ``fs.makedirs(path)`` now create folders on Drive.
 Both raise ``FileExistsError`` if the folder already exists. Use
 ``fs.makedirs(path, exist_ok=True)`` when repeating a setup step.
 
-Non-recursive ``rm()`` and ``rm_file()`` now require folders to be empty.
-An unbounded recursive removal checks the entire subtree before removing
-a folder. Insufficient capabilities or scopes that cannot list all children
-raise ``PermissionError``. Recursive removal raises ``FileExistsError`` if a
-folder shares its name with any other item. Non-recursive removal also raises
-this error if the selected item is such a folder. A finite ``maxdepth`` removes files and empty folders
-through the limit and returns successfully even if deeper contents keep
-the starting folder in place. See :doc:`fsspec` for an example.
+Use ``rmdir()`` to remove an empty folder. It raises ``OSError`` with
+``errno.ENOTEMPTY`` if the folder contains items. Non-recursive ``rm()``
+and ``rm_file()`` also require folders to be empty.
 
-Writing with ``pipe_file()``, ``put_file()`` or ``open(path, "wb")`` to
-the path of a file that the filesystem wrote, copied or found by that path
-now replaces that file's content. It used to add a second file with the
-same name. Other writes still create a file without asking Drive first, so
-call ``fs.exists(path)`` before writing to replace a file that another
-client or an earlier process wrote. Invalidating a file or its parent folder
-forgets that file. Writing to it again can then create a duplicate.
-Writing to the path of a known folder
-raises ``IsADirectoryError``, and to the path of a known Google Docs file
-or shortcut ``PermissionError``. ``cp_file()`` onto a known regular file
-and ``mv()`` onto an existing regular file now replace it. The old file
-goes to the trash by default. Previously, ``mv()`` raised
-``NotADirectoryError``. If the selected target is a native Google
-Workspace file or a Drive shortcut, copy and move raise ``PermissionError``
-before changing either item, including with ``trash_only=False``.
-If the transfer succeeds but removal of the old regular file fails, the
-call returns normally and logs a warning with both Drive IDs.
-Concurrent moves to one filename can leave duplicates. A subsequent
-write through the same filesystem selects the lowest surviving file ID.
-See :ref:`fsspec-writing-files`.
+Unbounded recursive removal checks the entire subtree before removing
+a folder. Insufficient permissions to list or remove its contents raise
+``PermissionError``. An ambiguous folder name raises ``FileExistsError``.
+With a finite ``maxdepth``, PyDrive2 removes eligible files and empty folders
+through the limit and succeeds even if deeper contents remain.
+See :doc:`fsspec` for an example.
 
-The :doc:`fsspec filesystem <fsspec>` now caches folders returned by
-``ls()``. For a known named folder, ``exists()``, ``isdir()``, and ``info()``
-can reuse its ID without sending a Drive request.
-If another client moves or removes a folder, list its parent again or
-call ``fs.invalidate_cache("root/data")`` before checking the old path.
+Writing, copying and moving files
+---------------------------------
 
-Filesystem listings and path lookups read Drive metadata pages directly.
-If your application intercepts requests through ``GoogleDrive.ListFile()``,
-observe metadata requests on the httplib2 transport. Filesystem downloads from
-``open()`` and ``get_file()`` use a per-thread requests session.
-Requests is now a direct dependency and supplies the download proxy settings.
-``REQUESTS_CA_BUNDLE`` and ``CURL_CA_BUNDLE`` can select a CA file for both
-transports. A bundle directory applies only to requests. See :doc:`oauth`
-for precedence. A changed or corrupted download can raise ``OSError`` with
-``errno.EIO``. Filesystem downloads now replace the local destination only
-after a successful transfer and any available integrity checks. A failed
-overwrite keeps the previous copy. A successful overwrite replaces a
-destination symlink itself and leaves other hard links to the old file
-intact. See :doc:`fsspec` for permission handling.
+``pipe_file()``, ``put_file()`` and ``open(path, "wb")`` now update a file
+the filesystem has written, copied or looked up by path. An unknown path
+still creates a file and can produce a duplicate. To replace a file from
+another process, call ``fs.exists(path)`` before writing.
+
+``flush()`` now flushes only the local buffer. Use a
+``with fs.open(path, "wb") as writer:`` block. A successful exit uploads
+the file. An exception leaving the block discards the unfinished write. Handle
+upload errors around the whole block. Calling ``close()`` explicitly
+also uploads the file.
+
+Use ``fs.open()`` to avoid uploading partial data. The top-level
+``fsspec.open()`` wrapper calls ``close()`` even on failure. Drive writes
+do not support fsspec transactions or ``autocommit=False``.
+
+Call ``fs.cp_file(src, dst)`` to work with both versions. For keyword
+calls, change ``lpath`` and ``rpath`` to ``path1`` and ``path2``.
+
+``cp_file()`` can replace a known regular file and ``mv()`` can replace
+an existing regular file. The old file goes to the trash by default.
+If removal fails after a successful transfer, PyDrive2 logs a warning
+with both IDs and can leave two files. Trying to replace a selected
+Google Workspace file or shortcut raises ``PermissionError``.
+See :ref:`fsspec-writing-files` for cache and concurrency behavior.
+
+Downloads and request handling
+------------------------------
+
+If you intercept ``GoogleDrive.ListFile()`` calls, observe the httplib2
+transport instead. Filesystem listings and path lookups now request Drive
+metadata directly. Streaming downloads use Requests and its proxy settings.
+See :doc:`oauth` for CA bundle selection.
+
+Downloads replace the local destination only after a successful transfer
+and any available integrity checks. A failed overwrite leaves the previous
+copy intact. An integrity mismatch raises ``OSError`` with ``errno.EIO``.
+A successful overwrite replaces a symlink itself and leaves other hard
+links to the old file intact. See :doc:`fsspec` for permissions.
 
 Content download errors
 -----------------------
@@ -125,10 +168,9 @@ exports. Catch this ``RuntimeError`` subclass explicitly if your code
 previously caught only ``ApiRequestError`` or ``OSError``.
 
 Filesystem reads can raise ``FileNotDownloadableError`` for unavailable
-shortcut targets, unsupported files and refused exports. Opening a folder for reading, by
-name or by ID, raises ``IsADirectoryError``. Downloading a folder with
-``get_file()`` still creates the corresponding local directory. To export
-a Google Sheet as CSV, use ``GoogleDriveFile.GetContentString(mimetype="text/csv")``.
+shortcut targets, unsupported files and refused exports. Opening a folder
+for reading raises ``IsADirectoryError``. Calling ``get_file()`` on a folder
+now creates the corresponding local directory.
 
 Google files in the filesystem
 ------------------------------
@@ -139,13 +181,12 @@ app and rclone do. PyDrive2 1.x exported them as plain text, which Drive
 offers only for Docs and Slides. ``get()`` adds the extension to local
 names that it takes from Drive. A recursive ``get()`` follows shortcuts
 to files and folders. It skips Forms and shortcuts back to an ancestor
-with a warning. If Drive
-refuses an export, a recursive download copies the remaining files before
-raising. Use ``on_error="ignore"`` for a warning-only result for those
-omissions. See :ref:`fsspec-google-files`.
+with a warning. If Drive refuses an export, a recursive download copies
+the remaining files before raising. Use ``on_error="ignore"`` for a
+warning instead. See :ref:`fsspec-google-files`.
 
-To read a Doc's text through the core API, call
-``GetContentString(mimetype="text/plain")`` on the file.
+For plain text from a Doc, use ``doc.GetContentString()``. For CSV from
+a Sheet, use ``sheet.GetContentString(mimetype="text/csv")``.
 
 Drive API fields and requests
 -----------------------------
@@ -197,10 +238,9 @@ custom selector when you will operate on the returned files.
 ``about["quotaBytesTotal"]`` to ``about["storageQuota"]["limit"]`` for
 accounts with a storage limit.
 
-``GetAbout()`` now raises ``ApiRequestError`` when Drive rejects the
-request, like every other call. It used to let
-``googleapiclient.errors.HttpError`` through; that error is now the
-``__cause__`` of the new one.
+``GetAbout()``, ``GetPermissions()`` and ``GetRevisions()`` now wrap
+``googleapiclient.errors.HttpError`` in ``ApiRequestError``. The latter
+two follow all pages and return an empty list when there are no results.
 
 See :doc:`filemanagement` for a Workspace import example and Google's
 `Drive v2 to v3 reference`_ for the full API mapping.
@@ -216,6 +256,11 @@ file ID. Metadata fields such as ``file["name"]`` work as before.
 ``GoogleDriveFile`` no longer inherits from ``ApiAttributeMixin``. Code that
 accessed its internal ``attr`` or ``dirty`` dictionaries should use file
 attributes and metadata directly.
+
+For new files, ``SetContentFile()`` uses ``application/octet-stream`` when
+it cannot infer the MIME type. A successful ``Upload()`` closes the local
+file opened by ``SetContentFile()`` and clears ``file.content``. Importing
+into a Google Workspace format also clears ``file.content``.
 
 PyDrive2 2.0 cannot load ``GoogleDriveFile`` objects pickled by 1.x.
 If you cached a listing this way, rebuild it in 2.0. To reopen individual
@@ -234,11 +279,17 @@ used it can fetch the metadata at the start of the method:
     if not self.uploaded:
         self.FetchMetadata()
 
-The ``revoke_uri`` client setting is no longer read. A settings file that
-still has it keeps working.
+- Replace ``pydrive2.files.IoBuffer`` with
+  :meth:`~pydrive2.files.GoogleDriveFile.GetContentIOBuffer` for chunked
+  reads.
+- If you used ``pydrive2.settings.SafeLoader``, import ``SafeLoader`` from
+  ``yaml``.
+- Remove imports of ``pydrive2.auth.CheckAuth``,
+  ``pydrive2.auth.CheckServiceAuth``, ``pydrive2.files.BLOCK_SIZE`` and
+  ``pydrive2.fs.spec.COMMON_SETTINGS``. PyDrive2 also removed
+  ``GoogleAuth.SERVICE_CONFIGS_LIST``.
 
-The filesystem's ``find()`` takes ``maxdepth`` as its second argument, as
-other fsspec filesystems do. Pass ``detail`` by keyword:
-``fs.find(path, detail=True)``. ``fs.find(path, True)`` raises ``TypeError``.
+The ``revoke_uri`` client setting is ignored. Existing settings files that
+include it still work.
 
 .. _Drive v2 to v3 reference: https://developers.google.com/workspace/drive/api/guides/v2-to-v3-reference
