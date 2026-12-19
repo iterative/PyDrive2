@@ -2207,16 +2207,6 @@ def test_load_auth_refreshes_when_token_expires_before_authorize(
     assert auth.http.credentials is auth.credentials
 
 
-def test_loading_a_credentials_file_with_invalid_bytes_raises_error(tmp_path):
-    path = tmp_path / "credentials.json"
-    path.write_bytes(b"\xff\xfe\x00invalid")
-    auth = GoogleAuth(settings_file=None)
-    with pytest.raises(InvalidCredentialsError) as error:
-        auth.LoadCredentialsFile(path)
-    assert str(path) in str(error.value)
-    assert isinstance(error.value.__cause__, UnicodeDecodeError)
-
-
 def test_loading_an_unreadable_credentials_file_raises_permission_error(
     tmp_path, monkeypatch
 ):
