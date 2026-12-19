@@ -17,6 +17,15 @@ and the `documentation guide <docs/README.md>`_ to preview the site.
 
 .. _pull request guide: https://docs.github.com/en/pull-requests
 
+Updating GitHub Actions
+-----------------------
+
+Install the GitHub CLI extension once with
+``gh extension install github/gh-actions-lock``. After changing an action
+reference, run ``gh actions-lock`` from the repository root. Review and commit
+``.github/workflows/actions.lock`` with the workflow changes. Run
+``gh actions-lock --verify`` to repeat the CI check locally.
+
 Live Drive tests for external pull requests
 -------------------------------------------
 
