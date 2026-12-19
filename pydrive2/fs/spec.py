@@ -2,7 +2,6 @@ import copy
 import ctypes
 import errno
 import hashlib
-import inspect
 import io
 import logging
 import os
@@ -27,7 +26,7 @@ from weakref import WeakValueDictionary
 
 from fsspec.callbacks import DEFAULT_CALLBACK
 from fsspec.compression import compr
-from fsspec.core import OpenFile, get_compression
+from fsspec.core import get_compression
 from fsspec.implementations.local import (
     LocalFileSystem,
     make_path_posix,
@@ -2895,52 +2894,27 @@ class GDriveFileSystem(AbstractFileSystem):
         compression=None,
         **kwargs,
     ):
-        if "r" in mode:
+        if mode not in {"w", "wt", "wb"}:
             return super().open(
-                path,
-                mode=mode,
-                block_size=block_size,
-                cache_options=cache_options,
-                compression=compression,
-                **kwargs,
+                path, mode, block_size, cache_options, compression, **kwargs
             )
+
+        # Keep the upload outside the codecs. Closing a codec can happen
+        # on either success or failure, even during garbage collection.
         path = self._strip_protocol(path)
-        text_mode = "b" not in mode
-        text_kwargs = (
-            {
-                k: kwargs.pop(k)
-                for k in ("encoding", "errors", "newline")
-                if k in kwargs
-            }
-            if text_mode
-            else {}
-        )
-        binary_mode = mode.replace("t", "") + "b" if text_mode else mode
-        autocommit = kwargs.pop("autocommit", not self._intrans)
-        writer = self._open(
-            path,
-            mode=binary_mode,
-            block_size=block_size,
-            autocommit=autocommit,
-            cache_options=cache_options,
-            **kwargs,
-        )
-        ready = False
-        try:
-            if compression is not None:
-                resolved = get_compression(path, compression)
-                compressed = compr[resolved](writer, mode=binary_mode[0])
-                if compressed is not writer:
-                    writer = _GDriveCompressedWriter(compressed, writer)
-            if text_mode:
-                writer = _GDriveTextWriter(writer, **text_kwargs)
-            if not autocommit:
-                self.transaction.files.append(writer)
-            ready = True
+        writer = self._open(path, "wb", compression=compression, **kwargs)
+        if mode == "wb":
             return writer
-        finally:
-            if not ready:
-                getattr(writer, "discard", writer.close)()
+        options = {
+            k: kwargs[k]
+            for k in ("encoding", "errors", "newline")
+            if k in kwargs
+        }
+        try:
+            return _GDriveTextWriter(writer, **options)
+        except BaseException:
+            writer.discard()
+            raise
 
     def _open(self, path, mode, block_size=None, **kwargs):
         if mode not in {"rb", "wb"}:
@@ -2949,9 +2923,12 @@ class GDriveFileSystem(AbstractFileSystem):
             )
         if mode == "wb":
             self._split_file_path(path)
-            return GDriveBufferedWriter(
-                self, path, autocommit=kwargs.get("autocommit", True)
-            )
+            if not kwargs.get("autocommit", not self._intrans):
+                raise NotImplementedError(
+                    "Drive writes do not support transactions"
+                )
+            codec = get_compression(path, kwargs.get("compression"))
+            return GDriveBufferedWriter(self, path, codec)
         with _translate_not_found(path):
             # Drive serves a trashed file by its ID, so a read by ID does too.
             root, base = self._split_mounted_path(path)
@@ -3417,206 +3394,14 @@ class GDriveFileSystem(AbstractFileSystem):
             raise
 
 
-def _exiting_open_file_with_exception(writer):
-    """Detect fsspec.core.OpenFile.__exit__ unwinding an active exception."""
-    getframe = getattr(sys, "_getframe", None)
-    if getframe is None:
-        return False
-    frame = getframe(1)
-    try:
-        while frame is not None:
-            code = frame.f_code
-            if code.co_name == "__exit__":
-                frame_locals = frame.f_locals
-                caller = frame_locals.get("self")
-                if isinstance(caller, OpenFile) and any(
-                    obj is writer for obj in getattr(caller, "fobjects", ())
-                ):
-                    if code.co_argcount >= 2:
-                        return (
-                            frame_locals.get(code.co_varnames[1]) is not None
-                        )
-                    if code.co_flags & inspect.CO_VARARGS:
-                        varargs_idx = code.co_argcount + code.co_kwonlyargcount
-                        varargs = frame_locals.get(
-                            code.co_varnames[varargs_idx]
-                        )
-                        return bool(varargs and varargs[0] is not None)
-                    return False
-            frame = frame.f_back
-    finally:
-        del frame
-    return False
+class _SpoolWriter(io.BufferedIOBase):
+    """Let a codec close its output without closing the spool we upload."""
 
-
-class _GDriveCompressedWriter(io.BufferedIOBase):
-    """Compressed write wrapper that owns finalizing the staged writer."""
-
-    def __init__(self, compressed, raw):
-        super().__init__()
-        self._compressed = compressed
-        self._raw = raw
-
-    def __getattr__(self, name):
-        compressed = self.__dict__.get("_compressed")
-        if compressed is None:
-            raise AttributeError(name)
-        return getattr(compressed, name)
-
-    def readable(self):
-        self._checkClosed()
-        return self._compressed.readable()
+    def __init__(self, buffer, limit):
+        self.buffer = buffer
+        self._memory_limit: int | None = limit
 
     def writable(self):
-        self._checkClosed()
-        return self._compressed.writable()
-
-    def seekable(self):
-        self._checkClosed()
-        return self._compressed.seekable()
-
-    def tell(self):
-        self._checkClosed()
-        return self._compressed.tell()
-
-    def seek(self, offset, whence=io.SEEK_SET):
-        self._checkClosed()
-        return self._compressed.seek(offset, whence)
-
-    def write(self, data):
-        self._checkClosed()
-        return self._compressed.write(data)
-
-    def flush(self):
-        self._checkClosed()
-        if self._raw.closed:
-            return
-        if not self._compressed.closed:
-            self._compressed.flush()
-        if not self._raw.closed:
-            self._raw.flush()
-
-    def _finish(self, finalize):
-        try:
-            if (
-                not self.closed
-                and not self._compressed.closed
-                and not self._raw.closed
-            ):
-                closed = False
-                try:
-                    self._compressed.close()
-                    closed = True
-                finally:
-                    if not closed:
-                        self._raw.discard()
-            finalize()
-        finally:
-            if not self.closed:
-                super().close()
-
-    def commit(self):
-        self._finish(self._raw.commit)
-
-    def discard(self):
-        raw = getattr(self, "_raw", None)
-        if raw is None:
-            return
-        raw.autocommit = False
-        try:
-            compressed = getattr(self, "_compressed", None)
-            if (
-                compressed is not None
-                and not compressed.closed
-                and not raw.closed
-            ):
-                with suppress(Exception):
-                    compressed.close()
-        finally:
-            raw.discard()
-            if not self.closed:
-                super().close()
-
-    def close(self):
-        if self.closed:
-            return
-        self._finish(self._raw.close)
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        if exc_type is not None:
-            self.discard()
-        else:
-            self.close()
-
-    def __del__(self):
-        if getattr(self, "_raw", None) is not None and not self.closed:
-            self.discard()
-
-
-class _GDriveTextWriter(io.TextIOWrapper):
-    """Text wrapper that commits or discards the underlying writer."""
-
-    def commit(self):
-        try:
-            buffer = self.buffer
-        except ValueError:
-            return
-        if not self.closed:
-            closed = False
-            try:
-                super().close()
-                closed = True
-            finally:
-                if not closed:
-                    self.discard()
-        commit = getattr(buffer, "commit", None)
-        if commit is not None:
-            commit()
-
-    def discard(self):
-        try:
-            buffer = self.buffer
-        except ValueError:
-            return
-        discard = getattr(buffer, "discard", None)
-        if discard is not None:
-            discard()
-        elif not self.closed:
-            super().close()
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        if exc_type is not None:
-            self.discard()
-            return None
-        return super().__exit__(exc_type, exc_val, exc_tb)
-
-    def __del__(self):
-        try:
-            closed = self.closed
-        except ValueError:
-            return
-        if not closed:
-            self.discard()
-
-
-class GDriveBufferedWriter(io.BufferedIOBase):
-    """Stage a seekable body for the upload and send it on commit/close."""
-
-    def __init__(self, fs, path, autocommit=True):
-        super().__init__()
-        self.fs = fs
-        self.path = path
-        self.autocommit = autocommit
-        self._memory_limit: int | None = fs.blocksize
-        self._finalized = False
-        # The writer owns the spool until commit() or discard(), including
-        # failed uploads.
-        self.buffer = tempfile.SpooledTemporaryFile(  # noqa: SIM115
-            max_size=fs.blocksize
-        )
-
-    def writable(self):
-        self._checkClosed()
         return self.buffer.writable()
 
     def write(self, data):
@@ -3630,47 +3415,96 @@ class GDriveBufferedWriter(io.BufferedIOBase):
         return self.buffer.write(data)
 
     def flush(self):
-        self._checkClosed()
-        if not self._finalized:
+        if not self.buffer.closed:
             self.buffer.flush()
 
-    def commit(self):
-        if self._finalized:
-            return
-        self._finalized = True
-        with self.buffer:
-            try:
-                self.buffer.seek(0)
-                self.fs.upload_fobj(self.buffer, self.path)
-            finally:
-                if not self.closed:
-                    super().close()
 
-    def discard(self):
-        if self._finalized:
-            return
-        self._finalized = True
-        with self.buffer:
-            if not self.closed:
-                super().close()
+class GDriveBufferedWriter(io.BufferedIOBase):
+    """Stage a seekable body and upload it only on a successful close."""
 
-    def close(self):
+    def __init__(self, fs, path, compression=None):
+        self.fs = fs
+        self.path = path
+        # The writer owns the spool until either close or discard.
+        self.buffer = tempfile.SpooledTemporaryFile(  # noqa: SIM115
+            max_size=fs.blocksize
+        )
+        sink = _SpoolWriter(self.buffer, fs.blocksize)
+        self._stream = compr[compression](sink, mode="w")
+
+    def writable(self):
+        return self._stream.writable()
+
+    def tell(self):
+        return self._stream.tell()
+
+    def seekable(self):
+        return self._stream.seekable()
+
+    def seek(self, offset, whence=io.SEEK_SET):
+        return self._stream.seek(offset, whence)
+
+    def write(self, data):
+        self._checkClosed()
+        return self._stream.write(data)
+
+    def flush(self):
+        self._checkClosed()
+        self._stream.flush()
+
+    def _finish(self, *, upload):
         if self.closed:
             return
-        if _exiting_open_file_with_exception(self):
-            self.discard()
-            return
-        if self.autocommit:
-            self.commit()
-        else:
-            super().close()
+        with self.buffer:
+            try:
+                super().close()
+            finally:
+                self._stream.close()
+            if upload:
+                self.buffer.seek(0)
+                self.fs.upload_fobj(self.buffer, self.path)
+
+    def close(self):
+        self._finish(upload=True)
+
+    def discard(self):
+        # An error during cleanup must not mask the original exception.
+        with suppress(Exception):
+            self._finish(upload=False)
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        if exc_type is not None:
-            self.discard()
-        else:
+        if exc_type is None:
             self.close()
+        else:
+            self.discard()
 
     def __del__(self):
-        if getattr(self, "buffer", None) is not None:
+        if hasattr(self, "buffer"):
+            self.discard()
+
+
+class _GDriveTextWriter(io.TextIOWrapper):
+    """The default text wrapper closes its buffer even on an exception."""
+
+    def flush(self):
+        # TextIOWrapper.close() closes the buffer even when flush fails.
+        try:
+            super().flush()
+        except BaseException:
+            self.discard()
+            raise
+
+    def discard(self):
+        if isinstance(self.buffer, GDriveBufferedWriter):
+            self.buffer.discard()
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is None:
+            self.close()
+        else:
+            self.discard()
+
+    def __del__(self):
+        # A failed TextIOWrapper constructor can leave buffer inaccessible.
+        with suppress(ValueError):
             self.discard()

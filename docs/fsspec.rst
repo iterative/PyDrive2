@@ -454,10 +454,25 @@ download only the bytes they return, with three exceptions. On a
 filesystem opened at a file ID, a negative ``end`` downloads from
 ``start`` to the end of the file. A read with ``compression`` downloads
 blocks from the beginning of the file. Drive exports a Google Workspace
-file whole. A writer buffers data locally, using a
-temporary file for larger uploads. Calling ``flush()`` flushes the
-local buffer. Closing the writer uploads the file to Drive and reports any
-upload error.
+file whole.
+
+For writes, use the filesystem's ``open()`` method so that an exception
+in the ``with`` block discards the unfinished file.
+
+.. code-block:: python
+
+    with fs.open("FOLDER_ID/report.csv", "wt", encoding="utf-8") as report:
+        report.write("name,total\n")
+
+The writer buffers up to ``fs.blocksize`` bytes in memory, then moves the
+file to temporary storage. ``flush()`` only flushes the local buffer.
+A successful exit or an explicit ``close()`` uploads the file and reports
+any upload error. Call ``discard()`` to cancel a pending write. An abandoned
+writer is discarded when garbage collected.
+
+The top-level ``fsspec.open()`` wrapper closes the file even on an exception,
+so it can upload partial contents. Drive writes do not support fsspec
+transactions or ``autocommit=False``.
 
 Filesystem instance offers a large number of methods for getting information
 about and manipulating files, refer to fsspec docs on
