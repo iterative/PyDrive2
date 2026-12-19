@@ -1944,7 +1944,59 @@ class GDriveFileSystem(AbstractFileSystem):
             method, "__func__", None
         ) is getattr(GDriveFileSystem, name)
 
+    def expand_path(
+        self,
+        path,
+        recursive=False,
+        maxdepth=None,
+        assume_literal=False,
+        **kwargs,
+    ):
+        # fsspec strips the trailing slash before calling glob. Keep it for
+        # directory-only patterns and let fsspec expand the literal matches.
+        if maxdepth is not None and maxdepth < 1:
+            raise ValueError("maxdepth must be at least 1")
+        paths = [path] if isinstance(path, (str, os.PathLike)) else list(path)
+        out = set()
+        for item in paths:
+            raw = os.fspath(item)
+            if assume_literal or not has_magic(raw):
+                literal = self._strip_protocol(raw)
+                if recursive:
+                    out.update(
+                        self.find(
+                            literal,
+                            maxdepth=maxdepth,
+                            withdirs=True,
+                            detail=False,
+                            **kwargs,
+                        )
+                    )
+                if literal not in out and (
+                    not recursive or self.exists(literal)
+                ):
+                    out.add(literal)
+                continue
+
+            matches = sorted(self.glob(raw, maxdepth=maxdepth, **kwargs))
+            out.update(matches)
+            if recursive and matches and maxdepth != 1:
+                out.update(
+                    super().expand_path(
+                        matches,
+                        recursive=True,
+                        maxdepth=None if maxdepth is None else maxdepth - 1,
+                        assume_literal=True,
+                        **kwargs,
+                    )
+                )
+        if not out:
+            raise FileNotFoundError(paths)
+        return sorted(out)
+
     def glob(self, path, maxdepth=None, **kwargs):
+        raw = os.fspath(path)
+        path = self._canonical_path(raw) + ("/" if raw.endswith("/") else "")
         active = _TRANSFER_LISTING.get()
         if (
             active is not None

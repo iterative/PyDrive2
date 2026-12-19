@@ -7866,3 +7866,184 @@ def test_rm_refreshes_a_glob_expanded_mount_before_deleting_children(
     with pytest.raises(FileNotFoundError):
         fs.rm("D/**", recursive=recursive, maxdepth=1 if recursive else None)
     assert all(method == "GET" for _, method, *_ in requests)
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "gdrive:///dir/*.txt",
+        "/dir/*.txt",
+        "root//dir/*.txt",
+        "gdrive://root//dir/*.txt",
+        PurePosixPath("root/dir/*.txt"),
+    ],
+)
+def test_glob_normalizes_urls_slashes_and_pathlike(mock_drive, pattern):
+    drive, _ = mock_drive(
+        listing(folder("dir", "D")),
+        listing(
+            dict(TEXT_FILE, parents=["D"]),
+            {
+                "name": "other.csv",
+                "id": "B",
+                "mimeType": "text/csv",
+                "parents": ["D"],
+            },
+        ),
+    )
+    assert filesystem(drive).glob(pattern) == ["root/dir/a.txt"]
+
+
+def test_glob_normalizes_root_url_pattern(mock_drive):
+    root_items = listing(
+        dict(TEXT_FILE, parents=["root"]),
+        dict(folder("dir", "D"), parents=["root"]),
+    )
+    drive, _ = mock_drive(root_items, root_items)
+    fs = filesystem(drive)
+    assert fs.glob("gdrive:///*") == ["root/a.txt", "root/dir"]
+    assert fs.glob("gdrive:///*/") == ["root/dir"]
+
+
+def test_glob_url_with_trailing_slash_returns_only_directories(mock_drive):
+    drive, _ = mock_drive(
+        listing(folder("dir", "D")),
+        listing(
+            dict(TEXT_FILE, parents=["D"]),
+            dict(folder("sub", "S"), parents=["D"]),
+        ),
+        listing(dict(TEXT_FILE, id="B", name="b.txt", parents=["S"])),
+    )
+    assert filesystem(drive).glob("gdrive:///dir/**/") == [
+        "root/dir",
+        "root/dir/sub",
+    ]
+
+
+def test_glob_normalizes_mounted_folder_url_and_literals(mock_drive):
+    drive, _ = mock_drive(
+        response({"mimeType": FOLDER_MIME_TYPE}),
+        listing(dict(TEXT_FILE, parents=["FOLDER_ID"])),
+    )
+    mounted = filesystem(drive, "FOLDER_ID")
+    assert mounted.glob("gdrive://FOLDER_ID/*.txt") == ["FOLDER_ID/a.txt"]
+
+    drive2, _ = mock_drive(
+        listing(folder("dir", "D")),
+        listing(dict(TEXT_FILE, parents=["D"])),
+    )
+    fs = filesystem(drive2)
+    assert fs.glob("root") == ["root"]
+    assert fs.glob("gdrive:///dir/a.txt") == ["root/dir/a.txt"]
+    with pytest.raises(ValueError, match="outside Drive root"):
+        fs.glob("gdrive://OTHER/*.txt")
+
+
+def test_get_with_url_glob(mock_drive, tmp_path):
+    drive, _ = mock_drive(
+        listing(folder("dir", "D")),
+        listing(dict(TEXT_FILE, parents=["D"])),
+        DOWNLOAD,
+    )
+    out = tmp_path / "out"
+    filesystem(drive).get("gdrive:///dir/*.txt", str(out))
+    assert (out / "a.txt").read_bytes() == DOWNLOAD[1]
+
+
+def test_copy_with_url_glob(mock_drive):
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        listing(dict(TEXT_FILE, parents=["D"])),
+        listing(folder("dst", "DST")),
+        response({"id": "copy"}),
+    )
+    filesystem(drive).copy("gdrive:///dir/*.txt", "root/dst")
+    assert urlsplit(requests[-1][0]).path == "/drive/v3/files/A/copy"
+    body = json.loads(requests[-1][2])
+    assert body["name"] == "a.txt"
+    assert body["parents"] == ["DST"]
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "root/dir/*/",
+        ["root/dir/*/"],
+        "gdrive:///dir/*/",
+        ["gdrive:///dir/*/"],
+    ],
+    ids=["str", "list", "url-str", "url-list"],
+)
+@pytest.mark.parametrize(
+    ("recursive", "maxdepth"),
+    [(False, None), (True, None), (True, 1), (True, 2)],
+    ids=["non-recursive", "recursive", "bounded", "bounded-deep"],
+)
+def test_rm_trailing_slash_glob_does_not_mutate_regular_files(
+    mock_drive, target, recursive, maxdepth
+):
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        listing(dict(TEXT_FILE, parents=["D"])),
+    )
+    with pytest.raises(FileNotFoundError):
+        filesystem(drive).rm(target, recursive=recursive, maxdepth=maxdepth)
+    assert requests
+    assert all(method == "GET" for _, method, *_ in requests)
+
+
+@pytest.mark.parametrize("target", ["root/dir/*/", ["root/dir/*/"]])
+def test_expand_path_trailing_slash_glob_matches_only_directories(
+    mock_drive, target
+):
+    drive, _ = mock_drive(
+        listing(folder("dir", "D")),
+        listing(
+            dict(TEXT_FILE, parents=["D"]),
+            dict(folder("sub", "S"), parents=["D"]),
+        ),
+    )
+    assert filesystem(drive).expand_path(target) == ["root/dir/sub"]
+
+
+def test_expand_path_recursive_trailing_slash_glob_and_assume_literal(
+    mock_drive,
+):
+    # Recursive expansion traverses matched directories in deterministic
+    # sorted order without including sibling files.
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        listing(
+            dict(TEXT_FILE, parents=["D"]),
+            dict(folder("sub2", "S2"), parents=["D"]),
+            dict(folder("sub1", "S1"), parents=["D"]),
+        ),
+        listing(dict(TEXT_FILE, id="F1", name="one.txt", parents=["S1"])),
+        listing(dict(TEXT_FILE, id="F2", name="two.txt", parents=["S2"])),
+    )
+    fs = filesystem(drive)
+    assert fs.expand_path("gdrive:///dir/*/", recursive=True) == [
+        "root/dir/sub1",
+        "root/dir/sub1/one.txt",
+        "root/dir/sub2",
+        "root/dir/sub2/two.txt",
+    ]
+    assert [query(req)["q"][0] for req in requests[-2:]] == [
+        "('S1' in parents) and trashed=false",
+        "('S2' in parents) and trashed=false",
+    ]
+
+    # An unmatched trailing-slash glob does not abort sibling items, and
+    # assume_literal=True works for a single string with glob characters.
+    drive2, _ = mock_drive(
+        listing(folder("dir", "D")),
+        listing(dict(TEXT_FILE, parents=["D"])),
+        listing(dict(TEXT_FILE, parents=["D"])),
+    )
+    fs2 = filesystem(drive2)
+    assert fs2.expand_path(
+        ["gdrive:///dir/*/", "root/dir/a.txt"], recursive=True
+    ) == ["root/dir/a.txt"]
+    assert fs2.expand_path("root/dir/a[1].txt", assume_literal=True) == [
+        "root/dir/a[1].txt"
+    ]
