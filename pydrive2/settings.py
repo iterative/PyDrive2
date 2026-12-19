@@ -11,6 +11,7 @@ SETTINGS_STRUCT = {
         "type": str,
         "required": True,
         "default": "file",
+        "allowed": ("file", "settings", "service"),
         "dependency": [
             {"value": "file", "attribute": ["client_config_file"]},
             {"value": "settings", "attribute": ["client_config"]},
@@ -25,7 +26,7 @@ SETTINGS_STRUCT = {
             {"value": True, "attribute": ["save_credentials_backend"]}
         ],
     },
-    "get_refresh_token": {"type": bool, "required": False, "default": False},
+    "get_refresh_token": {"type": bool, "required": False},
     "client_config_file": {
         "type": str,
         "required": False,
@@ -34,10 +35,13 @@ SETTINGS_STRUCT = {
     "save_credentials_backend": {
         "type": str,
         "required": False,
+        "allowed": ("file", "dictionary"),
         "dependency": [
             {"value": "file", "attribute": ["save_credentials_file"]},
-            {"value": "dictionary", "attribute": ["save_credentials_dict"]},
-            {"value": "dictionary", "attribute": ["save_credentials_key"]},
+            {
+                "value": "dictionary",
+                "attribute": ["save_credentials_dict", "save_credentials_key"],
+            },
         ],
     },
     "client_config": {
@@ -54,7 +58,7 @@ SETTINGS_STRUCT = {
             "token_uri": {
                 "type": str,
                 "required": True,
-                "default": "https://accounts.google.com/o/oauth2/token",
+                "default": "https://oauth2.googleapis.com/token",
             },
             "redirect_uri": {
                 "type": str,
@@ -89,7 +93,11 @@ SETTINGS_STRUCT = {
         "struct": str,
         "default": ["https://www.googleapis.com/auth/drive"],
     },
-    "save_credentials_file": {"type": str, "required": False},
+    "save_credentials_file": {
+        "type": str,
+        "required": False,
+        "non_empty": True,
+    },
     "save_credentials_dict": {"type": dict, "required": False, "struct": {}},
     "save_credentials_key": {"type": str, "required": False},
 }
@@ -140,64 +148,48 @@ def ValidateSettings(data):
     :type data: dict.
     :raises: InvalidConfigError
     """
+    if not isinstance(data, dict):
+        raise InvalidConfigError("Settings must be a mapping")
     _ValidateSettingsStruct(data, SETTINGS_STRUCT)
 
 
 def _ValidateSettingsStruct(data, struct):
-    """Validates if provided data fits provided structure.
+    """Check supplied settings and require dependencies of the chosen backend."""
+    validated = set()
 
-    :param data: dictionary containing settings.
-    :type data: dict.
-    :param struct: dictionary containing structure information of settings.
-    :type struct: dict.
-    :raises: InvalidConfigError
-    """
-    # Validate required elements of the setting.
-    for key in struct:
-        if struct[key]["required"]:
-            _ValidateSettingsElement(data, struct, key)
-
-
-def _ValidateSettingsElement(data, struct, key):
-    """Validates if provided element of settings data fits provided structure.
-
-    :param data: dictionary containing settings.
-    :type data: dict.
-    :param struct: dictionary containing structure information of settings.
-    :type struct: dict.
-    :param key: key of the settings element to validate.
-    :type key: str.
-    :raises: InvalidConfigError
-    """
-    # Check if data exists. If not, check if default value exists.
-    value = data.get(key)
-    data_type = struct[key]["type"]
-    if value is None:
-        try:
-            default = struct[key]["default"]
-        except KeyError:
+    def validate(key, *, required):
+        if key in validated:
+            return
+        rule = struct[key]
+        value = data.get(key)
+        if value is None:
+            if not required:
+                return
+            if "default" not in rule:
+                raise InvalidConfigError(f"Missing required setting {key}")
+            value = data[key] = copy.deepcopy(rule["default"])
+        elif not isinstance(value, rule["type"]):
             raise InvalidConfigError(
-                f"Missing required setting {key}"
-            ) from None
-        else:
-            data[key] = copy.deepcopy(default)
-    # If data exists, Check type of the data
-    elif not isinstance(value, data_type):
-        raise InvalidConfigError(f"Setting {key} should be type {data_type}")
-    # If type of this data is dict, check if structure of the data is valid.
-    if data_type is dict:
-        _ValidateSettingsStruct(data[key], struct[key]["struct"])
-    # If type of this data is list, check if all values in the list is valid.
-    elif data_type is list:
-        for element in data[key]:
-            if not isinstance(element, struct[key]["struct"]):
-                raise InvalidConfigError(
-                    f"Setting {key} should be list of {struct[key]['struct']}"
-                )
-    # Check dependency of this attribute.
-    dependencies = struct[key].get("dependency")
-    if dependencies:
-        for dependency in dependencies:
+                f"Setting {key} should be type {rule['type']}"
+            )
+
+        validated.add(key)
+        if "allowed" in rule and value not in rule["allowed"]:
+            raise InvalidConfigError(f"Unknown {key}: {value!r}")
+        if rule.get("non_empty") and not value:
+            raise InvalidConfigError(f"Setting {key} cannot be empty")
+        if rule["type"] is dict:
+            _ValidateSettingsStruct(value, rule["struct"])
+        elif rule["type"] is list and not all(
+            isinstance(item, rule["struct"]) for item in value
+        ):
+            raise InvalidConfigError(
+                f"Setting {key} should be list of {rule['struct']}"
+            )
+        for dependency in rule.get("dependency", ()):
             if value == dependency["value"]:
-                for reqkey in dependency["attribute"]:
-                    _ValidateSettingsElement(data, struct, reqkey)
+                for child in dependency["attribute"]:
+                    validate(child, required=True)
+
+    for key, rule in struct.items():
+        validate(key, required=rule["required"])

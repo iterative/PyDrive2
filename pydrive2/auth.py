@@ -256,6 +256,9 @@ class GoogleAuth(ApiAttributeMixin):
         self._refresh_lock = threading.RLock()
         self.client_config = {}
 
+        if settings is not None and not isinstance(settings, dict):
+            raise InvalidConfigError("Settings must be a mapping")
+
         if settings is None and settings_file:
             try:
                 settings = LoadSettingsFile(settings_file)
@@ -490,7 +493,7 @@ class GoogleAuth(ApiAttributeMixin):
         backend = self.settings.get("save_credentials_backend")
         if backend == "file":
             filename = self.settings.get("save_credentials_file")
-            if filename is None:
+            if not filename:
                 raise InvalidConfigError(
                     "Please specify credentials file to read"
                 )
@@ -692,7 +695,7 @@ class GoogleAuth(ApiAttributeMixin):
         service_config = self.settings.get("service_config")
         if service_config is None:
             service_config = {}
-        # The settings check covers this section only for the service backend.
+        # Settings may be mutated after GoogleAuth is created.
         if not isinstance(service_config, dict):
             raise InvalidConfigError(
                 "The 'service_config' setting must be a mapping"
