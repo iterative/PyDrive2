@@ -24,6 +24,20 @@ class InvalidCredentialsError(IOError):
     """Error trying to read or write credentials."""
 
 
+class _CredentialFormatError(ValueError):
+    """A format diagnostic written by PyDrive2 without credential values."""
+
+
+def _credential_error_reason(exc):
+    if isinstance(exc, _CredentialFormatError):
+        return str(exc)
+    if isinstance(exc, json.JSONDecodeError):
+        return f"{exc.msg}: line {exc.lineno} column {exc.colno}"
+    if isinstance(exc, UnicodeDecodeError):
+        return "invalid UTF-8"
+    return "invalid credential data"
+
+
 class CredentialStore:
     def __init__(self, destination: Path | tuple[dict[str, str], str]):
         self.destination = destination
@@ -56,14 +70,14 @@ class CredentialStore:
             if isinstance(info, dict) and (
                 "_class" in info or "_module" in info
             ):
-                raise ValueError("they were saved by PyDrive2 1.x")
+                raise _CredentialFormatError("they were saved by PyDrive2 1.x")
             if (
                 not isinstance(info, dict)
                 or info.get("type", "authorized_user") != "authorized_user"
                 or "access_token" in info
                 or not (info.get("token") or info.get("refresh_token"))
             ):
-                raise ValueError(
+                raise _CredentialFormatError(
                     "they are not in the format that PyDrive2 2.x saves"
                 )
             if not info.get("refresh_token"):
@@ -90,6 +104,8 @@ class CredentialStore:
         else:
             where = f"under save_credentials_key {self.destination[1]!r}"
             advice = "Choose a new save_credentials_key and sign in again."
+        # The filesystem uses the cause to describe inline client_json.
+        # Leave the original parser exception and its input behind.
         raise InvalidCredentialsError(
             f"Cannot use the user credentials {where}: {reason}. {advice}"
         ) from ValueError(reason)
@@ -118,23 +134,6 @@ class CredentialStore:
             else:
                 dictionary, key = self.destination
                 dictionary[key] = serialized
-
-
-def _credential_error_reason(exc):
-    if isinstance(exc, json.JSONDecodeError):
-        return f"{exc.msg}: line {exc.lineno} column {exc.colno}"
-    if isinstance(exc, UnicodeDecodeError):
-        return "invalid UTF-8"
-    if isinstance(exc, ValueError):
-        text = str(exc).rstrip(".")
-        if text.startswith(
-            (
-                "they ",
-                "Authorized user info was not in the expected format",
-            )
-        ):
-            return text
-    return "invalid credential data"
 
 
 def _token_identity(credentials):

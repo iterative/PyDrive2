@@ -29,6 +29,8 @@ from ._credentials import (
     CredentialStore,
     InvalidCredentialsError,
     StoredUserCredentials,
+    _credential_error_reason,
+    _CredentialFormatError,
 )
 from .apiattr import ApiAttribute, ApiAttributeMixin
 from .settings import (
@@ -77,37 +79,37 @@ class RefreshError(AuthError):
     """Access token refresh error."""
 
 
+# Only report known OAuth codes. Other response fields can contain tokens.
+_REFRESH_ERRORS = {
+    "access_denied",
+    "invalid_client",
+    "invalid_grant",
+    "invalid_request",
+    "invalid_scope",
+    "server_error",
+    "temporarily_unavailable",
+    "unauthorized_client",
+    "unsupported_grant_type",
+}
+
+
 def _refresh_failure(exc):
-    """Describe a google-auth refresh error by its OAuth error alone.
-
-    google-auth's own message can hold the whole token response.
-    """
     response = exc.args[1] if len(exc.args) > 1 else None
-    fields = response if isinstance(response, dict) else {}
-    code = fields.get("error")
-    description = fields.get("error_description")
-    if not isinstance(code, str):
-        return "Access token refresh failed."
-    if not isinstance(description, str):
+    code = response.get("error") if isinstance(response, dict) else None
+    if isinstance(code, str) and code in _REFRESH_ERRORS:
         return f"Access token refresh failed: ({code})"
-    return f"Access token refresh failed: ({code}) {description}"
+    return "Access token refresh failed."
 
 
-def _call_refresh(call, *args, **kwargs):
-    """Run a refreshable call, scrubbing raw token payloads from RefreshError."""
+def _call_refresh(call, /, *args, **kwargs):
+    """Translate explicit and automatic refresh failures the same way."""
     try:
         return call(*args, **kwargs)
     except GoogleRefreshError as exc:
-        cause = GoogleRefreshError(
-            _refresh_failure(exc),
-            retryable=bool(getattr(exc, "retryable", False)),
-        )
-    raise RefreshError(str(cause)) from cause
-
-
-def _json_error(exc):
-    """Describe a JSONDecodeError without attaching its raw document."""
-    return f"{exc.msg}: line {exc.lineno} column {exc.colno}"
+        message = _refresh_failure(exc)
+        cause = GoogleRefreshError(message, retryable=bool(exc.retryable))
+    # Raising inside the handler would retain the response via __context__.
+    raise RefreshError(message) from cause
 
 
 class _DownloadSession(AuthorizedSession):
@@ -444,38 +446,36 @@ class GoogleAuth(ApiAttributeMixin):
                     **options,
                 )
             else:
-                key_error = None
-                try:
-                    if "client_json_dict" in config:
-                        source = "in client_json_dict"
-                        info = config["client_json_dict"]
-                    elif "client_json" in config:
-                        source = "in client_json"
-                        info = json.loads(config["client_json"])
-                    else:
-                        path = config["client_json_file_path"]
-                        source = f"file {path}"
-                        with open(path, encoding="utf-8") as stream:
-                            info = json.load(stream)
-                    info = {
-                        "token_uri": "https://oauth2.googleapis.com/token",
-                        **info,
-                    }
-                    self.credentials = (
-                        service_account.Credentials.from_service_account_info(
-                            info, **options
-                        )
-                    )
-                except (TypeError, ValueError) as exc:
-                    message = f"Invalid service account key {source}"
-                    if isinstance(exc, json.JSONDecodeError):
-                        message = f"{message}: {_json_error(exc)}"
-                    key_error = InvalidConfigError(message)
-                if key_error is not None:
-                    raise key_error from None
+                self.credentials = self._service_account_from_json(
+                    config, **options
+                )
         self._refresh_if_expired()
         if self.service is None:
             self.Authorize()
+
+    @staticmethod
+    def _service_account_from_json(config, **options):
+        try:
+            if "client_json_dict" in config:
+                source = "in client_json_dict"
+                info = config["client_json_dict"]
+            elif "client_json" in config:
+                source = "in client_json"
+                info = json.loads(config["client_json"])
+            else:
+                path = config["client_json_file_path"]
+                source = f"file {path}"
+                with open(path, encoding="utf-8") as stream:
+                    info = json.load(stream)
+            info = {"token_uri": "https://oauth2.googleapis.com/token", **info}
+            return service_account.Credentials.from_service_account_info(
+                info, **options
+            )
+        except (TypeError, ValueError) as exc:
+            reason = _credential_error_reason(exc)
+        raise InvalidConfigError(
+            f"Invalid service account key {source}: {reason}"
+        ) from None
 
     def _cache_destination(self):
         """The cache setting as it is written, and the place it names."""
@@ -670,13 +670,19 @@ class GoogleAuth(ApiAttributeMixin):
                 {"web"},
                 {"installed"},
             ):
-                raise ValueError("expected one 'web' or 'installed' client")
+                raise _CredentialFormatError(
+                    "expected one 'web' or 'installed' client"
+                )
             (info,) = config.values()
             if not isinstance(info, dict):
-                raise TypeError("expected one 'web' or 'installed' client")
+                raise _CredentialFormatError(
+                    "expected one 'web' or 'installed' client"
+                )
             redirect_uris = info["redirect_uris"]
             if not isinstance(redirect_uris, list) or not redirect_uris:
-                raise ValueError("'redirect_uris' must be a non-empty list")
+                raise _CredentialFormatError(
+                    "'redirect_uris' must be a non-empty list"
+                )
             return {
                 "client_id": info["client_id"],
                 "client_secret": info["client_secret"],
@@ -689,15 +695,10 @@ class GoogleAuth(ApiAttributeMixin):
             raise InvalidConfigError(
                 f"Invalid client secrets file {client_config_file}: {reason}"
             ) from exc
-        except (KeyError, IndexError, TypeError, ValueError) as exc:
-            if isinstance(exc, KeyError):
-                reason = f"missing {exc}"
-            elif isinstance(exc, json.JSONDecodeError):
-                reason = _json_error(exc)
-            elif isinstance(exc, UnicodeDecodeError):
-                reason = "invalid UTF-8"
-            else:
-                reason = str(exc)
+        except KeyError as exc:
+            reason = f"missing {exc}"
+        except (TypeError, ValueError) as exc:
+            reason = _credential_error_reason(exc)
         raise InvalidConfigError(
             f"Invalid client secrets file {client_config_file}: {reason}"
         ) from None
@@ -870,11 +871,11 @@ class GoogleAuth(ApiAttributeMixin):
             self.GetFlow()
         try:
             self.flow.fetch_token(code=code)
-        except (OAuth2Error, Warning):
-            pass
-        else:
             self._use_flow_credentials(self.flow.credentials)
             return
+        except (OAuth2Error, Warning):
+            # A scope-change warning can carry the entire token response.
+            pass
         raise AuthenticationError("OAuth2 code exchange failed") from None
 
     def _build_http(self):
