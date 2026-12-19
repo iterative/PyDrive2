@@ -154,81 +154,42 @@ def ValidateSettings(data):
 
 
 def _ValidateSettingsStruct(data, struct):
-    """Validates if provided data fits provided structure.
+    """Check supplied settings and require dependencies of the chosen backend."""
+    validated = set()
 
-    :param data: dictionary containing settings.
-    :type data: dict.
-    :param struct: dictionary containing structure information of settings.
-    :type struct: dict.
-    :raises: InvalidConfigError
-    """
-    validated: set[str] = set()
-    # Validate required elements and any optional elements that are provided.
-    for key in struct:
-        if key in validated:
-            continue
-        if struct[key]["required"]:
-            _ValidateSettingsElement(data, struct, key, validated)
-        elif (value := data.get(key)) is not None:
-            _ValidateSettingsElement(data, struct, key, validated, value)
-
-
-def _ValidateSettingsElement(data, struct, key, validated=None, value=None):
-    """Validates if provided element of settings data fits provided structure.
-
-    :param data: dictionary containing settings.
-    :type data: dict.
-    :param struct: dictionary containing structure information of settings.
-    :type struct: dict.
-    :param key: key of the settings element to validate.
-    :type key: str.
-    :param validated: keys already validated for this mapping.
-    :type validated: set[str] | None.
-    :param value: pre-fetched non-None value for key when already read.
-    :raises: InvalidConfigError
-    """
-    if validated is not None:
+    def validate(key, *, required):
         if key in validated:
             return
-        validated.add(key)
-    # Check if data exists. If not, check if default value exists.
-    if value is None:
+        rule = struct[key]
         value = data.get(key)
-    data_type = struct[key]["type"]
-    if value is None:
-        try:
-            default = struct[key]["default"]
-        except KeyError:
+        if value is None:
+            if not required:
+                return
+            if "default" not in rule:
+                raise InvalidConfigError(f"Missing required setting {key}")
+            value = data[key] = copy.deepcopy(rule["default"])
+        elif not isinstance(value, rule["type"]):
             raise InvalidConfigError(
-                f"Missing required setting {key}"
-            ) from None
-        else:
-            value = data[key] = copy.deepcopy(default)
-    # If data exists, Check type of the data
-    elif not isinstance(value, data_type):
-        raise InvalidConfigError(f"Setting {key} should be type {data_type}")
-    allowed = struct[key].get("allowed")
-    if allowed is not None and value not in allowed:
-        raise InvalidConfigError(f"Unknown {key}: {value!r}")
-    if struct[key].get("non_empty") and not value:
-        raise InvalidConfigError(f"Setting {key} cannot be empty")
-    # If type of this data is dict, check if structure of the data is valid.
-    if data_type is dict:
-        _ValidateSettingsStruct(value, struct[key]["struct"])
-    # If type of this data is list, check if all values in the list is valid.
-    elif data_type is list:
-        for element in value:
-            if not isinstance(element, struct[key]["struct"]):
-                raise InvalidConfigError(
-                    f"Setting {key} should be list of {struct[key]['struct']}"
-                )
-    # Check dependency of this attribute.
-    dependencies = struct[key].get("dependency")
-    if dependencies:
-        for dependency in dependencies:
+                f"Setting {key} should be type {rule['type']}"
+            )
+
+        validated.add(key)
+        if "allowed" in rule and value not in rule["allowed"]:
+            raise InvalidConfigError(f"Unknown {key}: {value!r}")
+        if rule.get("non_empty") and not value:
+            raise InvalidConfigError(f"Setting {key} cannot be empty")
+        if rule["type"] is dict:
+            _ValidateSettingsStruct(value, rule["struct"])
+        elif rule["type"] is list and not all(
+            isinstance(item, rule["struct"]) for item in value
+        ):
+            raise InvalidConfigError(
+                f"Setting {key} should be list of {rule['struct']}"
+            )
+        for dependency in rule.get("dependency", ()):
             if value == dependency["value"]:
-                for reqkey in dependency["attribute"]:
-                    if validated is None or reqkey not in validated:
-                        _ValidateSettingsElement(
-                            data, struct, reqkey, validated
-                        )
+                for child in dependency["attribute"]:
+                    validate(child, required=True)
+
+    for key, rule in struct.items():
+        validate(key, required=rule["required"])
