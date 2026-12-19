@@ -39,12 +39,28 @@ jobs:
       with:
         python-version: ${{ matrix.pyv }}
 
-    - name: Check gdrive registration from the base wheel
+    - name: Check the base wheel before and after installing fsspec
       if: matrix.os == 'ubuntu-latest' && matrix.pyv == '3.11'
       run: |
         python -m venv "$RUNNER_TEMP/gdrive-base"
         py="$RUNNER_TEMP/gdrive-base/bin/python"
-        "$py" -m pip install . fsspec gdrive-fsspec
+        "$py" -m pip install .
+        "$py" -I - <<'PY'
+        from pydrive2.auth import GoogleAuth
+        from pydrive2.drive import GoogleDrive
+        from pydrive2.files import GoogleDriveFile
+
+        try:
+            import pydrive2.fs
+        except ImportError as exc:
+            assert "PyDrive2[fsspec]" in str(exc)
+            assert isinstance(exc.__cause__, ModuleNotFoundError)
+            assert exc.__cause__.name == "fsspec"
+        else:
+            raise AssertionError("Expected ImportError without [fsspec]")
+        PY
+
+        "$py" -m pip install fsspec gdrive-fsspec
         "$py" -I - <<'PY'
         import fsspec
         cls = fsspec.get_filesystem_class("gdrive")
