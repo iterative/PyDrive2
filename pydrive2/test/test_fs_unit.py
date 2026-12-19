@@ -2323,8 +2323,9 @@ def test_rmdir_accepts_service_account_scopes_for_the_target_space(
     ("code", "reason"), [(503, "backendError"), (409, "conflict")]
 )
 def test_rmdir_checks_emptiness_again_after_transient_failure(
-    mock_drive, code, reason
+    mock_drive, mocker, code, reason
 ):
+    mocker.patch("time.sleep")
     drive, requests = mock_drive(
         listing(folder("dir", "D")),
         listing(),
@@ -3973,7 +3974,8 @@ def test_copy_creates_missing_directories_and_copies_on_drive(mock_drive):
         (429, "rateLimitExceeded"),
     ],
 )
-def test_copy_retries_only_copy_request(mock_drive, code, reason):
+def test_copy_retries_only_copy_request(mock_drive, mocker, code, reason):
+    mocker.patch("time.sleep")
     source = {"name": "payload", "id": "source", "mimeType": "text/plain"}
     drive, requests = mock_drive(
         response({"files": [source]}),
@@ -6158,6 +6160,28 @@ CUT_ANSWER = ({"status": "200", "content-length": "3"}, b"xy")
 REST = ({"status": "206", "content-range": "bytes 2-2/3"}, b"z")
 
 
+def test_get_file_of_2_mib_after_1_byte_holds_under_512_kib_more(
+    mock_drive, tmp_path
+):
+    def peak(size):
+        data = b"x" * size
+        item = dict(
+            NOTE, size=str(size), md5Checksum=hashlib.md5(data).hexdigest()
+        )
+        drive, _ = mock_drive(listing(item), ({"status": "200"}, data))
+        fs = filesystem(drive)
+        tracemalloc.start()
+        try:
+            fs.get_file("root/note", tmp_path / "note", block_size=64 * 1024)
+            return tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+    small = peak(1)
+    large = peak(2 * 1024 * 1024)
+    assert large - small < 512 * 1024, (small, large)
+
+
 def test_get_file_after_a_dropped_connection_resumes_at_the_next_byte(
     mock_drive, mocker, tmp_path
 ):
@@ -6787,7 +6811,10 @@ def test_open_by_id_preserves_refusal_for_an_uploaded_file(mock_drive):
     assert [query(r)["alt"] for r in requests] == [["media"], ["json"]]
 
 
-def test_open_by_id_does_not_switch_formats_after_returning_bytes(mock_drive):
+def test_open_by_id_does_not_switch_formats_after_returning_bytes(
+    mock_drive, mocker
+):
+    mocker.patch("time.sleep")
     drive, requests = mock_drive(
         ({"status": "200", "content-length": "4"}, b"ab"),
         error_response(403, "fileNotDownloadable"),
@@ -6874,8 +6901,9 @@ def test_exports_replace_distinct_link_names(mock_drive, tmp_path, link):
 
 @pytest.mark.parametrize("ignore", [False, True])
 def test_recursive_get_finishes_after_refused_exports(
-    mock_drive, tmp_path, caplog, ignore
+    mock_drive, mocker, tmp_path, caplog, ignore
 ):
+    mocker.patch("time.sleep")
     large = dict(GOOGLE_DOC, name="large")
     locked = dict(GOOGLE_DOC, name="locked", id="locked-id")
     drive, _ = mock_drive(
@@ -6908,7 +6936,10 @@ def test_recursive_get_finishes_after_refused_exports(
     )
 
 
-def test_failed_export_preserves_existing_local_file(mock_drive, tmp_path):
+def test_failed_export_preserves_existing_local_file(
+    mock_drive, mocker, tmp_path
+):
+    mocker.patch("time.sleep")
     drive, _ = mock_drive(
         listing(GOOGLE_DOC),
         CUT_ANSWER,
@@ -6931,7 +6962,10 @@ def test_failed_export_preserves_existing_local_file(mock_drive, tmp_path):
     "reason",
     ["conversionUnsupported", "exportFormatNotFound", "fileNotExportable"],
 )
-def test_read_translates_refused_exports_after_open(mock_drive, reason):
+def test_read_translates_refused_exports_after_open(
+    mock_drive, mocker, reason
+):
+    mocker.patch("time.sleep")
     drive, _ = mock_drive(
         listing(GOOGLE_DOC), CUT_ANSWER, error_response(400, reason)
     )
