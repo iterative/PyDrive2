@@ -7948,18 +7948,23 @@ def test_bounded_recursive_copy_filters_start_and_child_folders_beside_lower_id_
     child_shadow = _text_file("sub", "A2", "Z")
     child_dir = dict(folder("sub", "Z2"), parents=["Z"])
     note = _text_file("note", "N", "Z")
+    extra = _text_file("other", "O", "Z")
     drive, requests = mock_drive(
         listing(shadow, src),
-        listing(child_shadow, child_dir, note),
+        listing(child_shadow, child_dir, note, extra),
         listing(),  # cp_file creates missing parent "root/dst"
         response({"id": "D"}),
         response({"id": "CN"}),
+        response({"id": "CO"}),
     )
-    filesystem(drive).copy("root/src", "root/dst/", recursive=True, maxdepth=1)
+    filesystem(drive).copy(
+        "root/src/", "root/dst/", recursive=True, maxdepth=1
+    )
 
     assert _posted_copy_ops(requests) == [
         ("/drive/v3/files", "dst", ["root"], FOLDER_MIME_TYPE),
         ("/drive/v3/files/N/copy", "note", ["D"], None),
+        ("/drive/v3/files/O/copy", "other", ["D"], None),
     ]
 
 
