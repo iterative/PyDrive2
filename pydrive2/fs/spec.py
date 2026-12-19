@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from contextlib import closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -690,12 +691,71 @@ class _ListedItems:
         return self.ids.get(path)
 
 
+_ABSTRACT_COPY = AbstractFileSystem.copy
+
+
+def _fspath_str(path):
+    if isinstance(path, os.PathLike):
+        raw = os.fspath(path)
+        if isinstance(raw, str):
+            return raw
+    return path
+
+
+@contextmanager
+def _fallback_copy_progress(fs, callback, *, empty_list):
+    """Count copies only when a mixin forwards progress to cp_file unchanged."""
+    if callback is DEFAULT_CALLBACK:
+        yield
+        return
+
+    def state():
+        return getattr(callback, "size", None), getattr(
+            callback, "value", None
+        )
+
+    initial = state()
+    copied = 0
+
+    def before_copy(sender, received):
+        nonlocal copied
+        if sender is not fs or received is not callback:
+            return
+        if not copied and state() != initial:
+            # The mixin is reporting its own progress.
+            _FALLBACK_COPY_PROGRESS.set(None)
+            return
+        copied += 1
+        # A callback may itself start another copy.
+        token = _FALLBACK_COPY_PROGRESS.set(None)
+        try:
+            callback.relative_update(1)
+        finally:
+            _FALLBACK_COPY_PROGRESS.reset(token)
+
+    token = _FALLBACK_COPY_PROGRESS.set(before_copy)
+    try:
+        yield
+    finally:
+        _FALLBACK_COPY_PROGRESS.reset(token)
+    final = state()
+    if (
+        initial[0] is None
+        and final[0] is None
+        and (copied or (empty_list and final == initial))
+    ):
+        callback.set_size(copied)
+
+
 _TRANSFER_LISTING: ContextVar[
     tuple["GDriveFileSystem", _ListedItems] | None
 ] = ContextVar("_transfer_listing", default=None)
 _TRANSFER_ITEM: ContextVar[
     tuple["GDriveFileSystem", str, _ListedChild] | None
 ] = ContextVar("_transfer_item", default=None)
+_FALLBACK_COPY_PROGRESS: ContextVar[
+    Callable[[object, object], None] | None
+] = ContextVar("_fallback_copy_progress", default=None)
 
 
 def _check_replaceable(path, mime_type):
@@ -2156,7 +2216,7 @@ class GDriveFileSystem(AbstractFileSystem):
     def _plan_transfer(
         self, source, recursive, maxdepth, *, download, **kwargs
     ):
-        raw = os.fspath(source) if isinstance(source, os.PathLike) else source
+        raw = _fspath_str(source)
         # Only a recursive literal or a non-recursive glob uses one listing.
         if not isinstance(raw, str) or bool(recursive) == has_magic(raw):
             return None
@@ -2175,7 +2235,7 @@ class GDriveFileSystem(AbstractFileSystem):
             _TRANSFER_LISTING.reset(token)
 
         listed.finish(None if recursive else paths)
-        if isinstance(source, str) and (not recursive or maxdepth is not None):
+        if not recursive or maxdepth is not None:
             use_listed = self._uses_default("isdir") and self._uses_default(
                 "info"
             )
@@ -2194,23 +2254,29 @@ class GDriveFileSystem(AbstractFileSystem):
             paths = [p for p in paths if not trailing_sep(p) and not isdir(p)]
         return paths, listed
 
-    @staticmethod
-    def _transfer_destinations(source, sources, destination, *, dest_is_dir):
-        source_is_str = isinstance(source, str)
-        exists = source_is_str and (
-            (has_magic(source) and len(sources) == 1)
-            or (
-                not has_magic(source)
-                and dest_is_dir
-                and not trailing_sep(source)
+    def _transfer_destinations(
+        self, source, sources, destination, *, dest_is_dir
+    ):
+        raw = _fspath_str(source)
+        if isinstance(raw, str):
+            magic = has_magic(raw)
+            exists = (magic and len(sources) == 1) or (
+                not magic and dest_is_dir and not trailing_sep(raw)
             )
-        )
-        return other_paths(
-            sources,
-            destination,
-            exists=exists,
-            flatten=not source_is_str,
-        )
+            if not magic and sources and isinstance(destination, str):
+                candidate = posixpath.join(*self.split_path(raw)).rstrip("/")
+                prefix = candidate + "/"
+                if all(s.startswith(prefix) for s in sources):
+                    return other_paths(
+                        [candidate, *sources],
+                        destination,
+                        exists=exists,
+                        flatten=False,
+                    )[1:]
+            return other_paths(
+                sources, destination, exists=exists, flatten=False
+            )
+        return other_paths(sources, destination, exists=False, flatten=True)
 
     @contextmanager
     def _using_listed_item(self, path, item):
@@ -2233,6 +2299,7 @@ class GDriveFileSystem(AbstractFileSystem):
         call,
         **kwargs,
     ):
+        rpath = _fspath_str(rpath)
         plan = self._plan_transfer(
             rpath, recursive, maxdepth, download=True, _get_call=call, **kwargs
         )
@@ -2286,36 +2353,76 @@ class GDriveFileSystem(AbstractFileSystem):
         recursive=False,
         maxdepth=None,
         on_error=None,
+        callback=DEFAULT_CALLBACK,
         **kwargs,
     ):
+        if callback is None:
+            callback = DEFAULT_CALLBACK
+        path1 = _fspath_str(path1)
+        path2 = _fspath_str(path2)
         plan = self._plan_transfer(
             path1, recursive, maxdepth, download=False, **kwargs
         )
-        if plan is None:
-            return super().copy(
-                path1,
-                path2,
-                recursive=recursive,
-                maxdepth=maxdepth,
-                on_error=on_error,
-                **kwargs,
+        if plan is None and (
+            getattr(super().copy, "__func__", None) is not _ABSTRACT_COPY
+        ):
+            empty_list = (
+                isinstance(path1, list)
+                and isinstance(path2, list)
+                and not (path1 and path2)
             )
+            with _fallback_copy_progress(
+                self, callback, empty_list=empty_list
+            ):
+                return super().copy(
+                    path1,
+                    path2,
+                    recursive=recursive,
+                    maxdepth=maxdepth,
+                    on_error=on_error,
+                    callback=callback,
+                    **kwargs,
+                )
         if on_error is None:
             on_error = "ignore" if recursive else "raise"
-        paths1, listed = plan
-        if not paths1:
-            return None
-        if isinstance(path2, os.PathLike):
-            path2 = os.fspath(path2)
-        dest_is_dir = isinstance(path2, str) and (
-            trailing_sep(path2) or self.isdir(path2)
-        )
-        paths2 = self._transfer_destinations(
-            path1, paths1, path2, dest_is_dir=dest_is_dir
-        )
-        for p1, p2 in zip(paths1, paths2):
+        listed = None
+        if (
+            plan is None
+            and isinstance(path1, list)
+            and isinstance(path2, list)
+        ):
+            size = min(len(path1), len(path2))
+            pairs = zip(path1, path2)
+        else:
+            if plan is not None:
+                paths1, listed = plan
+            else:
+                paths1 = self.expand_path(
+                    path1, recursive=recursive, maxdepth=maxdepth, **kwargs
+                )
+                if isinstance(path1, str) and (
+                    not recursive or maxdepth is not None
+                ):
+                    paths1 = [
+                        p
+                        for p in paths1
+                        if not (trailing_sep(p) or self.isdir(p))
+                    ]
+            if not paths1:
+                return None
+            dest_is_dir = isinstance(path2, str) and (
+                trailing_sep(path2) or self.isdir(path2)
+            )
+            paths2 = self._transfer_destinations(
+                path1, paths1, path2, dest_is_dir=dest_is_dir
+            )
+            size = len(paths2)
+            pairs = zip(paths1, paths2, strict=True)
+        callback.set_size(size)
+        for p1, p2 in callback.wrap(pairs):
             try:
-                with self._using_listed_item(p1, listed.lookup(p1)):
+                item = None if listed is None else listed.lookup(p1)
+                with self._using_listed_item(p1, item):
                     self.cp_file(p1, p2, **kwargs)
             except FileNotFoundError:
                 if on_error == "raise":
@@ -2464,6 +2571,9 @@ class GDriveFileSystem(AbstractFileSystem):
 
     def cp_file(self, lpath, rpath, **kwargs):
         """Copy a file on Drive, replacing a file this filesystem knows there."""
+        before_copy = _FALLBACK_COPY_PROGRESS.get()
+        if before_copy is not None:
+            before_copy(self, kwargs.get("callback"))
         _, base = self._split_mounted_path(rpath)
         source_id, mime_type = self._lookup_item(lpath)
         if mime_type == FOLDER_MIME_TYPE:
