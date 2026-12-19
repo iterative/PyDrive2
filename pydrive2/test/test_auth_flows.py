@@ -1895,6 +1895,7 @@ def test_settings_file_error_does_not_quote_the_file(tmp_path, line):
     path.write_text(f"client_config:\n  {line}\n")
     with pytest.raises(SettingsError, match="invalid YAML") as error:
         GoogleAuth(path)
+    assert error.value.__context__ is None
     assert str(path) in str(error.value)
     shown = "".join(traceback.format_exception(error.value))
     assert "secret-value" not in shown
