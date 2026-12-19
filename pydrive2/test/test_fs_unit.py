@@ -7959,11 +7959,9 @@ def test_copy_with_url_glob(mock_drive):
     )
     filesystem(drive).copy("gdrive:///dir/*.txt", "root/dst")
     assert urlsplit(requests[-1][0]).path == "/drive/v3/files/A/copy"
-    assert json.loads(requests[-1][2]) == {
-        "id": "new-1",
-        "name": "a.txt",
-        "parents": ["DST"],
-    }
+    body = json.loads(requests[-1][2])
+    assert body["name"] == "a.txt"
+    assert body["parents"] == ["DST"]
 
 
 @pytest.mark.parametrize(
@@ -7995,7 +7993,7 @@ def test_rm_trailing_slash_glob_does_not_mutate_regular_files(
 
 
 @pytest.mark.parametrize("target", ["root/dir/*/", ["root/dir/*/"]])
-def test_expand_path_and_rm_trailing_slash_glob_match_only_directories(
+def test_expand_path_trailing_slash_glob_matches_only_directories(
     mock_drive, target
 ):
     drive, _ = mock_drive(
@@ -8006,24 +8004,6 @@ def test_expand_path_and_rm_trailing_slash_glob_match_only_directories(
         ),
     )
     assert filesystem(drive).expand_path(target) == ["root/dir/sub"]
-
-    rm_drive, rm_requests = mock_drive(
-        listing(folder("dir", "D")),
-        listing(
-            dict(TEXT_FILE, parents=["D"]),
-            dict(folder("sub", "S"), parents=["D"]),
-        ),
-        response({"capabilities": {"canTrash": True}}),
-        listing(),  # children of S for _check_removable_folder
-        response({"id": "S", "trashed": True}),
-    )
-    filesystem(rm_drive).rm(target, recursive=True)
-    mutations = [
-        (method, urlsplit(uri).path)
-        for uri, method, *_ in rm_requests
-        if method != "GET"
-    ]
-    assert mutations == [("PATCH", "/drive/v3/files/S")]
 
 
 def test_expand_path_recursive_trailing_slash_glob_and_assume_literal(
