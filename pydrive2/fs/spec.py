@@ -1952,48 +1952,44 @@ class GDriveFileSystem(AbstractFileSystem):
         assume_literal=False,
         **kwargs,
     ):
+        # fsspec strips the trailing slash before calling glob. Keep it for
+        # directory-only patterns and let fsspec expand the literal matches.
         if maxdepth is not None and maxdepth < 1:
             raise ValueError("maxdepth must be at least 1")
-
         paths = [path] if isinstance(path, (str, os.PathLike)) else list(path)
         out = set()
         for item in paths:
             raw = os.fspath(item)
-            if not assume_literal and has_magic(raw):
-                matches = sorted(
-                    set(self.glob(raw, maxdepth=maxdepth, **kwargs))
-                )
-                out.update(matches)
-                if (
-                    recursive
-                    and matches
-                    and (maxdepth is None or maxdepth > 1)
-                ):
+            if assume_literal or not has_magic(raw):
+                literal = self._strip_protocol(raw)
+                if recursive:
                     out.update(
-                        self.expand_path(
-                            matches,
-                            recursive=True,
-                            maxdepth=(
-                                maxdepth - 1 if maxdepth is not None else None
-                            ),
-                            assume_literal=True,
+                        self.find(
+                            literal,
+                            maxdepth=maxdepth,
+                            withdirs=True,
+                            detail=False,
                             **kwargs,
                         )
                     )
+                if literal not in out and (
+                    not recursive or self.exists(literal)
+                ):
+                    out.add(literal)
                 continue
-            p = self._strip_protocol(raw)
-            if recursive:
+
+            matches = sorted(self.glob(raw, maxdepth=maxdepth, **kwargs))
+            out.update(matches)
+            if recursive and matches and maxdepth != 1:
                 out.update(
-                    self.find(
-                        p,
-                        maxdepth=maxdepth,
-                        withdirs=True,
-                        detail=False,
+                    super().expand_path(
+                        matches,
+                        recursive=True,
+                        maxdepth=None if maxdepth is None else maxdepth - 1,
+                        assume_literal=True,
                         **kwargs,
                     )
                 )
-            if p not in out and (not recursive or self.exists(p)):
-                out.add(p)
         if not out:
             raise FileNotFoundError(paths)
         return sorted(out)
