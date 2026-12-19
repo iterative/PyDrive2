@@ -11,12 +11,12 @@ import uuid
 import webbrowser
 from base64 import urlsafe_b64encode
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from http.client import HTTPConnection
 from pathlib import Path
-from threading import Barrier, Event
+from threading import Barrier, BrokenBarrierError, Event
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import fsspec
@@ -29,6 +29,7 @@ from cryptography.hazmat.primitives.serialization import pkcs12
 from filelock import Timeout
 from google.auth import jwt
 from google.auth.exceptions import RefreshError as GoogleRefreshError
+from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials
 from google_auth_httplib2 import AuthorizedHttp, Request
 
@@ -2001,3 +2002,222 @@ def test_authenticate_prints_nothing(mocker, capsys):
     auth.Authenticate("code")
     assert auth.credentials.token == "token"
     assert capsys.readouterr().out == ""
+
+
+def test_refresh_after_chdir_updates_explicit_relative_credentials_file(
+    tmp_path, monkeypatch, token_endpoint
+):
+    start, elsewhere = tmp_path / "start", tmp_path / "elsewhere"
+    start.mkdir()
+    elsewhere.mkdir()
+    monkeypatch.chdir(start)
+
+    setup = GoogleAuth(settings_file=None)
+    setup.credentials = Credentials(
+        None,
+        refresh_token="refresh",
+        client_id="id",
+        client_secret="secret",
+        token_uri=TOKEN_URI,
+    )
+    setup.SaveCredentialsFile("creds.json")
+
+    auth = GoogleAuth(settings_file=None)
+    auth.LoadCredentialsFile("creds.json")
+    monkeypatch.chdir(elsewhere)
+    auth.Refresh()
+
+    assert auth.credentials.valid
+    assert len(token_endpoint) == 1
+    assert json.loads((start / "creds.json").read_text())["token"] == "fresh"
+    assert list(elsewhere.iterdir()) == []
+
+
+def test_concurrent_service_auth_authorizes_and_refreshes_once(
+    service_info, mocker, token_endpoint
+):
+    auth = GoogleAuth(
+        settings={
+            "client_config_backend": "service",
+            "service_config": {"client_json_dict": service_info},
+        }
+    )
+    orig_from_info = service_account.Credentials.from_service_account_info
+    created = 0
+    both_building = Barrier(2)
+
+    def build_credentials(*args, **kwargs):
+        nonlocal created
+        created += 1
+        with suppress(BrokenBarrierError):
+            both_building.wait(timeout=0.1)
+        return orig_from_info(*args, **kwargs)
+
+    mocker.patch.object(
+        service_account.Credentials,
+        "from_service_account_info",
+        side_effect=build_credentials,
+    )
+    authorize = mocker.spy(auth, "Authorize")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        calls = [pool.submit(auth.ServiceAuth) for _ in range(2)]
+        for call in calls:
+            call.result()
+
+    assert created == 1
+    assert authorize.call_count == 1
+    assert len(token_endpoint) == 1
+    assert auth.auth_method == "service"
+    assert auth.service is not None
+    assert isinstance(auth.http, AuthorizedHttp)
+    assert auth.http.credentials is auth.credentials
+
+
+@pytest.mark.parametrize(
+    "service_config",
+    [{}, {"client_json": "{not-json"}],
+)
+def test_failed_service_auth_does_not_set_auth_method(service_config):
+    auth = GoogleAuth(
+        settings={
+            "client_config_backend": "service",
+            "service_config": service_config,
+        }
+    )
+    with pytest.raises(InvalidConfigError):
+        auth.ServiceAuth()
+    assert auth.auth_method is None
+
+
+def test_concurrent_local_webserver_auth_loads_cache_once(mocker):
+    saved = {}
+    setup = dictionary_cache_auth(saved)
+    setup.credentials = Credentials("cached", expiry=datetime(2099, 1, 1))
+    setup.SaveCredentials()
+
+    auth = dictionary_cache_auth(saved)
+    auth.credentials = None
+    orig_load = auth._load_credentials
+    loads = 0
+    both_loading = Barrier(2)
+    authorized = Event()
+
+    def load_credentials(store):
+        nonlocal loads
+        loads += 1
+        call_number = loads
+        with suppress(BrokenBarrierError):
+            both_loading.wait(timeout=0.1)
+        if call_number > 1:
+            authorized.wait(timeout=1)
+        orig_load(store)
+
+    mocker.patch.object(
+        auth, "_load_credentials", side_effect=load_credentials
+    )
+
+    def sign_in_and_authorize():
+        auth.LocalWebserverAuth()
+        with auth._refresh_lock:
+            if auth.service is None:
+                auth.Authorize()
+        authorized.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        calls = [pool.submit(sign_in_and_authorize) for _ in range(2)]
+        for call in calls:
+            call.result()
+
+    assert loads == 1
+    assert auth.credentials.valid
+    assert auth.service is not None
+    assert isinstance(auth.http, AuthorizedHttp)
+    assert auth.http.credentials is auth.credentials
+
+
+def test_concurrent_local_webserver_auth_runs_interactive_login_once(mocker):
+    auth = GoogleAuth(settings=dict(CLIENT_SETTINGS))
+    runs = 0
+    both_signing_in = Barrier(2)
+
+    def run_local_server(*args, **kwargs):
+        nonlocal runs
+        runs += 1
+        with suppress(BrokenBarrierError):
+            both_signing_in.wait(timeout=0.1)
+        return Credentials("signed-in", expiry=datetime(2099, 1, 1))
+
+    mocker.patch(
+        "google_auth_oauthlib.flow.InstalledAppFlow.run_local_server",
+        side_effect=run_local_server,
+    )
+    get_flow = mocker.spy(auth, "GetFlow")
+    authorize = mocker.spy(auth, "Authorize")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        calls = [
+            pool.submit(auth.LocalWebserverAuth, launch_browser=False)
+            for _ in range(2)
+        ]
+        for call in calls:
+            call.result()
+
+    assert runs == 1
+    assert get_flow.call_count == 1
+    assert authorize.call_count == 1
+    assert auth.credentials.token == "signed-in"
+    assert auth.service is not None
+    assert isinstance(auth.http, AuthorizedHttp)
+    assert auth.http.credentials is auth.credentials
+
+
+def test_load_auth_refreshes_when_token_expires_before_authorize(
+    mocker, token_endpoint
+):
+    class _ExpiringCredentials(Credentials):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._checks = 0
+
+        @property
+        def valid(self):
+            self._checks += 1
+            if self._checks == 1:
+                return True
+            return super().valid
+
+    auth = GoogleAuth(settings_file=None)
+    auth.credentials = _ExpiringCredentials(
+        None,
+        refresh_token="refresh",
+        client_id="id",
+        client_secret="secret",
+        token_uri=TOKEN_URI,
+    )
+    mocker.patch("googleapiclient.http.HttpRequest.execute", return_value={})
+
+    GoogleDrive(auth).GetAbout()
+
+    assert len(token_endpoint) == 1
+    assert auth.credentials.token == "fresh"
+    assert auth.credentials.valid
+    assert auth.service is not None
+    assert isinstance(auth.http, AuthorizedHttp)
+    assert auth.http.credentials is auth.credentials
+
+
+def test_loading_an_unreadable_credentials_file_raises_permission_error(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "credentials.json"
+    path.write_text('{"token": "cached"}')
+
+    def deny_open(*args, **kwargs):
+        raise PermissionError(errno.EACCES, "Permission denied", str(path))
+
+    monkeypatch.setattr("pydrive2._credentials.open", deny_open, raising=False)
+    auth = GoogleAuth(settings_file=None)
+    with pytest.raises(PermissionError) as error:
+        auth.LoadCredentialsFile(path)
+    assert not isinstance(error.value, InvalidCredentialsError)
