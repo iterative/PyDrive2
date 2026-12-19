@@ -7914,15 +7914,19 @@ def test_exists_rechecks_incomplete_moved_ancestor_sibling_before_write(
         listing(sub_q),
         listing(dir_item),
         listing(sub_root),
-        response({"parents": ["RealRoot"]}),
-        response(moved_sub),
         listing(moved_sub, sub_q),
         listing(file_item, dir_item),
         response(file_item),
     )
     fs = filesystem(drive)
     assert fs.exists("root/dup/sub/item")
-    fs.mv("root/sub", "root/dup")
+    assert fs.exists("root/sub")
+    # Drive can acquire a duplicate between a destination check and a move.
+    # Reproduce the resulting incomplete cache entry without moving onto
+    # an existing directory through the public API.
+    fs._dirs.moved(
+        fs._dirs.generation, "S2", "P", "sub", "dup/sub", unique_source=True
+    )
 
     before = len(requests)
     assert fs.exists("root/dup/sub/item")
