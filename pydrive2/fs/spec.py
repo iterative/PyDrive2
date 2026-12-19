@@ -474,38 +474,14 @@ class _GetCall:
     def is_under_skipped_dir(self, rpath, lpath):
         if not self.skipped_dirs:
             return False
-        matched = [
-            skipped
-            for ancestor in _ancestors(rpath)
-            if (skipped := self.skipped_dirs.get(ancestor)) is not None
-        ]
-        if not matched:
-            return False
-        local_ancestors = set(
+        # A flattened list can still save a child outside the blocked folder.
+        parents = set(
             _local_ancestors(os.path.normcase(os.path.abspath(lpath)))
         )
         return any(
-            not skipped.isdisjoint(local_ancestors) for skipped in matched
+            not parents.isdisjoint(self.skipped_dirs.get(parent, ()))
+            for parent in _ancestors(rpath)
         )
-
-    def _has_file_ancestor(self, abs_path):
-        if not self.written_files:
-            return False
-        for candidate in _local_ancestors(abs_path):
-            key = os.path.normcase(candidate)
-            if key in self.written_files:
-                return True
-            if key in self.written_dirs:
-                return False
-            try:
-                existing = os.lstat(candidate)
-            except (FileNotFoundError, NotADirectoryError):
-                continue
-            if stat.S_ISDIR(existing.st_mode):
-                return False
-            file_id = (existing.st_dev, existing.st_ino)
-            return bool(existing.st_ino) and file_id in self.file_ids
-        return False
 
     def has_local_collision(self, lpath, *, for_dir=False):
         abs_path = os.path.abspath(lpath)
@@ -520,7 +496,7 @@ class _GetCall:
         try:
             existing = os.lstat(abs_path)
         except (FileNotFoundError, NotADirectoryError):
-            return self._has_file_ancestor(abs_path)
+            return False
         if not existing.st_ino:
             return False
         file_id = (existing.st_dev, existing.st_ino)
@@ -528,7 +504,7 @@ class _GetCall:
             not for_dir and file_id in self.dir_ids
         )
 
-    def _record_dir(self, path):
+    def record_dir(self, path):
         key = os.path.normcase(path)
         if key in self.written_dirs:
             return
@@ -541,34 +517,28 @@ class _GetCall:
             if target.st_ino:
                 self.dir_ids.add((target.st_dev, target.st_ino))
 
-    def _record_dirs(self, abs_path, created):
+    def record_parents(self, path, created):
         for directory in created:
-            self._record_dir(directory)
+            self.record_dir(directory)
+        # A depth-limited listing can omit directories under the output root.
         if self.local_root is None:
             return
-        dirs: list[str] = []
-        for ancestor in _local_ancestors(abs_path):
-            key = os.path.normcase(ancestor)
-            if key == self.local_root:
-                for directory in dirs:
-                    self._record_dir(directory)
-                return
-            if key not in self.written_dirs:
-                dirs.append(ancestor)
+        ancestors: list[str] = []
+        for directory in _local_ancestors(os.path.abspath(path)):
+            if os.path.normcase(directory) == self.local_root:
+                for ancestor in ancestors:
+                    self.record_dir(ancestor)
+                break
+            ancestors.append(directory)
 
-    def record_dir(self, lpath, created=()):
-        abs_path = os.path.abspath(lpath)
-        self._record_dir(abs_path)
-        self._record_dirs(abs_path, created)
-
-    def record_file(self, lpath, destination, created=()):
+    def record_file(self, lpath, destination, created):
         abs_path = os.path.abspath(lpath)
         self.written_files.add(os.path.normcase(abs_path))
         self.written_files.add(os.path.normcase(destination))
         saved = os.lstat(destination)
         if saved.st_ino:
             self.file_ids.add((saved.st_dev, saved.st_ino))
-        self._record_dirs(abs_path, created)
+        self.record_parents(abs_path, created)
 
 
 class _RecursiveDownload(AbstractFileSystem):
@@ -878,18 +848,6 @@ def _local_ancestors(path):
         parent = os.path.dirname(path)
 
 
-def _missing_ancestors(path):
-    missing = []
-    candidate = os.path.abspath(path)
-    while not os.path.exists(candidate):
-        missing.append(candidate)
-        parent = os.path.dirname(candidate)
-        if parent == candidate:
-            break
-        candidate = parent
-    return missing
-
-
 def _batches(items, size):
     iterator = iter(items)
     while batch := list(islice(iterator, size)):
@@ -1079,49 +1037,46 @@ def _destination_mode(path):
     return mode
 
 
-def _check_parent_directory(parent, destination):
-    """Fail before downloading when an existing ancestor is not a directory."""
-    candidate = parent
-    while True:
-        try:
-            try:
-                mode = os.stat(candidate).st_mode
-            except FileNotFoundError:
-                os.lstat(candidate)
-            else:
-                if stat.S_ISDIR(mode):
-                    return
-        except FileNotFoundError:
-            upper = os.path.dirname(candidate)
-            if upper == candidate:
-                return
-            candidate = upper
-            continue
-        except NotADirectoryError:
+def _missing_parents(path, call):
+    """Return missing parents, or None if an earlier download blocks them."""
+    missing = []
+    for parent in _local_ancestors(os.path.abspath(path)):
+        key = os.path.normcase(parent)
+        if call and key in call.written_files:
+            return None
+        if call and key in call.written_dirs:
             break
-        break
-    raise NotADirectoryError(
-        errno.ENOTDIR, os.strerror(errno.ENOTDIR), destination
-    ) from None
+        try:
+            info = os.lstat(parent)
+        except (FileNotFoundError, NotADirectoryError):
+            # A non-directory ancestor can appear as a missing path on Windows.
+            missing.append(parent)
+            continue
+        if stat.S_ISDIR(info.st_mode) or (
+            stat.S_ISLNK(info.st_mode) and os.path.isdir(parent)
+        ):
+            break
+        if (
+            call
+            and info.st_ino
+            and (info.st_dev, info.st_ino) in call.file_ids
+        ):
+            return None
+        raise NotADirectoryError(
+            errno.ENOTDIR, os.strerror(errno.ENOTDIR), path
+        )
+    return missing
 
 
-def _split_download_path(destination):
+def _download_path(destination):
     path = os.fsdecode(destination)
     if not path:
         raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
     parent, name = os.path.split(path)
     if name in ("", ".", ".."):
         raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)
-    return parent, name
-
-
-def _download_path(destination):
-    parent, name = _split_download_path(destination)
     parent = os.path.realpath(parent or ".")
-    destination = os.path.join(parent, name)
-    if _destination_mode(destination) is None:
-        _check_parent_directory(parent, destination)
-    return destination
+    return os.path.join(parent, name)
 
 
 @contextmanager
@@ -2932,7 +2887,8 @@ class GDriveFileSystem(AbstractFileSystem):
         if call is None:
             os.makedirs(lpath, exist_ok=True)
             return
-        if call.has_local_collision(lpath, for_dir=True):
+        created = _missing_parents(lpath, call)
+        if created is None or call.has_local_collision(lpath, for_dir=True):
             logger.warning(
                 "Skipping %s: another item was saved as %s", rpath, lpath
             )
@@ -2940,9 +2896,9 @@ class GDriveFileSystem(AbstractFileSystem):
                 os.path.normcase(os.path.abspath(lpath))
             )
             return
-        created = _missing_ancestors(lpath)
         os.makedirs(lpath, exist_ok=True)
-        call.record_dir(lpath, created)
+        call.record_dir(os.path.abspath(lpath))
+        call.record_parents(lpath, created)
 
     def _get_readable_file(self, rpath, lpath, callback, block_size, call):
         if call:
@@ -2976,19 +2932,14 @@ class GDriveFileSystem(AbstractFileSystem):
                 download.extension
             ):
                 lpath += download.extension
-            # A Doc named "a" and a file named "a.docx" share a local name.
-            _split_download_path(lpath)
-            if call.has_local_collision(lpath):
-                logger.warning(
-                    "Skipping %s: another item was saved as %s", rpath, lpath
-                )
-                return
         destination = _download_path(lpath)
-        created = (
-            _missing_ancestors(os.path.dirname(os.path.abspath(lpath)))
-            if call is not None
-            else ()
-        )
+        created = _missing_parents(lpath, call)
+        if created is None or (call and call.has_local_collision(lpath)):
+            logger.warning(
+                "Skipping %s: another item was saved as %s", rpath, lpath
+            )
+            return
+        _destination_mode(destination)
         checked = download.checksum is not None
         with (
             self._download_errors(download, discovered),
