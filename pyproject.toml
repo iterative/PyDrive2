@@ -73,6 +73,10 @@ packages=[
 
 [tool.setuptools_scm]
 
+[tool.check-wheel-contents]
+# PyInstaller discovers hooks by hyphenated filename, e.g. hook-googleapiclient.py.
+ignore = ["W004"]
+
 [tool.ruff]
 line-length = 79
 
