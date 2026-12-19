@@ -123,14 +123,15 @@ def LoadSettingsFile(filename=SETTINGS_FILE):
         mark = getattr(exc, "problem_mark", None)
         if mark is not None:
             problem += f" at line {mark.line + 1}, column {mark.column + 1}"
-        raise SettingsError(
-            f"Cannot read settings file {filename}: invalid YAML ({problem})"
-        ) from None
-    if data is not None and not isinstance(data, dict):
-        raise SettingsError(
-            f"Settings file {filename} must hold a mapping of settings"
-        )
-    return data
+    else:
+        if data is not None and not isinstance(data, dict):
+            raise SettingsError(
+                f"Settings file {filename} must hold a mapping of settings"
+            )
+        return data
+    raise SettingsError(
+        f"Cannot read settings file {filename}: invalid YAML ({problem})"
+    ) from None
 
 
 def ValidateSettings(data):
