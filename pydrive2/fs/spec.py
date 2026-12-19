@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from contextlib import closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -22,7 +23,6 @@ from glob import has_magic
 from http.client import HTTPException, IncompleteRead
 from itertools import count, islice, pairwise
 from operator import attrgetter
-from typing import Any
 from weakref import WeakValueDictionary
 
 from fsspec.callbacks import DEFAULT_CALLBACK
@@ -702,59 +702,49 @@ def _fspath_str(path):
     return path
 
 
-@dataclass(slots=True)
-class _FallbackCopyProgress:
-    fs: "GDriveFileSystem"
-    callback: Any
-    empty_list: bool = False
-    initial_size: Any = field(init=False)
-    initial_value: Any = field(init=False)
-    copied: int = 0
-    delegated_handled: bool = False
-    in_callback: bool = False
-    _token: Any = field(default=None, init=False)
+@contextmanager
+def _fallback_copy_progress(fs, callback, *, empty_list):
+    """Count copies only when a mixin forwards progress to cp_file unchanged."""
+    if callback is DEFAULT_CALLBACK:
+        yield
+        return
 
-    def __post_init__(self) -> None:
-        self.initial_size = getattr(self.callback, "size", None)
-        self.initial_value = getattr(self.callback, "value", None)
+    def state():
+        return getattr(callback, "size", None), getattr(
+            callback, "value", None
+        )
 
-    def __enter__(self) -> None:
-        self._token = _FALLBACK_COPY_PROGRESS.set(self)
+    initial = state()
+    copied = 0
 
-    def __exit__(self, exc_type, exc, tb) -> None:
-        _FALLBACK_COPY_PROGRESS.reset(self._token)
-        if (
-            exc_type is None
-            and not self.delegated_handled
-            and (self.copied or self.empty_list)
-            and self.initial_size is None
-            and getattr(self.callback, "size", None) is None
-            and (
-                self.copied
-                or getattr(self.callback, "value", None) == self.initial_value
-            )
-        ):
-            self.callback.set_size(self.copied)
-
-    def before_copy(self, received_callback: Any) -> None:
-        if (
-            received_callback is not self.callback
-            or self.delegated_handled
-            or self.in_callback
-        ):
+    def before_copy(sender, received):
+        nonlocal copied
+        if sender is not fs or received is not callback:
             return
-        if not self.copied and (
-            getattr(self.callback, "size", None) != self.initial_size
-            or getattr(self.callback, "value", None) != self.initial_value
-        ):
-            self.delegated_handled = True
+        if not copied and state() != initial:
+            # The mixin is reporting its own progress.
+            _FALLBACK_COPY_PROGRESS.set(None)
             return
-        self.copied += 1
-        self.in_callback = True
+        copied += 1
+        # A callback may itself start another copy.
+        token = _FALLBACK_COPY_PROGRESS.set(None)
         try:
-            self.callback.relative_update(1)
+            callback.relative_update(1)
         finally:
-            self.in_callback = False
+            _FALLBACK_COPY_PROGRESS.reset(token)
+
+    token = _FALLBACK_COPY_PROGRESS.set(before_copy)
+    try:
+        yield
+    finally:
+        _FALLBACK_COPY_PROGRESS.reset(token)
+    final = state()
+    if (
+        initial[0] is None
+        and final[0] is None
+        and (copied or (empty_list and final == initial))
+    ):
+        callback.set_size(copied)
 
 
 _TRANSFER_LISTING: ContextVar[
@@ -763,9 +753,9 @@ _TRANSFER_LISTING: ContextVar[
 _TRANSFER_ITEM: ContextVar[
     tuple["GDriveFileSystem", str, _ListedChild] | None
 ] = ContextVar("_transfer_item", default=None)
-_FALLBACK_COPY_PROGRESS: ContextVar[_FallbackCopyProgress | None] = ContextVar(
-    "_fallback_copy_progress", default=None
-)
+_FALLBACK_COPY_PROGRESS: ContextVar[
+    Callable[[object, object], None] | None
+] = ContextVar("_fallback_copy_progress", default=None)
 
 
 def _check_replaceable(path, mime_type):
@@ -2381,14 +2371,9 @@ class GDriveFileSystem(AbstractFileSystem):
                 and isinstance(path2, list)
                 and not (path1 and path2)
             )
-            tracking = (
-                nullcontext()
-                if callback is DEFAULT_CALLBACK
-                else _FallbackCopyProgress(
-                    self, callback, empty_list=empty_list
-                )
-            )
-            with tracking:
+            with _fallback_copy_progress(
+                self, callback, empty_list=empty_list
+            ):
                 return super().copy(
                     path1,
                     path2,
@@ -2586,9 +2571,9 @@ class GDriveFileSystem(AbstractFileSystem):
 
     def cp_file(self, lpath, rpath, **kwargs):
         """Copy a file on Drive, replacing a file this filesystem knows there."""
-        progress = _FALLBACK_COPY_PROGRESS.get()
-        if progress is not None and progress.fs is self:
-            progress.before_copy(kwargs.get("callback"))
+        before_copy = _FALLBACK_COPY_PROGRESS.get()
+        if before_copy is not None:
+            before_copy(self, kwargs.get("callback"))
         _, base = self._split_mounted_path(rpath)
         source_id, mime_type = self._lookup_item(lpath)
         if mime_type == FOLDER_MIME_TYPE:
