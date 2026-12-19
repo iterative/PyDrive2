@@ -919,14 +919,6 @@ def test_get_auth_url_with_service_account_settings_uses_a_loaded_oauth_client(
     [
         pytest.param({}, "'service_config' setting", id="default-settings"),
         pytest.param(
-            {
-                "client_config_backend": "service",
-                "service_config": {"client_pkcs12_file_path": "key.p12"},
-            },
-            "Missing client_service_email for PKCS12 key",
-            id="pkcs12-without-email",
-        ),
-        pytest.param(
             {"client_config_backend": "service", "service_config": {}},
             "'service_config' setting",
             id="empty-service-config",
@@ -2185,6 +2177,19 @@ def test_authorize_rejects_missing_or_expired_credentials(credentials):
         AuthenticationError, match="No valid credentials provided to authorize"
     ):
         auth.Authorize()
+
+
+def test_pkcs12_requires_the_service_account_email():
+    auth = GoogleAuth(
+        settings={
+            "client_config_backend": "service",
+            "service_config": {"client_pkcs12_file_path": "key.p12"},
+        }
+    )
+    with pytest.raises(
+        InvalidConfigError, match="Missing client_service_email"
+    ):
+        auth.ServiceAuth()
 
 
 def test_pkcs12_without_private_key(tmp_path, mocker):
