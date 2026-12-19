@@ -51,7 +51,7 @@ tests = [
     "timeout-decorator",
     "pytest-mock",
     "pyinstaller",
-    "ruff==0.17.6",
+    "ruff==0.17.7",
 ]
 typing = ["mypy==2.4.1", "types-httplib2", "types-PyYAML"]
 
