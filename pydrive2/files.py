@@ -130,6 +130,18 @@ def _read_from_start(stream, size):
     return bytes(data)
 
 
+def _content_bytes(stream):
+    """Read a seekable binary stream without moving its position."""
+    if isinstance(stream, io.BytesIO):
+        return stream.getvalue()
+    position = stream.tell()
+    stream.seek(0)
+    try:
+        return stream.read()
+    finally:
+        stream.seek(position)
+
+
 # Usage: MIME_TYPE_TO_BOM['<Google Drive mime type>']['<download mimetype>'].
 MIME_TYPE_TO_BOM = {
     "application/vnd.google-apps.document": {"text/plain": "\ufeff".encode()}
@@ -494,11 +506,7 @@ class GoogleDriveFile(ApiResource):
     """
 
     # Listings keep many of these, so they have slots instead of dictionaries.
-    __slots__ = (
-        "__weakref__",
-        "_state",
-        "http",
-    )
+    __slots__ = ("__weakref__", "_state", "http")
 
     auth = _SharedAttribute("auth")
     metadata = _SharedAttribute("metadata")
@@ -621,6 +629,9 @@ class GoogleDriveFile(ApiResource):
     ):
         """Get content of this file as a string.
 
+        Pending edits are read locally. If the stream is closed, a pending
+        edit raises ValueError and an uploaded file is fetched from Drive.
+
         :param mimetype: The mimetype of the content string.
         :type mimetype: str
 
@@ -640,18 +651,7 @@ class GoogleDriveFile(ApiResource):
             or self._export_mimetype != mimetype
         ):
             self.FetchContent(mimetype, remove_bom)
-        stream = self.content
-        if isinstance(stream, io.BytesIO):
-            data = stream.getvalue()
-        else:
-            pos = stream.tell()
-            try:
-                stream.seek(0)
-                data = stream.read()
-            finally:
-                with contextlib.suppress(OSError, ValueError):
-                    stream.seek(pos)
-        return data.decode(encoding)
+        return _content_bytes(self.content).decode(encoding)
 
     def GetContentFile(
         self,

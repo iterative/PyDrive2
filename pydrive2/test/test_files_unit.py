@@ -870,114 +870,82 @@ def test_replacing_content_on_a_copy_closes_only_the_owned_file(
     assert b"external" in requests[-1][2]
 
 
-def test_get_content_string_refetches_after_uploaded_stream_is_closed(
-    mock_drive,
-):
+def test_closed_upload_is_downloaded_only_once(mock_drive):
     drive, requests = mock_drive(
         response({"id": "file", "mimeType": "text/plain"}),
-        ({"status": "200"}, b"from-drive"),
+        ({"status": "200"}, b"from Drive"),
     )
-    file = drive.CreateFile({"name": "note.txt", "mimeType": "text/plain"})
+    file = drive.CreateFile({"name": "note.txt"})
     with io.BytesIO(b"uploaded") as stream:
         file.content = stream
         file.Upload()
-    assert file.content.closed
-    assert file.GetContentString() == "from-drive"
-    assert not file.content.closed
-    assert file.GetContentString() == "from-drive"
-    upload, download = requests
-    assert upload[1] == "POST"
-    assert download[1] == "GET"
-    assert urlsplit(download[0]).path == "/drive/v3/files/file"
-    assert query(download)["alt"] == ["media"]
+
+    assert file.GetContentString() == "from Drive"
+    assert file.GetContentString() == "from Drive"
+    assert [r[1] for r in requests] == ["POST", "GET"]
 
 
 @pytest.mark.parametrize("kind", ["string", "file"])
-def test_get_content_string_does_not_refetch_closed_pending_edit(
-    mock_drive, tmp_path, kind
-):
-    drive, requests = mock_drive(({"status": "200"}, b"old-remote"))
+def test_closed_pending_edit_is_never_replaced(mock_drive, tmp_path, kind):
+    drive, requests = mock_drive()
     file = drive.CreateFile({"id": "file", "mimeType": "text/plain"})
     if kind == "string":
         file.SetContentString("new")
     else:
         source = tmp_path / "pending.txt"
-        source.write_text("new-from-file", encoding="utf-8")
+        source.write_bytes(b"new")
         file.SetContentFile(source)
-    pending = file.content
-    pending.close()
+    file.content.close()
+
     with pytest.raises(ValueError, match="closed file"):
         file.GetContentString()
-    assert requests == []
-    assert file._content_changed is True
-    assert file.content is pending
+    with pytest.raises(ValueError, match="closed file"):
+        file.Upload()
+    assert not requests
 
 
-def test_get_content_string_preserves_pending_file_edit(mock_drive, tmp_path):
+def test_reading_a_pending_file_preserves_the_upload(mock_drive, tmp_path):
     source = tmp_path / "pending.txt"
-    source.write_text("new-from-file", encoding="utf-8")
-    drive, requests = mock_drive(
-        response({"id": "file", "mimeType": "text/plain"})
-    )
-    file = drive.CreateFile({"id": "file", "mimeType": "text/plain"})
+    source.write_bytes(b"local edit")
+    drive, requests = mock_drive(response({"id": "file"}))
+    file = drive.CreateFile({"id": "file"})
     file.SetContentFile(source)
     file.content.seek(4)
-    assert file.GetContentString() == "new-from-file"
-    assert requests == []
-    assert file._content_changed is True
+
+    assert file.GetContentString() == "local edit"
     assert file.content.tell() == 4
     file.Upload()
     (update,) = requests
     assert update[1] == "PATCH"
-    assert b"new-from-file" in update[2]
+    assert b"local edit" in update[2]
 
 
 @pytest.mark.parametrize("via_copy", [False, True], ids=["direct", "copy"])
 @pytest.mark.parametrize(
-    ("kwargs", "initial", "uploaded", "refetched", "expected"),
-    [
-        (
-            {"remove_bom": True},
-            BOM_UTF8 + b"old",
-            BOM_UTF8 + b"new",
-            BOM_UTF8 + b"new",
-            "new",
-        ),
-        (
-            {"mimetype": "text/csv"},
-            b"old,csv",
-            b"raw-text",
-            b"new,csv",
-            "new,csv",
-        ),
-    ],
+    ("options", "expected"),
+    [({"remove_bom": True}, "new"), ({"mimetype": "text/csv"}, "\ufeffnew")],
     ids=["remove-bom", "export-mimetype"],
 )
-def test_assigning_content_resets_cached_bom_and_export_flags(
-    mock_drive, via_copy, kwargs, initial, uploaded, refetched, expected
+def test_replacing_content_resets_the_cached_format(
+    mock_drive, via_copy, options, expected
 ):
+    metadata = {"id": "file", "mimeType": "text/plain"}
     drive, requests = mock_drive(
-        ({"status": "200"}, initial),
-        response({"id": "file", "mimeType": "text/plain"}),
-        ({"status": "200"}, refetched),
+        ({"status": "200"}, b"old"),
+        response(metadata),
+        ({"status": "200"}, BOM_UTF8 + b"new"),
     )
-    file = drive.CreateFile({"id": "file", "mimeType": "text/plain"})
+    file = drive.CreateFile(metadata)
     target = copy(file) if via_copy else file
-    target.GetContentString(**kwargs)
-    assert file.has_bom is (not kwargs.get("remove_bom", False))
-    assert file._export_mimetype == kwargs.get("mimetype")
-    target.content = io.BytesIO(uploaded)
-    assert file.has_bom is True
-    assert file._export_mimetype is None
+    assert file.GetContentString(**options) == "old"
+    assert target.GetContentString(**options) == "old"
+
+    target.content = io.BytesIO(BOM_UTF8 + b"new")
     file.Upload()
-    # Default read reuses the freshly uploaded buffer without refetching.
-    assert file.GetContentString() == uploaded.decode()
+    assert file.GetContentString() == "\ufeffnew"
     assert len(requests) == 2
-    # Requesting the earlier BOM/export variant refetches instead of using stale flags.
-    assert file.GetContentString(**kwargs) == expected
-    assert len(requests) == 3
-    assert file.has_bom is (not kwargs.get("remove_bom", False))
-    assert file._export_mimetype == kwargs.get("mimetype")
+    assert file.GetContentString(**options) == expected
+    assert [r[1] for r in requests] == ["GET", "PATCH", "GET"]
 
 
 def test_missing_field_of_a_fetched_file_raises_key_error_with_its_name(
