@@ -25,6 +25,8 @@ from operator import attrgetter
 from weakref import WeakValueDictionary
 
 from fsspec.callbacks import DEFAULT_CALLBACK
+from fsspec.compression import compr
+from fsspec.core import get_compression
 from fsspec.implementations.local import (
     LocalFileSystem,
     make_path_posix,
@@ -2883,6 +2885,37 @@ class GDriveFileSystem(AbstractFileSystem):
 
         return IterStream(iter(read, None), on_close=stream.close)
 
+    def open(
+        self,
+        path,
+        mode="rb",
+        block_size=None,
+        cache_options=None,
+        compression=None,
+        **kwargs,
+    ):
+        if mode not in {"w", "wt", "wb"}:
+            return super().open(
+                path, mode, block_size, cache_options, compression, **kwargs
+            )
+
+        # Keep the upload outside the codecs. Closing a codec can happen
+        # on either success or failure, even during garbage collection.
+        path = self._strip_protocol(path)
+        writer = self._open(path, "wb", compression=compression, **kwargs)
+        if mode == "wb":
+            return writer
+        options = {
+            k: kwargs[k]
+            for k in ("encoding", "errors", "newline")
+            if k in kwargs
+        }
+        try:
+            return _GDriveTextWriter(writer, **options)
+        except BaseException:
+            writer.discard()
+            raise
+
     def _open(self, path, mode, block_size=None, **kwargs):
         if mode not in {"rb", "wb"}:
             raise ValueError(
@@ -2890,7 +2923,12 @@ class GDriveFileSystem(AbstractFileSystem):
             )
         if mode == "wb":
             self._split_file_path(path)
-            return GDriveBufferedWriter(self, path)
+            if not kwargs.get("autocommit", not self._intrans):
+                raise NotImplementedError(
+                    "Drive writes do not support transactions"
+                )
+            codec = get_compression(path, kwargs.get("compression"))
+            return GDriveBufferedWriter(self, path, codec)
         with _translate_not_found(path):
             # Drive serves a trashed file by its ID, so a read by ID does too.
             root, base = self._split_mounted_path(path)
@@ -3356,18 +3394,12 @@ class GDriveFileSystem(AbstractFileSystem):
             raise
 
 
-class GDriveBufferedWriter(io.BufferedIOBase):
-    """Stage a seekable body for the upload and send it on close."""
+class _SpoolWriter(io.BufferedIOBase):
+    """Let a codec close its output without closing the spool we upload."""
 
-    def __init__(self, fs, path):
-        super().__init__()
-        self.fs = fs
-        self.path = path
-        self._memory_limit: int | None = fs.blocksize
-        # The writer owns the spool until close(), including failed uploads.
-        self.buffer = tempfile.SpooledTemporaryFile(  # noqa: SIM115
-            max_size=fs.blocksize
-        )
+    def __init__(self, buffer, limit):
+        self.buffer = buffer
+        self._memory_limit: int | None = limit
 
     def writable(self):
         return self.buffer.writable()
@@ -3383,14 +3415,96 @@ class GDriveBufferedWriter(io.BufferedIOBase):
         return self.buffer.write(data)
 
     def flush(self):
-        self.buffer.flush()
+        if not self.buffer.closed:
+            self.buffer.flush()
 
-    def close(self):
+
+class GDriveBufferedWriter(io.BufferedIOBase):
+    """Stage a seekable body and upload it only on a successful close."""
+
+    def __init__(self, fs, path, compression=None):
+        self.fs = fs
+        self.path = path
+        # The writer owns the spool until either close or discard.
+        self.buffer = tempfile.SpooledTemporaryFile(  # noqa: SIM115
+            max_size=fs.blocksize
+        )
+        sink = _SpoolWriter(self.buffer, fs.blocksize)
+        self._stream = compr[compression](sink, mode="w")
+
+    def writable(self):
+        return self._stream.writable()
+
+    def tell(self):
+        return self._stream.tell()
+
+    def seekable(self):
+        return self._stream.seekable()
+
+    def seek(self, offset, whence=io.SEEK_SET):
+        return self._stream.seek(offset, whence)
+
+    def write(self, data):
+        self._checkClosed()
+        return self._stream.write(data)
+
+    def flush(self):
+        self._checkClosed()
+        self._stream.flush()
+
+    def _finish(self, *, upload):
         if self.closed:
             return
         with self.buffer:
             try:
+                super().close()
+            finally:
+                self._stream.close()
+            if upload:
                 self.buffer.seek(0)
                 self.fs.upload_fobj(self.buffer, self.path)
-            finally:
-                super().close()
+
+    def close(self):
+        self._finish(upload=True)
+
+    def discard(self):
+        # An error during cleanup must not mask the original exception.
+        with suppress(Exception):
+            self._finish(upload=False)
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is None:
+            self.close()
+        else:
+            self.discard()
+
+    def __del__(self):
+        if hasattr(self, "buffer"):
+            self.discard()
+
+
+class _GDriveTextWriter(io.TextIOWrapper):
+    """The default text wrapper closes its buffer even on an exception."""
+
+    def flush(self):
+        # TextIOWrapper.close() closes the buffer even when flush fails.
+        try:
+            super().flush()
+        except BaseException:
+            self.discard()
+            raise
+
+    def discard(self):
+        if isinstance(self.buffer, GDriveBufferedWriter):
+            self.buffer.discard()
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is None:
+            self.close()
+        else:
+            self.discard()
+
+    def __del__(self):
+        # A failed TextIOWrapper constructor can leave buffer inaccessible.
+        with suppress(ValueError):
+            self.discard()
