@@ -39,102 +39,51 @@ jobs:
         run: |
           python -m twine check dist/*
           python - <<'PY'
-          import email
           import os
-          import posixpath
           import tarfile
           import zipfile
+          from email.parser import BytesHeaderParser
           from pathlib import Path, PurePosixPath
 
           from packaging.version import Version
 
 
-          def norm_parts(name: str) -> tuple[str, ...]:
-              return PurePosixPath(posixpath.normpath(name).lstrip("/")).parts
+          def check_paths(names):
+              for name in names:
+                  if ".." in name.parts or name.is_absolute():
+                      raise ValueError(f"Invalid archive path: {name}")
+                  if "client_secrets.json" in name.parts:
+                      raise ValueError(f"Unexpected credentials file: {name}")
 
 
           dist = Path("dist")
-          entries = sorted(dist.iterdir())
-          wheels = [p for p in entries if p.is_file() and p.suffix == ".whl"]
-          sdists = [p for p in entries if p.is_file() and p.name.endswith(".tar.gz")]
-          assert len(wheels) == 1 and len(sdists) == 1 and len(entries) == 2, (
-              f"Expected 1 wheel and 1 sdist in dist/, found {entries}"
-          )
-          wheel, sdist = wheels[0], sdists[0]
+          wheel, = dist.glob("*.whl")
+          sdist, = dist.glob("*.tar.gz")
+          if len(list(dist.iterdir())) != 2:
+              raise ValueError("Expected only the wheel and the source distribution")
 
-          with zipfile.ZipFile(wheel) as zf:
-              wheel_items = [(info, norm_parts(info.filename)) for info in zf.infolist()]
-              forbidden = [
-                  info.filename
-                  for info, parts in wheel_items
-                  if parts[:2] == ("pydrive2", "test") or "client_secrets.json" in parts
-              ]
-              assert not forbidden, (
-                  f"Wheel {wheel.name} contains forbidden files: {forbidden}"
-              )
-              metadata_files = [
-                  info.filename
-                  for info, parts in wheel_items
-                  if not info.is_dir()
-                  and len(parts) == 2
-                  and parts[0].endswith(".dist-info")
-                  and parts[1] == "METADATA"
-              ]
-              assert len(metadata_files) == 1, (
-                  f"Expected 1 METADATA file in {wheel.name}, found {metadata_files}"
-              )
-              wheel_version = email.message_from_bytes(zf.read(metadata_files[0]))[
-                  "Version"
-              ]
-              assert wheel_version, f"Missing Version header in {wheel.name}"
+          with zipfile.ZipFile(wheel) as archive:
+              paths = [PurePosixPath(name) for name in archive.namelist()]
+              check_paths(paths)
+              if any(p.parts[:2] == ("pydrive2", "test") for p in paths):
+                  raise ValueError("The wheel includes the test suite")
+              metadata, = (p for p in paths if p.match("*.dist-info/METADATA") and len(p.parts) == 2)
+              wheel_headers = BytesHeaderParser().parsebytes(archive.read(str(metadata)))
 
-          with tarfile.open(sdist, "r:gz") as tf:
-              sdist_items = [
-                  (member, norm_parts(member.name)) for member in tf.getmembers()
-              ]
-              secret_files = [
-                  member.name
-                  for member, parts in sdist_items
-                  if "client_secrets.json" in parts
-              ]
-              assert not secret_files, (
-                  f"Sdist {sdist.name} unexpectedly contains client secrets: "
-                  f"{secret_files}"
-              )
-              pkg_infos = [
-                  member
-                  for member, parts in sdist_items
-                  if member.isfile() and len(parts) == 2 and parts[1] == "PKG-INFO"
-              ]
-              assert len(pkg_infos) == 1, (
-                  f"Expected 1 PKG-INFO file in {sdist.name}, "
-                  f"found {[m.name for m in pkg_infos]}"
-              )
-              extracted = tf.extractfile(pkg_infos[0])
-              assert extracted is not None
-              with extracted:
-                  sdist_version = email.message_from_bytes(extracted.read())["Version"]
-              assert sdist_version, f"Missing Version header in {sdist.name}"
+          with tarfile.open(sdist) as archive:
+              paths = [PurePosixPath(name) for name in archive.getnames()]
+              check_paths(paths)
+              metadata, = (p for p in paths if p.name == "PKG-INFO" and len(p.parts) == 2)
+              with archive.extractfile(str(metadata)) as stream:
+                  source_headers = BytesHeaderParser().parse(stream)
 
-          assert wheel_version == sdist_version, (
-              f"Mismatched wheel/sdist versions: "
-              f"wheel={wheel_version!r}, sdist={sdist_version!r}"
-          )
-          built = Version(wheel_version)
-          if os.environ.get("EVENT_NAME") == "release":
-              release_tag = os.environ.get("RELEASE_TAG", "")
-              assert release_tag, "RELEASE_TAG is empty on release event"
-              assert not built.is_devrelease, (
-                  f"Refusing to publish dev version: {wheel_version}"
-              )
-              assert built.local is None, (
-                  f"Refusing to publish local version: {wheel_version}"
-              )
-              expected = str(Version(release_tag))
-              assert wheel_version == expected, (
-                  f"Built version {wheel_version!r} does not match "
-                  f"release tag {release_tag!r} (expected {expected!r})"
-              )
+          version = Version(wheel_headers["Version"])
+          if version != Version(source_headers["Version"]):
+              raise ValueError("Wheel and source versions differ")
+          if os.environ["EVENT_NAME"] == "release":
+              tag = Version(os.environ["RELEASE_TAG"])
+              if version != tag or version.is_devrelease or version.local:
+                  raise ValueError(f"Cannot publish {version} for release {tag}")
           PY
 
       - uses: actions/upload-artifact@v7
