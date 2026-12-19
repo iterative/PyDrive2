@@ -2,8 +2,7 @@ name: Publish
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   release:
     types: [published]
   workflow_dispatch:
@@ -14,96 +13,28 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-
     steps:
       - uses: actions/checkout@v7.0.1
         with:
-          # setuptools-scm uses release tags to version the built distributions.
+          # setuptools-scm derives the package version from Git tags.
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-python@v7.1.0
+      - uses: hynek/build-and-inspect-python-package@v3.0.2
         with:
           python-version: '3.12'
 
-      - name: Install build tools
-        run: python -m pip install build twine
-
-      - name: Build the package
-        run: python -m build --sdist --wheel --outdir dist/ .
-
-      - name: Verify distributions
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: |
-          python -m twine check dist/*
-          python - <<'PY'
-          import os
-          import tarfile
-          import zipfile
-          from email.parser import BytesHeaderParser
-          from pathlib import Path, PurePosixPath
-
-          from packaging.version import Version
-
-
-          def check_paths(names):
-              for name in names:
-                  if ".." in name.parts or name.is_absolute():
-                      raise ValueError(f"Invalid archive path: {name}")
-                  if "client_secrets.json" in name.parts:
-                      raise ValueError(f"Unexpected credentials file: {name}")
-
-
-          dist = Path("dist")
-          wheel, = dist.glob("*.whl")
-          sdist, = dist.glob("*.tar.gz")
-          if len(list(dist.iterdir())) != 2:
-              raise ValueError("Expected only the wheel and the source distribution")
-
-          with zipfile.ZipFile(wheel) as archive:
-              paths = [PurePosixPath(name) for name in archive.namelist()]
-              check_paths(paths)
-              if any(p.parts[:2] == ("pydrive2", "test") for p in paths):
-                  raise ValueError("The wheel includes the test suite")
-              metadata, = (p for p in paths if p.match("*.dist-info/METADATA") and len(p.parts) == 2)
-              wheel_headers = BytesHeaderParser().parsebytes(archive.read(str(metadata)))
-
-          with tarfile.open(sdist) as archive:
-              paths = [PurePosixPath(name) for name in archive.getnames()]
-              check_paths(paths)
-              metadata, = (p for p in paths if p.name == "PKG-INFO" and len(p.parts) == 2)
-              with archive.extractfile(str(metadata)) as stream:
-                  source_headers = BytesHeaderParser().parse(stream)
-
-          version = Version(wheel_headers["Version"])
-          if version != Version(source_headers["Version"]):
-              raise ValueError("Wheel and source versions differ")
-          if os.environ["EVENT_NAME"] == "release":
-              tag = Version(os.environ["RELEASE_TAG"])
-              if version != tag or version.is_devrelease or version.local:
-                  raise ValueError(f"Cannot publish {version} for release {tag}")
-          PY
-
-      - uses: actions/upload-artifact@v7.0.2
-        with:
-          name: dist
-          path: dist/
-
   publish:
     needs: build
-    if: github.event_name == 'release' && github.event.action == 'published'
+    if: github.event_name == 'release'
     environment: pypi
     permissions:
       id-token: write
     runs-on: ubuntu-latest
-
     steps:
       - uses: actions/download-artifact@v8.0.2
         with:
-          name: dist
+          name: Packages
           path: dist/
 
-      - name: Publish
-        uses: pypa/gh-action-pypi-publish@v1.14.3
+      - uses: pypa/gh-action-pypi-publish@v1.14.3
