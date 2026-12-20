@@ -3,3 +3,4 @@ include LICENSE
 include MANIFEST.in
 include README.rst
 recursive-exclude * *.py[co]
+global-exclude client_secrets.json

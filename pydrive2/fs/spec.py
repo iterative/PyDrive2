@@ -20,7 +20,7 @@ from dataclasses import dataclass, field, replace
 from functools import wraps
 from glob import has_magic
 from http.client import HTTPException, IncompleteRead
-from itertools import count, islice, pairwise
+from itertools import count, groupby, islice, pairwise
 from operator import attrgetter
 from weakref import WeakValueDictionary
 
@@ -1038,6 +1038,38 @@ def _wrap_errors(client_json=False):
         ) from exc
 
 
+def _validate_cache_segment(value: object, label: str) -> str:
+    """Validate a single path segment used in the local token cache."""
+    if (
+        not isinstance(value, str)
+        or not value
+        # Also rejects ".", "..", and Windows trailing-dot/space names.
+        or value.endswith((".", " "))
+        or "/" in value
+        or "\\" in value
+        or ":" in value
+        or "\x00" in value
+    ):
+        raise ValueError(
+            f"Invalid {label}: {value!r} must be a single path segment"
+        )
+    return value
+
+
+def _ensure_private_dir(path: str) -> None:
+    try:
+        os.makedirs(path, mode=0o700)
+    except OSError as exc:
+        # Read-only mounts can report EROFS before EEXIST for an existing dir.
+        if (
+            isinstance(exc, FileExistsError) or exc.errno == errno.EROFS
+        ) and os.path.isdir(path):
+            return
+        raise
+    if os.name != "nt":
+        os.chmod(path, 0o700)
+
+
 def _client_auth(
     client_id=None,
     client_secret=None,
@@ -1055,14 +1087,17 @@ def _client_auth(
     else:
         creds_file = client_json_file_path
         if not creds_file:
-            cache_dir = os.path.join(
-                _user_cache_dir("pydrive2fs"),
-                "v2",
-                client_id,
-            )
-            os.makedirs(cache_dir, exist_ok=True)
+            client_id = _validate_cache_segment(client_id, "client_id")
+            if profile is None or (isinstance(profile, str) and not profile):
+                profile = "default"
+            profile = _validate_cache_segment(profile, "profile")
 
-            profile = profile or "default"
+            cache_root = _user_cache_dir("pydrive2fs")
+            v2_dir = os.path.join(cache_root, "v2")
+            cache_dir = os.path.join(v2_dir, client_id)
+            for directory in (cache_root, v2_dir, cache_dir):
+                _ensure_private_dir(directory)
+
             creds_file = os.path.join(cache_dir, f"{profile}.json")
 
         save_settings = {
@@ -1741,7 +1776,9 @@ class GDriveFileSystem(AbstractFileSystem):
         root, base = self._split_mounted_path(path)
         cached = base and self._dirs.has_directory(base, self.base)
         if not cached and root not in _ROOT_ALIASES:
-            metadata = self._get_root_metadata(root, fresh=True)
+            # Check the mount itself on request. For children, reuse its
+            # metadata just as uploads do, avoiding a GET per directory.
+            metadata = self._get_root_metadata(root, fresh=not base)
             if metadata.get("mimeType") != FOLDER_MIME_TYPE:
                 if base:
                     raise NotADirectoryError(
@@ -2167,7 +2204,9 @@ class GDriveFileSystem(AbstractFileSystem):
             contents.sort(key=lambda entry: entry["name"])
             return {entry["name"]: entry for entry in _drain(contents)}
         contents.sort()
-        return contents
+        # Deduplicate after sorting; the walk above still records every Drive ID
+        # in transfer listings and the directory cache without a per-folder sort.
+        return [name for name, _ in groupby(contents)]
 
     def _plan_transfer(
         self, source, recursive, maxdepth, *, download, **kwargs
@@ -2970,10 +3009,13 @@ class GDriveFileSystem(AbstractFileSystem):
                 and not self._root_metadata.get("mimeType")
             )
             try_media_first = cold_id and not empty and not need_size
+            # Drive serves a trashed file by its ID, so ranged reads by ID do too.
             download = (
                 _Download(path, root)
                 if try_media_first
-                else self._readable(path, need_size=need_size)
+                else self._readable(
+                    path, allow_trashed=True, need_size=need_size
+                )
             )
             if empty:
                 return b""
@@ -3009,7 +3051,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 except ApiRequestError as error:
                     if not try_media_first or not error._is_media_refusal():
                         raise
-                    download = self._readable(path)
+                    download = self._readable(path, allow_trashed=True)
                     if download.shortcut and not download.export_type:
                         return read_range(download)
                     if not download.export_type:

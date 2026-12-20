@@ -9,6 +9,7 @@ from copy import copy, deepcopy
 from urllib.parse import urlsplit
 
 import pytest
+from googleapiclient.errors import HttpError
 from googleapiclient.http import HttpMockSequence
 
 from pydrive2.apiattr import ApiAttribute, ApiResource
@@ -52,6 +53,83 @@ def test_request_for_a_file_carries_its_resource_key(
     read(drive.CreateFile(metadata))
     (request,) = requests
     assert request[3].get("X-Goog-Drive-Resource-Keys") == header
+
+
+def test_upload_with_resource_key_sends_header_and_omits_it_from_patch_body(
+    mock_drive,
+):
+    drive, requests = mock_drive(response({"id": "file", "name": "renamed"}))
+    file = drive.CreateFile(
+        {"id": "file", "resourceKey": "key", "name": "renamed"}
+    )
+    file.Upload()
+    (update,) = requests
+    assert update[1] == "PATCH"
+    assert urlsplit(update[0]).path == "/drive/v3/files/file"
+    assert update[3].get("X-Goog-Drive-Resource-Keys") == "file/key"
+    assert json.loads(update[2]) == {"name": "renamed"}
+    assert file["resourceKey"] == "key"
+    assert file.GetChanges() == {}
+
+
+def test_create_with_resource_key_omits_it_from_post_body_and_keeps_it_for_headers(
+    mock_drive,
+):
+    drive, requests = mock_drive(
+        response({"id": "new-file", "name": "new"}),
+        response({"id": "new-file", "name": "renamed"}),
+    )
+    file = drive.CreateFile({"name": "new", "resourceKey": "dummy"})
+    file.Upload()
+    assert file["resourceKey"] == "dummy"
+    assert file.GetChanges() == {}
+
+    file["name"] = "renamed"
+    file.Upload()
+
+    create, update = requests
+    assert create[1] == "POST"
+    assert urlsplit(create[0]).path == "/drive/v3/files"
+    assert json.loads(create[2]) == {"name": "new"}
+    assert update[1] == "PATCH"
+    assert urlsplit(update[0]).path == "/drive/v3/files/new-file"
+    assert update[3].get("X-Goog-Drive-Resource-Keys") == "new-file/dummy"
+    assert json.loads(update[2]) == {"name": "renamed"}
+    assert file["resourceKey"] == "dummy"
+    assert file.GetChanges() == {}
+
+
+def test_partial_fetch_metadata_keeps_resource_key_clean_for_upload(
+    mock_drive,
+):
+    drive, requests = mock_drive(
+        response({"id": "file", "name": "original"}),
+        response({"id": "file", "name": "renamed"}),
+    )
+    file = drive.CreateFile({"id": "file", "resourceKey": "key"})
+    file.FetchMetadata(fields="id,name")
+    assert file["resourceKey"] == "key"
+    assert file.GetChanges() == {}
+
+    file["name"] = "renamed"
+    assert file.GetChanges() == {"name": "renamed"}
+    file.Upload()
+
+    fetch, update = requests
+    assert fetch[3].get("X-Goog-Drive-Resource-Keys") == "file/key"
+    assert update[1] == "PATCH"
+    assert update[3].get("X-Goog-Drive-Resource-Keys") == "file/key"
+    assert json.loads(update[2]) == {"name": "renamed"}
+
+
+def test_fetch_metadata_prefers_server_resource_key(mock_drive):
+    drive, _ = mock_drive(
+        response({"id": "file", "name": "note", "resourceKey": "server-key"})
+    )
+    file = drive.CreateFile({"id": "file", "resourceKey": "old-key"})
+    file.FetchMetadata(fields="id,name,resourceKey")
+    assert file["resourceKey"] == "server-key"
+    assert file.GetChanges() == {}
 
 
 @pytest.mark.parametrize("kind", ["folder", "shortcut"])
@@ -223,6 +301,56 @@ def test_move_to_existing_root_by_alias(mock_drive, alias, previous):
     assert query(update).get("addParents") == (
         None if previous else ["canonical-root"]
     )
+
+
+@pytest.mark.parametrize("alias", ["root", "appDataFolder"])
+def test_move_after_projected_alias_create_fetches_canonical_parent(
+    mock_drive, alias
+):
+    drive, requests = mock_drive(
+        response({"id": "file"}),
+        response({"parents": ["canonical-root"]}),
+        response({"id": "file", "parents": ["sub_id"]}),
+    )
+    file = drive.CreateFile({"name": "a", "parents": [alias]})
+    file.Upload({"fields": "id"})
+    file["parents"] = ["sub_id"]
+    file.Upload()
+    create, fetch_parents, move = requests
+    assert create[1] == "POST"
+    assert json.loads(create[2]) == {"name": "a", "parents": [alias]}
+    assert query(fetch_parents)["fields"] == ["parents"]
+    assert urlsplit(fetch_parents[0]).path.endswith("/files/file")
+    assert query(move)["addParents"] == ["sub_id"]
+    assert query(move)["removeParents"] == ["canonical-root"]
+    assert "parents" not in json.loads(move[2])
+    assert file["parents"] == ["sub_id"]
+
+
+@pytest.mark.parametrize("alias", ["root", "appDataFolder"])
+def test_move_after_projected_noop_alias_move_fetches_canonical_parent(
+    mock_drive, alias
+):
+    drive, requests = mock_drive(
+        response({"parents": ["canonical-root"]}),
+        response({"id": "canonical-root"}),
+        response({"id": "file"}),
+        response({"parents": ["canonical-root"]}),
+        response({"id": "file", "parents": ["sub_id"]}),
+    )
+    file = drive.CreateFile({"id": "file", "parents": [alias]})
+    file.Upload({"fields": "id"})
+    file["parents"] = ["sub_id"]
+    file.Upload()
+    _, _, noop_update, fetch_parents, move = requests
+    assert "addParents" not in query(noop_update)
+    assert "removeParents" not in query(noop_update)
+    assert query(fetch_parents)["fields"] == ["parents"]
+    assert urlsplit(fetch_parents[0]).path.endswith("/files/file")
+    assert query(move)["addParents"] == ["sub_id"]
+    assert query(move)["removeParents"] == ["canonical-root"]
+    assert "parents" not in json.loads(move[2])
+    assert file["parents"] == ["sub_id"]
 
 
 @pytest.mark.parametrize(
@@ -508,6 +636,42 @@ def read_disk(file, tmp_path, **kwargs):
 
 def read_string(file, tmp_path, **kwargs):
     return file.GetContentString(**kwargs).encode()
+
+
+@pytest.mark.parametrize("read", [read_stream, read_disk])
+@pytest.mark.parametrize("acknowledge_abuse", [False, True])
+def test_download_passes_acknowledge_abuse(
+    mock_drive, tmp_path, read, acknowledge_abuse
+):
+    body = b"flagged-content"
+    drive, requests = mock_drive(
+        ({"status": "200", "content-length": str(len(body))}, body)
+    )
+    file = drive.CreateFile({"id": "abusive"})
+    assert read(file, tmp_path, acknowledge_abuse=acknowledge_abuse) == body
+    (download,) = requests
+    assert query(download)["acknowledgeAbuse"] == [
+        "true" if acknowledge_abuse else "false"
+    ]
+
+
+def test_get_content_file_reports_progress_for_each_chunk(
+    mock_drive, tmp_path
+):
+    drive, _ = mock_drive(
+        ({"status": "206", "content-range": "bytes 0-1/5"}, b"ab"),
+        ({"status": "206", "content-range": "bytes 2-3/5"}, b"cd"),
+        ({"status": "206", "content-range": "bytes 4-4/5"}, b"e"),
+    )
+    dest = tmp_path / "chunked.bin"
+    progress = []
+    drive.CreateFile({"id": "blob"}).GetContentFile(
+        dest,
+        callback=lambda done, total: progress.append((done, total)),
+        chunksize=2,
+    )
+    assert dest.read_bytes() == b"abcde"
+    assert progress == [(2, 5), (4, 5), (5, 5)]
 
 
 @pytest.mark.parametrize("read", [read_disk, read_stream, read_string])
@@ -870,6 +1034,84 @@ def test_replacing_content_on_a_copy_closes_only_the_owned_file(
     assert b"external" in requests[-1][2]
 
 
+def test_closed_upload_is_downloaded_only_once(mock_drive):
+    drive, requests = mock_drive(
+        response({"id": "file", "mimeType": "text/plain"}),
+        ({"status": "200"}, b"from Drive"),
+    )
+    file = drive.CreateFile({"name": "note.txt"})
+    with io.BytesIO(b"uploaded") as stream:
+        file.content = stream
+        file.Upload()
+
+    assert file.GetContentString() == "from Drive"
+    assert file.GetContentString() == "from Drive"
+    assert [r[1] for r in requests] == ["POST", "GET"]
+
+
+@pytest.mark.parametrize("kind", ["string", "file"])
+def test_closed_pending_edit_is_never_replaced(mock_drive, tmp_path, kind):
+    drive, requests = mock_drive()
+    file = drive.CreateFile({"id": "file", "mimeType": "text/plain"})
+    if kind == "string":
+        file.SetContentString("new")
+    else:
+        source = tmp_path / "pending.txt"
+        source.write_bytes(b"new")
+        file.SetContentFile(source)
+    file.content.close()
+
+    with pytest.raises(ValueError, match="closed file"):
+        file.GetContentString()
+    with pytest.raises(ValueError, match="closed file"):
+        file.Upload()
+    assert not requests
+
+
+def test_reading_a_pending_file_preserves_the_upload(mock_drive, tmp_path):
+    source = tmp_path / "pending.txt"
+    source.write_bytes(b"local edit")
+    drive, requests = mock_drive(response({"id": "file"}))
+    file = drive.CreateFile({"id": "file"})
+    file.SetContentFile(source)
+    file.content.seek(4)
+
+    assert file.GetContentString() == "local edit"
+    assert file.content.tell() == 4
+    file.Upload()
+    (update,) = requests
+    assert update[1] == "PATCH"
+    assert b"local edit" in update[2]
+
+
+@pytest.mark.parametrize("via_copy", [False, True], ids=["direct", "copy"])
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [({"remove_bom": True}, "new"), ({"mimetype": "text/csv"}, "\ufeffnew")],
+    ids=["remove-bom", "export-mimetype"],
+)
+def test_replacing_content_resets_the_cached_format(
+    mock_drive, via_copy, options, expected
+):
+    metadata = {"id": "file", "mimeType": "text/plain"}
+    drive, requests = mock_drive(
+        ({"status": "200"}, b"old"),
+        response(metadata),
+        ({"status": "200"}, BOM_UTF8 + b"new"),
+    )
+    file = drive.CreateFile(metadata)
+    target = copy(file) if via_copy else file
+    assert file.GetContentString(**options) == "old"
+    assert target.GetContentString(**options) == "old"
+
+    target.content = io.BytesIO(BOM_UTF8 + b"new")
+    file.Upload()
+    assert file.GetContentString() == "\ufeffnew"
+    assert len(requests) == 2
+    assert file.GetContentString(**options) == expected
+    assert [r[1] for r in requests] == ["GET", "PATCH", "GET"]
+
+
 def test_missing_field_of_a_fetched_file_raises_key_error_with_its_name(
     mock_drive,
 ):
@@ -1119,3 +1361,67 @@ def test_get_list_after_a_thousand_files_keeps_under_1600_bytes_each(
     assert len(files) == 1000
     # CPython 3.11 retains about 1,530 bytes per file here (2,118 on main).
     assert kept / len(files) < 1600
+
+
+@pytest.mark.parametrize(
+    ("params", "supports_all_drives", "include_items_from_all_drives"),
+    [
+        (None, "true", "true"),
+        ({}, "true", "true"),
+        (
+            {
+                "supportsAllDrives": None,
+                "includeItemsFromAllDrives": None,
+            },
+            "true",
+            "true",
+        ),
+        (
+            {
+                "supportsAllDrives": None,
+                "includeItemsFromAllDrives": False,
+            },
+            "true",
+            "false",
+        ),
+        ({"includeItemsFromAllDrives": False}, "true", "false"),
+        ({"supportsAllDrives": False}, "false", "true"),
+        (
+            {
+                "supportsAllDrives": False,
+                "includeItemsFromAllDrives": False,
+            },
+            "false",
+            "false",
+        ),
+    ],
+    ids=[
+        "default-none",
+        "default-empty",
+        "both-none",
+        "none-and-false",
+        "exclude-all-drives-items",
+        "no-supports-all-drives",
+        "both-false",
+    ],
+)
+def test_list_file_respects_all_drives_flags(
+    mock_drive,
+    params,
+    supports_all_drives,
+    include_items_from_all_drives,
+):
+    drive, requests = mock_drive(response({"files": []}))
+    assert drive.ListFile(params).GetList() == []
+    (listing,) = requests
+    qs = query(listing)
+    assert qs["supportsAllDrives"] == [supports_all_drives]
+    assert qs["includeItemsFromAllDrives"] == [include_items_from_all_drives]
+
+
+def test_list_file_error_preserves_http_error_cause(mock_drive):
+    drive, _ = mock_drive(error_response(403, "rateLimitExceeded"))
+    with pytest.raises(ApiRequestError) as caught:
+        drive.ListFile().GetList()
+    assert isinstance(caught.value.__cause__, HttpError)
+    assert caught.value.GetField("reason") == "rateLimitExceeded"
