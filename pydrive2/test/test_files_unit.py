@@ -303,6 +303,56 @@ def test_move_to_existing_root_by_alias(mock_drive, alias, previous):
     )
 
 
+@pytest.mark.parametrize("alias", ["root", "appDataFolder"])
+def test_move_after_projected_alias_create_fetches_canonical_parent(
+    mock_drive, alias
+):
+    drive, requests = mock_drive(
+        response({"id": "file"}),
+        response({"parents": ["canonical-root"]}),
+        response({"id": "file", "parents": ["sub_id"]}),
+    )
+    file = drive.CreateFile({"name": "a", "parents": [alias]})
+    file.Upload({"fields": "id"})
+    file["parents"] = ["sub_id"]
+    file.Upload()
+    create, fetch_parents, move = requests
+    assert create[1] == "POST"
+    assert json.loads(create[2]) == {"name": "a", "parents": [alias]}
+    assert query(fetch_parents)["fields"] == ["parents"]
+    assert urlsplit(fetch_parents[0]).path.endswith("/files/file")
+    assert query(move)["addParents"] == ["sub_id"]
+    assert query(move)["removeParents"] == ["canonical-root"]
+    assert "parents" not in json.loads(move[2])
+    assert file["parents"] == ["sub_id"]
+
+
+@pytest.mark.parametrize("alias", ["root", "appDataFolder"])
+def test_move_after_projected_noop_alias_move_fetches_canonical_parent(
+    mock_drive, alias
+):
+    drive, requests = mock_drive(
+        response({"parents": ["canonical-root"]}),
+        response({"id": "canonical-root"}),
+        response({"id": "file"}),
+        response({"parents": ["canonical-root"]}),
+        response({"id": "file", "parents": ["sub_id"]}),
+    )
+    file = drive.CreateFile({"id": "file", "parents": [alias]})
+    file.Upload({"fields": "id"})
+    file["parents"] = ["sub_id"]
+    file.Upload()
+    _, _, noop_update, fetch_parents, move = requests
+    assert "addParents" not in query(noop_update)
+    assert "removeParents" not in query(noop_update)
+    assert query(fetch_parents)["fields"] == ["parents"]
+    assert urlsplit(fetch_parents[0]).path.endswith("/files/file")
+    assert query(move)["addParents"] == ["sub_id"]
+    assert query(move)["removeParents"] == ["canonical-root"]
+    assert "parents" not in json.loads(move[2])
+    assert file["parents"] == ["sub_id"]
+
+
 @pytest.mark.parametrize(
     "metadata", [{"name": "new"}, {"id": "existing"}], ids=["create", "update"]
 )

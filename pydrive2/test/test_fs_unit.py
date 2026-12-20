@@ -1626,7 +1626,7 @@ def test_move_rechecks_the_physical_destination_when_its_path_was_uncached(
     move_t = [
         hidden_parent,
         hidden_parent,
-        response({"parents": ["root"]}),
+        response({"parents": ["canonical-root"]}),
         response(t),
     ]
     move_x = [
@@ -1671,7 +1671,7 @@ def test_invalidate_after_move_to_a_folder_with_hidden_parent(mock_drive):
         parents,
         listing(target),
         listing(target),
-        response({"parents": ["root"]}),
+        response({"parents": ["canonical-root"]}),
         response(moved),
         parents,
         listing(dict(target, parents=["P"])),
@@ -1730,12 +1730,12 @@ def test_find_keeps_folders_warm_after_observing_both_sides_of_a_move(
 def test_move_into_a_folder_that_shares_its_name_with_a_file(mock_drive):
     dest = folder("dest", "Z")
     file = {"id": "A", "name": "dest", "mimeType": "text/plain"}
-    source = dict(file, id="source", name="source", parents=["root"])
+    source = dict(file, id="source", name="source", parents=["canonical-root"])
     drive, requests = mock_drive(
         listing(file, dest),
         listing(source),
         listing(),
-        response({"parents": ["root"]}),
+        response({"parents": ["canonical-root"]}),
         response(source),
     )
     fs = filesystem(drive)
@@ -1951,7 +1951,7 @@ def test_move_refreshes_cached_destination_after_source_eviction(mock_drive):
         listing(old),
         listing(folder("child", "old-child")),
         listing(moved),
-        response({"parents": ["root"]}),
+        response({"parents": ["canonical-root"]}),
         response(moved),
         listing(old, moved),
         listing(folder("child", "old-child"), folder("child", "new-child")),
@@ -3561,7 +3561,7 @@ def test_listing_started_before_move_cannot_hide_the_arriving_folder(
 
     drive, requests = mock_drive(
         listing(dest, moved),
-        response({"parents": ["root"]}),
+        response({"parents": ["canonical-root"]}),
         response(moved),
         listing(other),
         listing(other, moved),
