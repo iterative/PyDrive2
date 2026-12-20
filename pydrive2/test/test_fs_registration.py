@@ -15,6 +15,27 @@ from pydrive2.fs.spec import FOLDER_MIME_TYPE, GDriveAuthError
 from pydrive2.test.http_mock import error_response, query, response
 
 
+def test_fs_import_propagates_missing_submodule():
+    # A broken fsspec install should expose the missing dependency.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+sys.modules["fsspec.callbacks"] = None
+try:
+    import pydrive2.fs
+except ModuleNotFoundError as exc:
+    assert exc.name == "fsspec.callbacks"
+else:
+    raise AssertionError("Expected import failure")
+""",
+        ],
+        check=True,
+    )
+
+
 def test_fsspec_discovers_backend_without_eager_import(tmp_path):
     subprocess.run(
         [
