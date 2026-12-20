@@ -46,7 +46,11 @@ from pydrive2.auth import (
 from pydrive2.drive import GoogleDrive
 from pydrive2.fs import GDriveFileSystem
 from pydrive2.fs.spec import GDriveAuthError
-from pydrive2.settings import InvalidConfigError, SettingsError
+from pydrive2.settings import (
+    InvalidConfigError,
+    SettingsError,
+    ValidateSettings,
+)
 from pydrive2.test import test_util
 from pydrive2.test.test_util import pydrive_retry
 
@@ -165,7 +169,7 @@ def test_login_respects_save_credentials(
             "client_config_backend": "file",
             "save_credentials": save_credentials,
             "save_credentials_backend": "file",
-            "save_credentials_file": str(path),
+            "save_credentials_file": path,
         }
     )
     auth.LoadCredentialsFile(path)
@@ -714,7 +718,7 @@ def test_service_account_signing(
             config["client_service_email"] = EMAIL
         else:
             keyfile.write_text(json.dumps(service_info))
-        config[source] = str(keyfile)
+        config[source] = keyfile
     settings = {
         "client_config_backend": "service",
         "service_config": config,
@@ -1149,31 +1153,30 @@ def test_get_auth_url_with_service_account_settings_uses_a_loaded_oauth_client(
 
 
 @pytest.mark.parametrize(
-    ("settings", "message"),
+    "settings",
     [
-        pytest.param({}, "'service_config' setting", id="default-settings"),
+        pytest.param({}, id="default-settings"),
         pytest.param(
             {"client_config_backend": "service", "service_config": {}},
-            "'service_config' setting",
             id="empty-service-config",
-        ),
-        pytest.param(
-            {"client_config_backend": "file", "service_config": "key.json"},
-            "'service_config' setting must be a mapping",
-            id="service-config-that-is-not-a-mapping",
-        ),
-        pytest.param(
-            {"client_config_backend": "file", "service_config": []},
-            "'service_config' setting must be a mapping",
-            id="service-config-that-is-an-empty-list",
         ),
     ],
 )
 def test_service_auth_without_a_usable_service_config_names_the_setting(
-    settings, message
+    settings,
 ):
     auth = GoogleAuth(settings=settings)
-    with pytest.raises(InvalidConfigError, match=message):
+    with pytest.raises(InvalidConfigError, match="'service_config' setting"):
+        auth.ServiceAuth()
+
+
+@pytest.mark.parametrize("service_config", ["key.json", []])
+def test_service_auth_rechecks_mutated_service_config(service_config):
+    auth = GoogleAuth(settings_file=None)
+    auth.settings["service_config"] = service_config
+    with pytest.raises(
+        InvalidConfigError, match="'service_config' setting must be a mapping"
+    ):
         auth.ServiceAuth()
 
 
@@ -1717,7 +1720,7 @@ def test_token_endpoint_comes_from_client_configuration(
                 }
             )
         )
-        settings["client_config_file"] = str(client_file)
+        settings["client_config_file"] = client_file
     auth = GoogleAuth(settings=settings)
     auth.credentials = Credentials(
         None,
@@ -2068,7 +2071,9 @@ def test_settings_file_is_streamed_from_the_given_path(tmp_path, mocker):
     load = mocker.spy(yaml, "load")
     path = tmp_path / "custom.yaml"
     path.write_text("save_credentials: false\nget_refresh_token: true\n")
-    assert GoogleAuth(path).settings["get_refresh_token"] is True
+    auth = GoogleAuth(path)
+    assert auth.settings["get_refresh_token"] is True
+    assert auth.settings["client_config_file"] == "client_secrets.json"
     (stream,) = load.call_args.args
     assert stream.name == str(path)
     assert stream.closed
@@ -2171,6 +2176,182 @@ def test_settings_file_in_utf16_is_read(tmp_path):
     path = tmp_path / "settings.yaml"
     path.write_bytes("get_refresh_token: true\n".encode("utf-16"))
     assert GoogleAuth(path).settings["get_refresh_token"] is True
+
+
+@pytest.mark.parametrize(
+    "extra", [{}, {"client_config": None}, {"client_config": {}}]
+)
+def test_partial_settings_can_refresh_a_cached_login(
+    extra, tmp_path, monkeypatch, token_endpoint
+):
+    monkeypatch.chdir(tmp_path)
+    auth = GoogleAuth(settings={"get_refresh_token": True, **extra})
+    assert auth.settings["client_config_backend"] == "file"
+    assert auth.settings["client_config_file"] == "client_secrets.json"
+    assert auth.settings["save_credentials"] is False
+    assert auth.settings["oauth_scope"] == [DRIVE_SCOPE]
+
+    path = tmp_path / "user.json"
+    path.write_text(
+        Credentials(
+            None,
+            refresh_token="refresh",
+            client_id="id",
+            client_secret="secret",
+            token_uri=TOKEN_URI,
+        ).to_json()
+    )
+    auth.LoadCredentialsFile(path)
+    auth.Refresh()
+    assert auth.credentials.token == "fresh"
+    assert len(token_endpoint) == 1
+
+
+@pytest.mark.parametrize(
+    ("settings", "field"),
+    [
+        ({"get_refresh_token": "false"}, "get_refresh_token"),
+        ({"service_config": "key.json"}, "service_config"),
+        ({"service_config": []}, "service_config"),
+        (
+            {"service_config": {"client_json_file_path": 123}},
+            "client_json_file_path",
+        ),
+        ({"service_config": {"client_json_dict": "key"}}, "client_json_dict"),
+        ({"client_config": "invalid"}, "client_config"),
+        ({"client_config": {"client_id": 123}}, "client_id"),
+        ({"save_credentials_file": 123}, "save_credentials_file"),
+        ({"save_credentials_dict": "invalid"}, "save_credentials_dict"),
+        ({"save_credentials_key": 123}, "save_credentials_key"),
+    ],
+)
+def test_optional_settings_reject_wrong_types(settings, field):
+    with pytest.raises(InvalidConfigError, match=field):
+        GoogleAuth(settings=settings)
+
+
+def test_optional_settings_preserve_none():
+    service_config = dict.fromkeys(
+        ["client_user_email", "client_json", "client_json_file_path"]
+    )
+    auth = GoogleAuth(
+        settings={
+            "client_config_backend": "service",
+            "service_config": service_config.copy(),
+            "get_refresh_token": None,
+        }
+    )
+    assert auth.settings["service_config"] == service_config
+    assert auth.settings["get_refresh_token"] is None
+
+
+@pytest.mark.parametrize(
+    ("settings", "field"),
+    [
+        ({"client_config_backend": "unknown"}, "client_config_backend"),
+        ({"client_config_backend": ""}, "client_config_backend"),
+        ({"save_credentials_backend": "unknown"}, "save_credentials_backend"),
+        (
+            {"save_credentials": True, "save_credentials_backend": "unknown"},
+            "save_credentials_backend",
+        ),
+    ],
+)
+def test_settings_reject_unknown_backends(settings, field):
+    with pytest.raises(InvalidConfigError, match=f"Unknown {field}"):
+        GoogleAuth(settings=settings)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {},
+        {"save_credentials_backend": "file"},
+        {"save_credentials_backend": "file", "save_credentials": True},
+    ],
+)
+def test_empty_credentials_filename_is_invalid(extra):
+    with pytest.raises(
+        InvalidConfigError, match="save_credentials_file cannot be empty"
+    ):
+        GoogleAuth(settings={"save_credentials_file": "", **extra})
+
+
+@pytest.mark.parametrize(
+    ("settings", "missing"),
+    [
+        (
+            {"client_config_backend": "settings", "client_config": {}},
+            "client_id",
+        ),
+        ({"save_credentials": True}, "save_credentials_backend"),
+        ({"save_credentials_backend": "file"}, "save_credentials_file"),
+        (
+            {
+                "save_credentials_backend": "dictionary",
+                "save_credentials_key": "user",
+            },
+            "save_credentials_dict",
+        ),
+        (
+            {
+                "save_credentials_backend": "dictionary",
+                "save_credentials_dict": {},
+            },
+            "save_credentials_key",
+        ),
+    ],
+)
+def test_selected_backend_requires_its_settings(settings, missing):
+    with pytest.raises(
+        InvalidConfigError, match=f"Missing required setting {missing}"
+    ):
+        GoogleAuth(settings=settings)
+
+
+@pytest.mark.parametrize(
+    "settings", [[], "", 0, False, ["a"], "settings.yaml", 42]
+)
+def test_non_dict_settings_raise_invalid_config(settings):
+    with pytest.raises(InvalidConfigError, match="mapping"):
+        GoogleAuth(settings=settings)
+    with pytest.raises(InvalidConfigError, match="mapping"):
+        ValidateSettings(settings)
+
+
+def test_validate_settings_rejects_none():
+    with pytest.raises(InvalidConfigError, match="mapping"):
+        ValidateSettings(None)
+
+
+def test_validate_settings_reads_each_supplied_key_once():
+    class CountingDict(dict):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.reads = []
+
+        def get(self, key, default=None):
+            self.reads.append(key)
+            return super().get(key, default)
+
+    client = CountingDict(client_id="id", client_secret="secret")
+    cache = {}
+    settings = CountingDict(
+        client_config_backend="settings",
+        client_config=client,
+        save_credentials=True,
+        save_credentials_backend="dictionary",
+        save_credentials_dict=cache,
+        save_credentials_key="user",
+        get_refresh_token=True,
+    )
+    ValidateSettings(settings)
+    assert settings["save_credentials_dict"] is cache
+    for mapping in (settings, client):
+        assert set(mapping) <= set(mapping.reads)
+        assert len(mapping.reads) == len(set(mapping.reads))
+    assert settings["oauth_scope"] == [DRIVE_SCOPE]
+    assert client["token_uri"] == TOKEN_URI
 
 
 CLIENT_SETTINGS = {

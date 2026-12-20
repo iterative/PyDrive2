@@ -332,14 +332,14 @@ class GoogleAuth(ApiAttributeMixin):
                 if not (optional and missing):
                     raise
 
-        if not settings:
+        if settings is None:
+            settings = {}
+        if isinstance(settings, dict) and not settings:
             # Copy the defaults, but keep a credential dictionary set on them.
             store = self.DEFAULT_SETTINGS.get("save_credentials_dict")
-            defaults = copy.deepcopy(self.DEFAULT_SETTINGS, {id(store): store})
-            if isinstance(settings, dict):
-                settings.update(defaults)
-            else:
-                settings = defaults
+            settings.update(
+                copy.deepcopy(self.DEFAULT_SETTINGS, {id(store): store})
+            )
         self.settings = settings
         ValidateSettings(self.settings)
 
@@ -577,24 +577,12 @@ class GoogleAuth(ApiAttributeMixin):
     def _storage_from_settings(self):
         backend = self.settings.get("save_credentials_backend")
         if backend == "file":
-            filename = self.settings.get("save_credentials_file")
-            if filename is None:
-                raise InvalidConfigError(
-                    "Please specify credentials file to read"
-                )
+            filename = self.settings["save_credentials_file"]
             return CredentialStore(Path(filename))
         if backend == "dictionary":
-            dictionary = self.settings.get("save_credentials_dict")
-            key = self.settings.get("save_credentials_key")
-            if dictionary is None:
-                raise InvalidConfigError("Please specify credentials dict")
-            if key is None:
-                raise InvalidConfigError("Please specify credentials key")
+            dictionary = self.settings["save_credentials_dict"]
+            key = self.settings["save_credentials_key"]
             return CredentialStore((dictionary, key))
-        if self.settings.get("save_credentials"):
-            raise InvalidConfigError(
-                f"Unknown save_credentials_backend: {backend}"
-            )
         return None
 
     def _credential_backend(self, backend):
@@ -644,8 +632,10 @@ class GoogleAuth(ApiAttributeMixin):
         with self._refresh_lock:
             credentials = store.load()
             if credentials and credentials.refresh_token:
-                config = self.client_config or self.settings.get(
-                    "client_config", {}
+                config = (
+                    self.client_config
+                    or self.settings.get("client_config")
+                    or {}
                 )
                 if (
                     not config
@@ -787,7 +777,7 @@ class GoogleAuth(ApiAttributeMixin):
         service_config = self.settings.get("service_config")
         if service_config is None:
             service_config = {}
-        # The settings check covers this section only for the service backend.
+        # Settings may be mutated after GoogleAuth is created.
         if not isinstance(service_config, dict):
             raise InvalidConfigError(
                 "The 'service_config' setting must be a mapping"
