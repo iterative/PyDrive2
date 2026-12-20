@@ -1201,7 +1201,7 @@ class GDriveFileSystem(AbstractFileSystem):
             and token refreshes when the filesystem signs in itself. None
             waits without a limit. A google_auth passed in keeps its own.
         :type http_timeout: float | None.
-        :raises: GDriveAuthError
+        :raises: GDriveAuthError, ValueError
         """
         super().__init__(**kwargs)
         self.path = path
@@ -1837,15 +1837,12 @@ class GDriveFileSystem(AbstractFileSystem):
             return item.entry(name)
         else:
             with _translate_not_found(path):
-                item_id = self._get_item_id(path)
-                gdrive_file = self.client.CreateFile({"id": item_id})
+                gdrive_file = self.client.CreateFile({"id": bucket})
                 _gdrive_retry_repeatable(gdrive_file.FetchMetadata)(
                     fields=_INFO_FIELDS
                 )
 
-        return _file_entry(
-            posixpath.join(bucket, base).rstrip("/"), gdrive_file
-        )
+        return _file_entry(bucket, gdrive_file)
 
     def ls(self, path, detail=False, refresh=False, **kwargs):
         bucket, base = self._split_mounted_path(path)
@@ -2099,7 +2096,7 @@ class GDriveFileSystem(AbstractFileSystem):
                         None, dict(metadata, id=root, name=root)
                     )
                     match = _PathMatch([], [item])
-        file = min(match.files, key=lambda item: item.id, default=None)
+        file = min(match.files, key=attrgetter("id"), default=None)
         if not match.folders:
             if file is None:
                 return {} if detail else []

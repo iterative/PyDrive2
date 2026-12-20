@@ -1355,6 +1355,8 @@ def test_refused_binary_preserves_the_original_download_error(
     with pytest.raises(ApiRequestError) as exc:
         file.GetContentIOBuffer()
     assert exc.value.GetField("reason") == "fileNotDownloadable"
+    assert isinstance(exc.value.__cause__, HttpError)
+    assert exc.value.__cause__ is exc.value.args[0]
     assert len(requests) == len(responses)
 
 

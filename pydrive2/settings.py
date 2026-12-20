@@ -98,11 +98,11 @@ SETTINGS_STRUCT = {
 }
 
 
-class SettingsError(IOError):
+class SettingsError(OSError):
     """Error while loading/saving settings"""
 
 
-class InvalidConfigError(IOError):
+class InvalidConfigError(OSError):
     """Error trying to read client configuration."""
 
 

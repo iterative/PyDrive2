@@ -20,7 +20,7 @@ _dictionary_locks: WeakValueDictionary[tuple[int, str], RLock] = (
 _registry_lock = Lock()
 
 
-class InvalidCredentialsError(IOError):
+class InvalidCredentialsError(OSError):
     """Error trying to read or write credentials."""
 
 

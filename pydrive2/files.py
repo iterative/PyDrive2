@@ -201,7 +201,7 @@ class FileNotUploadedError(RuntimeError):
     """Error trying to access metadata of file that is not uploaded."""
 
 
-class ApiRequestError(IOError):
+class ApiRequestError(OSError):
     def __init__(self, http_error):
         assert isinstance(http_error, errors.HttpError)
         try:
@@ -300,8 +300,9 @@ class MediaIoReadable:
         """File-like wrapper around MediaIoBaseDownload.
 
         :param pre_buffer: Whether to read one chunk into an internal buffer
-        immediately in order to raise any potential errors.
-        :param remove_prefix: Bytes prefix to remove from internal pre_buffer.
+            immediately in order to raise any potential errors.
+        :param remove_prefix: Bytes prefix to remove from the start of the
+            stream.
         :raises: ApiRequestError
         """
         self.done = False
@@ -493,7 +494,7 @@ class _FileState:
 class _SharedAttribute(ApiAttribute):
     """An API attribute kept in the state a file's shallow copies share."""
 
-    def __get__(self, obj, type=None):
+    def __get__(self, obj, objtype=None):
         return self if obj is None else getattr(obj._state, self.name, None)
 
     def __set__(self, obj, value):
@@ -680,7 +681,7 @@ class GoogleDriveFile(ApiResource):
         :param remove_bom: Whether to remove the byte order marking.
         :type remove_bom: bool
         :param callback: passed two arguments: (total transferred, file size).
-        :type param: callable
+        :type callback: callable
         :param chunksize: chunksize in bytes (standard 100 MB(1024*1024*100))
         :type chunksize: int
         :param acknowledge_abuse: Acknowledging the risk and download file
@@ -703,6 +704,7 @@ class GoogleDriveFile(ApiResource):
                 if callback:
                     callback(stream.progress, stream.size)
 
+    @LoadAuth
     def GetContentIOBuffer(
         self,
         mimetype=None,
@@ -731,29 +733,13 @@ class GoogleDriveFile(ApiResource):
         :raises: ApiRequestError, FileNotUploadedError, FileNotDownloadableError
         """
 
-        return self._OpenBuffer(
-            mimetype,
-            acknowledge_abuse,
-            remove_bom=remove_bom,
-            encoding=encoding,
-            chunksize=chunksize,
-        )
-
-    @LoadAuth
-    def _OpenBuffer(
-        self,
-        mimetype=None,
-        acknowledge_abuse=False,
-        *,
-        remove_bom=False,
-        **reader_options,
-    ):
         def open_stream(request, content_type):
             prefix = self._GetBOM(content_type) if remove_bom else b""
             return MediaIoReadable(
                 self._WrapRequest(request),
+                encoding=encoding,
                 remove_prefix=prefix,
-                **reader_options,
+                chunksize=chunksize,
             )
 
         file_id = self._FileId()
@@ -773,10 +759,8 @@ class GoogleDriveFile(ApiResource):
             try:
                 return open_stream(request, mimetype or source_type)
             except ApiRequestError as error:
-                if (
-                    error.error.get("code") != 403
-                    or error.GetField("reason") != "fileNotDownloadable"
-                    or _is_binary_mime_type(source_type)
+                if not error._is_media_refusal() or _is_binary_mime_type(
+                    source_type
                 ):
                     raise
                 download_error = error
@@ -800,7 +784,7 @@ class GoogleDriveFile(ApiResource):
             if download_error is not None and _is_binary_mime_type(
                 source_type
             ):
-                raise download_error
+                raise download_error from download_error.__cause__
             if reason in _EXPORT_FILE_REFUSALS:
                 raise FileNotDownloadableError(str(error)) from error
             message = f"Drive cannot export this file as {export_type}."
@@ -1190,8 +1174,7 @@ class GoogleDriveFile(ApiResource):
         """
         if self.http:
             request.http = self.http
-        request = self._AddResourceKeyHeaders(request)
-        return request
+        return self._AddResourceKeyHeaders(request)
 
     def _AddResourceKeyHeaders(self, request):
         """Add resourceKey headers to request if file is secured with resourceKey and
@@ -1225,3 +1208,4 @@ class GoogleDriveFile(ApiResource):
         for bom in MIME_TYPE_TO_BOM.values():
             if mimetype in bom:
                 return bom[mimetype]
+        return b""
