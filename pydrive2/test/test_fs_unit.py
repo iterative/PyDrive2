@@ -5192,7 +5192,8 @@ def test_partial_reads_and_peek_across_chunks():
     assert stream.peek(4) == b""
 
 
-def test_peek_preserves_buffer_if_next_chunk_fails():
+@pytest.mark.parametrize("method", ["peek", "readline"])
+def test_partial_data_survives_a_failed_chunk(method):
     first = bytearray(b"ab")
     last = bytearray(b"cd")
 
@@ -5203,7 +5204,7 @@ def test_peek_preserves_buffer_if_next_chunk_fails():
 
     with IterStream(chunks()) as stream:
         with pytest.raises(OSError) as error:
-            stream.peek(5)
+            getattr(stream, method)(5)
         # The caller can reuse both source buffers while the traceback is alive.
         first.clear()
         last.clear()
@@ -5228,6 +5229,99 @@ def test_readinto_releases_destination_on_download_error():
         # Keep the download traceback alive while the caller resizes its buffer.
         dest.clear()
         assert str(error.value) == "download failed"
+
+
+def test_binary_lines_cross_chunks_without_reading_ahead():
+    def chunks():
+        yield b"hel"
+        yield b""
+        yield b"lo\n\nwo"
+        assert first_line_read
+        yield b"rld"
+        yield b"\n"
+        yield b"last"
+
+    first_line_read = False
+    with IterStream(chunks()) as stream:
+        assert stream.readline() == b"hello\n"
+        first_line_read = True
+        assert list(stream) == [b"\n", b"world\n", b"last"]
+        assert stream.readline() == b""
+
+
+def test_readline_limits_and_mixed_reads():
+    with IterStream([b"ab", b"cd\nef\ngh", b"ij"]) as stream:
+        assert stream.readline(3) == b"abc"
+        assert stream.peek(2) == b"d\n"
+        assert stream.readline(1) == b"d"
+        assert stream.readline(5) == b"\n"
+        assert stream.read1(n=1) == b"e"
+        assert stream.readline(2) == b"f\n"
+        assert stream.readline(None) == b"ghij"
+        assert stream.readline(-5) == b""
+
+
+@pytest.mark.parametrize("method", ["read", "read1", "readline", "peek"])
+def test_bad_or_zero_size_does_not_fetch_a_chunk(method):
+    pulled = []
+
+    def chunks():
+        pulled.append(True)
+        yield b"abc\ndef"
+
+    with IterStream(chunks()) as stream:
+        read = getattr(stream, method)
+        with pytest.raises(TypeError):
+            read(1.5)
+        assert read(0) == b""
+        assert not pulled
+        assert stream.read1(n=1) == b"a"
+        with pytest.raises(TypeError):
+            read(1.5)
+        assert stream.read() == b"bc\ndef"
+
+    with pytest.raises(ValueError, match="closed"):
+        read(0)
+
+
+def test_read_and_read1_accept_none():
+    with IterStream([b"abc", b"def", b"ghi"]) as stream:
+        assert stream.read1(n=0) == b""
+        assert stream.read1(n=1) == b"a"
+        assert stream.read1(n=None) == b"bc"
+        assert stream.read1(None) == b"def"
+        assert stream.read(None) == b"ghi"
+        assert stream.read(None) == stream.read1(None) == b""
+
+    with pytest.raises(ValueError, match="closed"):
+        stream.read(None)
+    with pytest.raises(ValueError, match="closed"):
+        stream.read1(n=1)
+
+
+def test_peek_without_a_limit_returns_only_the_current_chunk():
+    with IterStream([b"abc", b"def"]) as stream:
+        assert stream.peek() == b"abc"
+        assert stream.read1(1) == b"a"
+        assert stream.peek(0) == b""
+        assert stream.peek() == stream.peek(-1) == stream.peek(-10) == b"bc"
+        assert stream.read() == b"bcdef"
+        assert stream.peek() == b""
+
+
+def test_close_marks_stream_closed_when_on_close_fails(mocker):
+    on_close = mocker.Mock(side_effect=OSError("close failed"))
+    stream = IterStream([b"abcdef"], on_close=on_close)
+    assert stream.read1(2) == b"ab"
+    assert bytes(stream.leftover) == b"cdef"
+    with pytest.raises(OSError, match="close failed"):
+        stream.close()
+    assert stream.closed
+    assert not stream.leftover
+    stream.close()
+    on_close.assert_called_once_with()
+    with pytest.raises(ValueError, match="closed"):
+        stream.read()
 
 
 def test_read_after_open_with_a_block_size_returns_one_block_of_one_response(
