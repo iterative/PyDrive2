@@ -206,14 +206,19 @@ class DirectoryCache:
         return ids
 
     def has_directory(self, path, mount, *, folders_only=True):
-        # One known folder suffices for exists and makedirs. Operations that
-        # select a specific Drive ID must resolve all same-name matches.
+        # One known folder suffices for folders_only callers (makedirs, mv).
+        # exists() passes folders_only=False so every ancestor sibling must be
+        # verified and a colliding lower-ID file is not missed.
         with self.lock:
             if mount and not self._known_folder_ids(mount, verified=True):
                 return False
             parent_path, _, name = path.rpartition("/")
-            parents = self._known_folder_ids(parent_path, verified=True)
             if not folders_only:
+                _, parents, remaining = self.prefix(
+                    parent_path, self.generation, folders_only=True
+                )
+                if remaining:
+                    return False
                 if len(parents) == 1:
                     return bool(
                         self._folders(parents, name, folders_only=False)
@@ -238,10 +243,11 @@ class DirectoryCache:
                     bool(folder_revisions)
                     and missing_revisions <= folder_revisions
                 )
+            known_parents = self._known_folder_ids(parent_path, verified=True)
             return any(
                 (parent, name) not in self.incomplete
                 and self.children.get(parent, {}).get(name)
-                for parent in parents
+                for parent in known_parents
             )
 
     def first_child_folder(self, parents, name):

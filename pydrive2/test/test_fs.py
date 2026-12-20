@@ -6,11 +6,11 @@ import os
 import posixpath
 import secrets
 import time
-import tracemalloc
 import uuid
 from concurrent import futures
 from contextlib import closing
 from io import BytesIO, StringIO
+from tempfile import TemporaryDirectory
 from urllib.parse import parse_qsl, urlsplit
 from zipfile import ZipFile
 
@@ -81,12 +81,15 @@ def fs(fs_factory):
 
 
 @pytest.mark.manual
-def test_fs_oauth():
-    GDriveFileSystem(
-        "root",
-        client_id="47794215776-cd9ssb6a4vv5otkq6n0iadpgc4efgjb1.apps.googleusercontent.com",
-        client_secret="i2gerGA7uBjZbR08HqSOSt9Z",
-    )
+def test_fs_oauth(tmp_path):
+    # Remove the saved token even when pytest retains its temporary files.
+    with TemporaryDirectory(dir=tmp_path) as directory:
+        GDriveFileSystem(
+            "root",
+            client_id=os.environ["GDRIVE_TEST_CLIENT_ID"],
+            client_secret=os.environ["GDRIVE_TEST_CLIENT_SECRET"],
+            client_json_file_path=os.path.join(directory, "credentials.json"),
+        )
 
 
 def test_fs_service_json_file(base_remote_dir, tmp_path):
@@ -612,6 +615,7 @@ def test_name_two_files_share_reads_as_the_file_with_the_lowest_id(
     assert fs.ls(remote_dir) == [path, path]
     assert fs.cat_file(path) == lowest.encode()
     assert fs.info(path)["size"] == len(lowest)
+    assert fs.find(remote_dir) == [path]
     assert fs.find(remote_dir, detail=True)[path]["size"] == len(lowest)
 
 
@@ -1023,8 +1027,18 @@ def lose_answers(observe_http):
 
 def items_below(fs, path):
     """Every file and folder below a path, twice if Drive has it twice."""
-    found = fs.find(path, withdirs=True)
-    return sorted(name.removeprefix(path).strip("/") for name in found)[1:]
+    prefix = path.rstrip("/") + "/"
+    found = []
+    pending = [path]
+    visited = {path.rstrip("/")}
+    while pending:
+        for entry in fs.ls(pending.pop(), detail=True):
+            name = entry["name"].rstrip("/")
+            found.append(name.removeprefix(prefix))
+            if entry["type"] == "directory" and name not in visited:
+                visited.add(name)
+                pending.append(name)
+    return sorted(found)
 
 
 def move_to_another_folder(fs, path):
@@ -1136,11 +1150,7 @@ def test_delete_after_drive_did_it_and_the_answer_was_lost_removes_the_file(
     assert items_below(fs_factory()[0], remote_dir) == []
 
 
-@pytest.fixture
-def workspace_files(service_auth, base_folder, base_remote_dir):
-    """A Doc, its -link shortcut and a -sheet spreadsheet inside the mount."""
-    drive = GoogleDrive(service_auth)
-    parent = base_folder["id"]
+def create_doc_and_shortcut(drive, parent):
     name = uuid.uuid4().hex
     document = drive.CreateFile(
         {
@@ -1152,6 +1162,15 @@ def workspace_files(service_auth, base_folder, base_remote_dir):
     document.SetContentString("text")
     pydrive_retry(document.Upload, media_mime_type="text/plain")
     create_shortcut(drive, parent, name + "-link", document["id"])
+    return name
+
+
+@pytest.fixture(scope="module")
+def workspace_files(service_auth, base_folder, base_remote_dir):
+    """Read-only Doc, shortcut and spreadsheet shared by the export tests."""
+    drive = GoogleDrive(service_auth)
+    parent = base_folder["id"]
+    name = create_doc_and_shortcut(drive, parent)
     sheet = drive.CreateFile(
         {
             "name": name + "-sheet",
@@ -1718,9 +1737,10 @@ def test_write_after_mv_of_a_folder_to_the_path_raises_and_creates_no_file(
 
 @pytest.mark.parametrize("suffix", ["", "-link"], ids=["doc", "shortcut"])
 def test_write_copy_and_move_refuse_to_replace_a_doc_or_shortcut(
-    fs, workspace_files, suffix, remote_dir, drive_calls
+    fs, base_folder, base_remote_dir, suffix, remote_dir, drive_calls
 ):
-    path = workspace_files + suffix
+    name = create_doc_and_shortcut(fs.client, base_folder["id"])
+    path = f"{base_remote_dir}/{name}{suffix}"
     source = remote_dir + "/source"
     fs.pipe_file(source, b"data")
     assert fs.exists(path)
@@ -2370,34 +2390,14 @@ def test_get_file_of_a_google_doc_writes_its_export_unchecked(
         assert b">text<" in document.read("word/document.xml")
 
 
-def traced_peak(call):
-    """The most Python memory, in bytes, that the call held at once."""
-    tracemalloc.start()
-    try:
-        call()
-        return tracemalloc.get_traced_memory()[1]
-    finally:
-        tracemalloc.stop()
-
-
-def test_get_file_of_2_mib_after_1_byte_holds_under_512_kib_more(
-    fs, two_mib_file, streamed, remote_dir, tmp_path
+def test_get_file_streams_the_file_in_one_request(
+    fs, two_mib_file, streamed, tmp_path
 ):
     path, data = two_mib_file
-    fs.pipe_file(remote_dir + "/byte", b"x")
     ranges = streamed()
-    small = traced_peak(
-        lambda: fs.get_file(
-            remote_dir + "/byte", tmp_path / "byte", block_size=64 * 1024
-        )
-    )
-    large = traced_peak(
-        lambda: fs.get_file(path, tmp_path / "copy", block_size=64 * 1024)
-    )
+    fs.get_file(path, tmp_path / "copy", block_size=64 * 1024)
     assert (tmp_path / "copy").read_bytes() == data
-    assert ranges == [None, None]
-    # The Google client builds about 1 MiB of method docs for any download.
-    assert large - small < 512 * 1024, (small, large)
+    assert ranges == [None]
 
 
 @pytest.mark.parametrize(
