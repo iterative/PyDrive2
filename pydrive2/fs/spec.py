@@ -2953,10 +2953,13 @@ class GDriveFileSystem(AbstractFileSystem):
                 and not self._root_metadata.get("mimeType")
             )
             try_media_first = cold_id and not empty and not need_size
+            # Drive serves a trashed file by its ID, so ranged reads by ID do too.
             download = (
                 _Download(path, root)
                 if try_media_first
-                else self._readable(path, need_size=need_size)
+                else self._readable(
+                    path, allow_trashed=True, need_size=need_size
+                )
             )
             if empty:
                 return b""
@@ -2992,7 +2995,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 except ApiRequestError as error:
                     if not try_media_first or not error._is_media_refusal():
                         raise
-                    download = self._readable(path)
+                    download = self._readable(path, allow_trashed=True)
                     if download.shortcut and not download.export_type:
                         return read_range(download)
                     if not download.export_type:
