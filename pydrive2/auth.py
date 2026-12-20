@@ -181,8 +181,7 @@ def LoadAuth(decoratee):
             # A second thread waits here until the first has signed in.
             with self.auth._refresh_lock:
                 _sign_in_if_expired(self.auth)
-                if self.auth.service is None:
-                    self.auth.Authorize()
+                self.auth._authorize_if_needed()
 
         # Ensure that a thread-safe HTTP object is provided.
         transport = None
@@ -353,6 +352,7 @@ class GoogleAuth(ApiAttributeMixin):
                 if self.credentials is None:
                     self._load_credentials(self._login_store)
             if not self.access_token_expired:
+                self._authorize_if_needed()
                 return
             can_refresh = self.credentials is not None and (
                 not isinstance(self.credentials, user_credentials.Credentials)
@@ -365,6 +365,7 @@ class GoogleAuth(ApiAttributeMixin):
                 )
                 return
         self._refresh_if_expired()
+        self._authorize_if_needed()
 
     def _run_local_server(
         self, host_name, port_numbers, launch_browser, bind_addr
@@ -462,8 +463,7 @@ class GoogleAuth(ApiAttributeMixin):
                     )
             self.auth_method = "service"
             self._refresh_if_expired()
-            if self.service is None:
-                self.Authorize()
+            self._authorize_if_needed()
 
     @staticmethod
     def _service_account_from_json(config, **options):
@@ -813,6 +813,11 @@ class GoogleAuth(ApiAttributeMixin):
         with self._refresh_lock:
             if self.access_token_expired:
                 self.Refresh()
+
+    def _authorize_if_needed(self):
+        with self._refresh_lock:
+            if self.service is None:
+                self.Authorize()
 
     def Refresh(self):
         """Refreshes the access_token.

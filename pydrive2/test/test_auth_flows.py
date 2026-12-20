@@ -192,7 +192,16 @@ def test_login_respects_save_credentials(
     assert json.loads(path.read_text())["token"] == "fresh"
 
 
-def test_refresh_only_credentials_round_trip(tmp_path, token_endpoint):
+def _assert_authorized(auth):
+    assert auth.service is not None
+    assert isinstance(auth.http, AuthorizedHttp)
+    assert auth.http.credentials is auth.credentials
+
+
+@pytest.mark.parametrize(
+    "login", [GoogleAuth.LocalWebserverAuth, GoogleAuth.CommandLineAuth]
+)
+def test_refresh_only_credentials_round_trip(login, tmp_path, token_endpoint):
     auth = GoogleAuth(settings_file=None)
     auth.credentials = Credentials(
         None,
@@ -206,10 +215,17 @@ def test_refresh_only_credentials_round_trip(tmp_path, token_endpoint):
 
     other = GoogleAuth(settings_file=None)
     other.LoadCredentialsFile(path)
-    other.LocalWebserverAuth()
+    login(other)
     assert other.credentials.valid
+    _assert_authorized(other)
     assert json.loads(path.read_text())["token"] == "fresh"
     assert len(token_endpoint) == 1
+
+    service = other.service
+    other.credentials.expiry = datetime(2000, 1, 1)
+    login(other)
+    assert other.service is service
+    assert len(token_endpoint) == 2
 
 
 def test_refresh_retries_failed_cache_write(tmp_path, mocker, token_endpoint):
@@ -468,6 +484,7 @@ def test_concurrent_login_refreshes_and_saves_once(mocker, token_endpoint):
     mocker.patch.object(
         auth, "_refresh_if_expired", side_effect=refresh_together
     )
+    authorize = mocker.spy(auth, "Authorize")
     with ThreadPoolExecutor(max_workers=2) as pool:
         calls = [pool.submit(auth.LocalWebserverAuth) for _ in range(2)]
         for call in calls:
@@ -475,6 +492,8 @@ def test_concurrent_login_refreshes_and_saves_once(mocker, token_endpoint):
 
     assert len(token_endpoint) == 1
     assert json.loads(saved["user"])["token"] == "fresh"
+    assert authorize.call_count == 1
+    _assert_authorized(auth)
 
 
 @pytest.mark.parametrize("command_line", [False, True])
@@ -1766,7 +1785,10 @@ def test_cached_login_ignores_unrelated_client_config(
 
 
 @pytest.mark.parametrize("expiry", [None, datetime(2099, 1, 1)])
-def test_token_only_cache(tmp_path, expiry):
+@pytest.mark.parametrize(
+    "login", [GoogleAuth.LocalWebserverAuth, GoogleAuth.CommandLineAuth]
+)
+def test_token_only_cache(tmp_path, expiry, login):
     auth = GoogleAuth(settings_file=None)
     auth.credentials = Credentials("token", expiry=expiry)
     path = tmp_path / "user.json"
@@ -1775,8 +1797,17 @@ def test_token_only_cache(tmp_path, expiry):
     assert auth.credentials.valid
     assert auth.credentials.expiry == expiry
 
+    login(auth)
+    _assert_authorized(auth)
+    service = auth.service
+    login(auth)
+    assert auth.service is service
 
-def test_noninteractive_refresh_handler(monkeypatch):
+
+@pytest.mark.parametrize(
+    "login", [GoogleAuth.LocalWebserverAuth, GoogleAuth.CommandLineAuth]
+)
+def test_noninteractive_refresh_handler(monkeypatch, login):
     monkeypatch.setenv("GDRIVE_NON_INTERACTIVE", "true")
     auth = GoogleAuth(settings_file=None)
     auth.credentials = Credentials(
@@ -1786,9 +1817,10 @@ def test_noninteractive_refresh_handler(monkeypatch):
             datetime(2099, 1, 1),
         ),
     )
-    auth.LocalWebserverAuth()
+    login(auth)
     assert auth.credentials.token == "brokered"
     assert auth.credentials.valid
+    _assert_authorized(auth)
 
 
 def test_fsspec_upgrade_uses_new_cache(tmp_path, mocker):
@@ -2532,9 +2564,7 @@ def test_concurrent_service_auth_authorizes_and_refreshes_once(
     assert authorize.call_count == 1
     assert len(token_endpoint) == 1
     assert auth.auth_method == "service"
-    assert auth.service is not None
-    assert isinstance(auth.http, AuthorizedHttp)
-    assert auth.http.credentials is auth.credentials
+    _assert_authorized(auth)
 
 
 @pytest.mark.parametrize(
@@ -2562,41 +2592,26 @@ def test_concurrent_local_webserver_auth_loads_cache_once(mocker):
     auth = dictionary_cache_auth(saved)
     auth.credentials = None
     orig_load = auth._load_credentials
-    loads = 0
     both_loading = Barrier(2)
-    authorized = Event()
 
     def load_credentials(store):
-        nonlocal loads
-        loads += 1
-        call_number = loads
         with suppress(BrokenBarrierError):
             both_loading.wait(timeout=0.1)
-        if call_number > 1:
-            authorized.wait(timeout=1)
         orig_load(store)
 
-    mocker.patch.object(
+    load = mocker.patch.object(
         auth, "_load_credentials", side_effect=load_credentials
     )
-
-    def sign_in_and_authorize():
-        auth.LocalWebserverAuth()
-        with auth._refresh_lock:
-            if auth.service is None:
-                auth.Authorize()
-        authorized.set()
-
+    authorize = mocker.spy(auth, "Authorize")
     with ThreadPoolExecutor(max_workers=2) as pool:
-        calls = [pool.submit(sign_in_and_authorize) for _ in range(2)]
+        calls = [pool.submit(auth.LocalWebserverAuth) for _ in range(2)]
         for call in calls:
             call.result()
 
-    assert loads == 1
+    assert load.call_count == 1
+    assert authorize.call_count == 1
     assert auth.credentials.valid
-    assert auth.service is not None
-    assert isinstance(auth.http, AuthorizedHttp)
-    assert auth.http.credentials is auth.credentials
+    _assert_authorized(auth)
 
 
 def test_concurrent_local_webserver_auth_runs_interactive_login_once(mocker):
@@ -2630,9 +2645,7 @@ def test_concurrent_local_webserver_auth_runs_interactive_login_once(mocker):
     assert get_flow.call_count == 1
     assert authorize.call_count == 1
     assert auth.credentials.token == "signed-in"
-    assert auth.service is not None
-    assert isinstance(auth.http, AuthorizedHttp)
-    assert auth.http.credentials is auth.credentials
+    _assert_authorized(auth)
 
 
 def test_load_auth_refreshes_when_token_expires_before_authorize(
@@ -2665,9 +2678,7 @@ def test_load_auth_refreshes_when_token_expires_before_authorize(
     assert len(token_endpoint) == 1
     assert auth.credentials.token == "fresh"
     assert auth.credentials.valid
-    assert auth.service is not None
-    assert isinstance(auth.http, AuthorizedHttp)
-    assert auth.http.credentials is auth.credentials
+    _assert_authorized(auth)
 
 
 def test_loading_an_unreadable_credentials_file_raises_permission_error(
