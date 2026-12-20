@@ -345,9 +345,19 @@ def test_upload_after_an_in_place_edit_of_parents_moves_the_file(
 def test_upload_after_an_in_place_edit_of_parents_of_a_listed_file_moves_it(
     service_auth, new_folder, uploaded_file
 ):
-    query = f"name = '{uploaded_file['name']}'"
-    listing = GoogleDrive(service_auth).ListFile({"q": query})
-    (listed,) = pydrive_retry(listing.GetList)
+    query = f"name = '{uploaded_file['name']}' and trashed = false"
+    drive = GoogleDrive(service_auth)
+
+    def find_uploaded():
+        # A newly uploaded file can take time to appear in name searches.
+        files = drive.ListFile({"q": query}).GetList()
+        if not files:
+            raise test_util.PyDriveRetriableError(
+                f"Drive has not indexed {uploaded_file['name']}"
+            )
+        return files
+
+    (listed,) = pydrive_retry(find_uploaded)
     listed["parents"][0] = new_folder["id"]
     pydrive_retry(listed.Upload)
 
@@ -898,7 +908,7 @@ def test_Gfile_Conversion_Add_Remove_BOM(uploaded_document):
     assert content_no_bom == buffer_no_bom
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def uploaded_sheet(new_file):
     file = new_file({"mimeType": "application/vnd.google-apps.spreadsheet"})
     file.SetContentString("a,b\n1,2\n")
