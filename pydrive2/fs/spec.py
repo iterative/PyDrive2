@@ -1038,6 +1038,38 @@ def _wrap_errors(client_json=False):
         ) from exc
 
 
+def _validate_cache_segment(value: object, label: str) -> str:
+    """Validate a single path segment used in the local token cache."""
+    if (
+        not isinstance(value, str)
+        or not value
+        # Also rejects ".", "..", and Windows trailing-dot/space names.
+        or value.endswith((".", " "))
+        or "/" in value
+        or "\\" in value
+        or ":" in value
+        or "\x00" in value
+    ):
+        raise ValueError(
+            f"Invalid {label}: {value!r} must be a single path segment"
+        )
+    return value
+
+
+def _ensure_private_dir(path: str) -> None:
+    try:
+        os.makedirs(path, mode=0o700)
+    except OSError as exc:
+        # Read-only mounts can report EROFS before EEXIST for an existing dir.
+        if (
+            isinstance(exc, FileExistsError) or exc.errno == errno.EROFS
+        ) and os.path.isdir(path):
+            return
+        raise
+    if os.name != "nt":
+        os.chmod(path, 0o700)
+
+
 def _client_auth(
     client_id=None,
     client_secret=None,
@@ -1055,14 +1087,17 @@ def _client_auth(
     else:
         creds_file = client_json_file_path
         if not creds_file:
-            cache_dir = os.path.join(
-                _user_cache_dir("pydrive2fs"),
-                "v2",
-                client_id,
-            )
-            os.makedirs(cache_dir, exist_ok=True)
+            client_id = _validate_cache_segment(client_id, "client_id")
+            if profile is None or (isinstance(profile, str) and not profile):
+                profile = "default"
+            profile = _validate_cache_segment(profile, "profile")
 
-            profile = profile or "default"
+            cache_root = _user_cache_dir("pydrive2fs")
+            v2_dir = os.path.join(cache_root, "v2")
+            cache_dir = os.path.join(v2_dir, client_id)
+            for directory in (cache_root, v2_dir, cache_dir):
+                _ensure_private_dir(directory)
+
             creds_file = os.path.join(cache_dir, f"{profile}.json")
 
         save_settings = {
