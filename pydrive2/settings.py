@@ -1,10 +1,5 @@
 import copy
 
-import yaml
-from yaml import YAMLError, load
-
-SafeLoader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
-
 SETTINGS_FILE = "settings.yaml"
 SETTINGS_STRUCT = {
     "client_config_backend": {
@@ -110,19 +105,28 @@ def LoadSettingsFile(filename=SETTINGS_FILE):
     :type filename: str.
     :raises: SettingsError
     """
+    problem = None
     try:
         with open(filename, "rb") as stream:
-            data = load(stream, Loader=SafeLoader)
+            import yaml
+
+            loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+            try:
+                data = yaml.load(stream, Loader=loader)
+            except (yaml.YAMLError, ValueError) as exc:
+                # The parser's own message can quote the file, which may hold secrets.
+                problem = type(exc).__name__
+                mark = getattr(exc, "problem_mark", None)
+                if mark is not None:
+                    problem += (
+                        f" at line {mark.line + 1}, column {mark.column + 1}"
+                    )
     except OSError as exc:
         raise SettingsError(
             f"Cannot read settings file {filename}: {exc.strerror or exc}"
         ) from exc
-    except (YAMLError, ValueError) as exc:
-        # The parser's own message can quote the file, which may hold secrets.
-        problem = type(exc).__name__
-        mark = getattr(exc, "problem_mark", None)
-        if mark is not None:
-            problem += f" at line {mark.line + 1}, column {mark.column + 1}"
+    if problem is not None:
+        # Raising here keeps the parser exception out of the error chain.
         raise SettingsError(
             f"Cannot read settings file {filename}: invalid YAML ({problem})"
         ) from None

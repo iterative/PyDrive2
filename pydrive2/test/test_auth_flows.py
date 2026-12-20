@@ -32,7 +32,7 @@ from google.auth import jwt
 from google.auth.exceptions import RefreshError as GoogleRefreshError
 from google.oauth2.credentials import Credentials
 from google_auth_httplib2 import AuthorizedHttp, Request
-from oauthlib.oauth2 import AccessDeniedError
+from oauthlib import oauth2
 
 from pydrive2._credentials import CredentialStore
 from pydrive2.auth import (
@@ -1815,10 +1815,16 @@ def test_local_service_key_is_relative_to_test_directory(
     )
 
 
-def test_settings_file_passed_by_path_is_used(tmp_path):
+def test_settings_file_is_streamed_from_the_given_path(tmp_path, mocker):
+    import yaml
+
+    load = mocker.spy(yaml, "load")
     path = tmp_path / "custom.yaml"
     path.write_text("save_credentials: false\nget_refresh_token: true\n")
     assert GoogleAuth(path).settings["get_refresh_token"] is True
+    (stream,) = load.call_args.args
+    assert stream.name == str(path)
+    assert stream.closed
 
 
 def test_explicit_settings_file_that_does_not_exist_raises_with_its_path(
@@ -1893,6 +1899,7 @@ def test_settings_file_error_does_not_quote_the_file(tmp_path, line):
     path.write_text(f"client_config:\n  {line}\n")
     with pytest.raises(SettingsError, match="invalid YAML") as error:
         GoogleAuth(path)
+    assert error.value.__context__ is None
     assert str(path) in str(error.value)
     shown = "".join(traceback.format_exception(error.value))
     assert "secret-value" not in shown
@@ -2087,7 +2094,9 @@ def test_access_denied_raises_authentication_rejected_and_fs_safe_reason(
     auth = GoogleAuth(settings=dict(CLIENT_SETTINGS))
     mocker.patch(
         "google_auth_oauthlib.flow.InstalledAppFlow.run_local_server",
-        side_effect=AccessDeniedError(description="sensitive-oauth-detail"),
+        side_effect=oauth2.AccessDeniedError(
+            description="sensitive-oauth-detail"
+        ),
     )
     with pytest.raises(AuthenticationRejected) as direct:
         auth.LocalWebserverAuth(launch_browser=False)
