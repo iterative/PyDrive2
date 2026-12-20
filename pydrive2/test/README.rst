@@ -16,12 +16,12 @@ The ``drive`` tests make real Google Drive requests, including creating,
 sharing, and deleting test files. Use a dedicated test account with the
 Drive API enabled and write access and storage in its ``root``.
 
-The My Drive tests use one folder per session in ``root`` named
-``pydrive2-test-`` followed by random hex digits.
-The session permanently deletes the folder when it ends. A cancelled
-session leaves its folder behind, so every session first permanently
-deletes the folders in ``root`` whose names start with ``pydrive2-test-``
-and that are more than a day old. Keep nothing of your own in such folders.
+Each session creates a folder in My Drive's ``root`` named
+``pydrive2-test-`` followed by 32 random hex digits. The session permanently
+deletes the folder and its contents when it ends. To clean up cancelled runs,
+each session first deletes folders in ``root`` older than a day that match
+this name and have the ``pydrive2TestRun=true`` property. Keep nothing of
+your own in these folders.
 
 For the noninteractive suite, set ``GDRIVE_USER_CREDENTIALS_DATA`` to the
 **contents of a service-account JSON key**. Some tests read this variable
@@ -102,9 +102,11 @@ Manual OAuth tests
 
 Tests marked ``manual`` require interaction. For local browser sign-in, use
 a desktop OAuth client. Place its downloaded configuration in
-``pydrive2/test/client_secrets.json`` locally and configure the corresponding
-test settings under ``pydrive2/test/settings/local/`` when using inline client
-settings. Run the desired test by node ID, for example:
+``pydrive2/test/client_secrets.json`` locally (gitignored) and override
+inline client settings templates such as ``test_oauth_test_02.yaml`` under
+``pydrive2/test/settings/local/`` (also gitignored). For
+``test_fs.py::test_fs_oauth``, set ``GDRIVE_TEST_CLIENT_ID`` and
+``GDRIVE_TEST_CLIENT_SECRET``. Run the desired test by node ID, for example:
 
 .. code-block:: sh
 
@@ -115,5 +117,4 @@ It expires the saved access token, reloads the login with browser sign-in
 disabled and reads the Drive account resource. It verifies that the refreshed
 login was saved, then removes its temporary credential directory.
 
-Keep local credentials and changes to the example client configuration out
-of commits.
+Keep local credentials and client secrets out of commits.

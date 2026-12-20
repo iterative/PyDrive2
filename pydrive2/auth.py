@@ -3,7 +3,6 @@ import errno
 import json
 import os
 import threading
-import webbrowser
 from contextlib import suppress
 from functools import partial, wraps
 from inspect import signature
@@ -20,9 +19,7 @@ from google.auth.transport.requests import Request as SessionRequest
 from google.oauth2 import credentials as user_credentials
 from google.oauth2 import service_account
 from google_auth_httplib2 import AuthorizedHttp, Request
-from google_auth_oauthlib.flow import InstalledAppFlow, WSGITimeoutError
 from googleapiclient.discovery import build
-from oauthlib.oauth2 import AccessDeniedError, OAuth2Error
 from requests.adapters import HTTPAdapter
 
 from ._credentials import (
@@ -372,6 +369,12 @@ class GoogleAuth(ApiAttributeMixin):
             raise AuthenticationError(
                 "Non interactive mode (GDRIVE_NON_INTERACTIVE env) is enabled"
             )
+
+        import webbrowser
+
+        from google_auth_oauthlib.flow import WSGITimeoutError
+        from oauthlib.oauth2 import AccessDeniedError, OAuth2Error
+
         if self.flow is None:
             self.GetFlow()
         if port_numbers is None:
@@ -778,6 +781,8 @@ class GoogleAuth(ApiAttributeMixin):
 
         :raises: InvalidConfigError
         """
+        from google_auth_oauthlib.flow import InstalledAppFlow
+
         if not self._oauth_client_loaded():
             self._reject_service_settings()
             self.LoadClientConfig()
@@ -865,6 +870,8 @@ class GoogleAuth(ApiAttributeMixin):
         :type code: str.
         :raises: AuthenticationError
         """
+        from oauthlib.oauth2 import OAuth2Error
+
         if self.settings.get("save_credentials"):
             self._require_cache_from_creation(saving=True)
         if self.flow is None:

@@ -1,6 +1,5 @@
 import io
 import json
-import uuid
 from itertools import count
 from urllib.parse import parse_qs, urlsplit
 
@@ -13,11 +12,10 @@ from requests.structures import CaseInsensitiveDict
 
 from pydrive2.auth import GoogleAuth
 from pydrive2.drive import GoogleDrive
-from pydrive2.files import FOLDER_MIME_TYPE
 from pydrive2.test.test_util import (
-    RUN_FOLDER_PREFIX,
     auth_test_settings,
     delete_run_folder,
+    new_run_folder_metadata,
     pydrive_retry,
     remove_old_run_folders,
 )
@@ -101,12 +99,7 @@ def run_folder(tmp_path_factory):
     """A folder in root that holds everything this session's tests create."""
     drive = GoogleDrive(_service_auth(tmp_path_factory))
     remove_old_run_folders(drive)
-    folder = drive.CreateFile(
-        {
-            "name": RUN_FOLDER_PREFIX + uuid.uuid4().hex,
-            "mimeType": FOLDER_MIME_TYPE,
-        }
-    )
+    folder = drive.CreateFile(new_run_folder_metadata())
     pydrive_retry(folder.Upload)
     yield folder
     # Drive deletes what the folder holds in the background.
