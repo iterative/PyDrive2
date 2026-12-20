@@ -656,6 +656,10 @@ def read_string(file, tmp_path, **kwargs):
     return file.GetContentString(**kwargs).encode()
 
 
+def read_fetch(file, tmp_path, **kwargs):
+    file.FetchContent(**kwargs)
+
+
 @pytest.mark.parametrize("read", [read_stream, read_disk])
 @pytest.mark.parametrize("acknowledge_abuse", [False, True])
 def test_download_passes_acknowledge_abuse(
@@ -1228,7 +1232,10 @@ def test_refused_export_uses_the_source_type_from_drive(
         assert "GetContentString" not in str(error.value)
 
 
-@pytest.mark.parametrize("reason", ["cannotExportFile", "fileNotExportable"])
+@pytest.mark.parametrize(
+    "reason",
+    ["cannotExportFile", "exportSizeLimitExceeded", "fileNotExportable"],
+)
 @pytest.mark.parametrize("known", [True, False])
 def test_refused_workspace_export_preserves_reason(mock_drive, reason, known):
     mime = {"mimeType": "application/vnd.google-apps.document"}
@@ -1246,8 +1253,71 @@ def test_refused_workspace_export_preserves_reason(mock_drive, reason, known):
     file = drive.CreateFile({"id": "doc", **(mime if known else {})})
     with pytest.raises(FileNotDownloadableError) as exc:
         file.GetContentIOBuffer()
+    assert isinstance(exc.value.__cause__, ApiRequestError)
     assert exc.value.__cause__.GetField("reason") == reason
+    assert str(exc.value) == str(exc.value.__cause__)
     assert len(requests) == len(replies)
+
+
+@pytest.mark.parametrize(
+    ("read", "known", "uploaded"),
+    [
+        pytest.param(read_disk, True, False, id="file"),
+        pytest.param(read_stream, True, False, id="buffer"),
+        pytest.param(read_string, True, False, id="string"),
+        pytest.param(read_fetch, True, False, id="fetch"),
+        pytest.param(read_disk, False, False, id="id-only-file"),
+        pytest.param(read_stream, False, False, id="id-only-buffer"),
+        pytest.param(read_string, False, False, id="id-only-string"),
+        pytest.param(read_fetch, False, False, id="id-only-fetch"),
+        pytest.param(read_string, False, True, id="uploaded-string"),
+        pytest.param(read_fetch, False, True, id="uploaded-fetch"),
+    ],
+)
+def test_export_size_limit_exceeded_raises_file_not_downloadable(
+    mock_drive, tmp_path, read, known, uploaded
+):
+    mime = {"mimeType": "application/vnd.google-apps.spreadsheet"}
+    refusal = error_response(403, "exportSizeLimitExceeded")
+    prefetches = (
+        not known and not uploaded and read in (read_string, read_fetch)
+    )
+    if known:
+        replies = [refusal]
+        expected = [("/drive/v3/files/doc/export", ["media"], None)]
+    elif prefetches:
+        replies = [response({"id": "doc", **mime}), refusal]
+        expected = [
+            ("/drive/v3/files/doc", ["json"], [DEFAULT_FILE_FIELDS]),
+            ("/drive/v3/files/doc/export", ["media"], None),
+        ]
+    else:
+        replies = [
+            error_response(403, "fileNotDownloadable"),
+            refusal,
+            response(mime),
+        ]
+        expected = [
+            ("/drive/v3/files/doc", ["media"], None),
+            ("/drive/v3/files/doc/export", ["media"], None),
+            ("/drive/v3/files/doc", ["json"], ["mimeType"]),
+        ]
+    drive, requests = mock_drive(*replies)
+    file = GoogleDriveFile(
+        drive.auth, {"id": "doc", **(mime if known else {})}, uploaded=uploaded
+    )
+    with pytest.raises(FileNotDownloadableError) as exc:
+        read(file, tmp_path)
+    assert isinstance(exc.value.__cause__, ApiRequestError)
+    assert exc.value.__cause__.GetField("reason") == "exportSizeLimitExceeded"
+    assert str(exc.value) == str(exc.value.__cause__)
+    assert not (tmp_path / "document").exists()
+    assert file.content is None
+    assert file.uploaded is (uploaded or prefetches)
+    assert [
+        (urlsplit(r[0]).path, query(r).get("alt"), query(r).get("fields"))
+        for r in requests
+    ] == expected
 
 
 @pytest.mark.parametrize("kind", ["folder", "shortcut"])
