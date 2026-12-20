@@ -225,9 +225,10 @@ class _FileMetadataPages(ApiResourceList):
 
     @LoadAuth
     def _GetList(self):
-        params = dict(
-            self, supportsAllDrives=True, includeItemsFromAllDrives=True
-        )
+        params = dict(self)
+        for key in ("supportsAllDrives", "includeItemsFromAllDrives"):
+            if params.get(key) is None:
+                params[key] = True
         fields = params.get("fields") or f"files({DEFAULT_FILE_FIELDS})"
         # Keep the cursor even when the caller selects only file fields.
         params["fields"] = _ensure_field(fields, "nextPageToken")
@@ -238,7 +239,7 @@ class _FileMetadataPages(ApiResourceList):
                 .execute(http=self.http)
             )
         except errors.HttpError as error:
-            raise ApiRequestError(error)
+            raise ApiRequestError(error) from error
 
         return self.metadata.get("files", [])
 
