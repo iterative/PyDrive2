@@ -1138,7 +1138,9 @@ class GoogleDriveFile(ApiResource):
     @LoadAuth
     def GetRevisions(self):
         """Return all revisions visible to the authenticated user."""
-        return self._ListChildren(self.auth.service.revisions(), "revisions")
+        return self._ListChildren(
+            self.auth.service.revisions(), "revisions", pageSize=1000
+        )
 
     def _ListChildren(self, resource, key, **params):
         params.update(fileId=self._FileId(), fields=f"nextPageToken,{key}(*)")

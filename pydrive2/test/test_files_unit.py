@@ -616,6 +616,8 @@ def test_revisions_pagination(mock_drive):
     ]
     first, second = requests
     assert urlsplit(first[0]).path.endswith("/files/file/revisions")
+    assert query(first)["pageSize"] == ["1000"]
+    assert query(second)["pageSize"] == ["1000"]
     assert query(second)["pageToken"] == ["more"]
 
 

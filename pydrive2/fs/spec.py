@@ -1982,11 +1982,10 @@ class GDriveFileSystem(AbstractFileSystem):
         ) is getattr(GDriveFileSystem, name)
 
     def glob(self, path, maxdepth=None, **kwargs):
-        active = _TRANSFER_LISTING.get()
         if (
-            active is not None
-            and active[0] is self
-            and not kwargs.get("detail")
+            not kwargs.get("detail")
+            and isinstance(path, str)
+            and has_magic(self._strip_protocol(path))
             and self._uses_default("find")
         ):
             # fsspec's path-only glob asks find(detail=True) to identify dirs.
