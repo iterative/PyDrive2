@@ -1,9 +1,5 @@
 import copy
-
-import yaml
-from yaml import YAMLError, load
-
-SafeLoader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+from os import PathLike
 
 SETTINGS_FILE = "settings.yaml"
 SETTINGS_STRUCT = {
@@ -11,38 +7,31 @@ SETTINGS_STRUCT = {
         "type": str,
         "required": True,
         "default": "file",
-        "allowed": ("file", "settings", "service"),
-        "dependency": [
-            {"value": "file", "attribute": ["client_config_file"]},
-            {"value": "settings", "attribute": ["client_config"]},
-            {"value": "service", "attribute": ["service_config"]},
-        ],
+        "requires": {
+            "file": ("client_config_file",),
+            "settings": ("client_config",),
+            "service": ("service_config",),
+        },
     },
     "save_credentials": {
         "type": bool,
         "required": True,
         "default": False,
-        "dependency": [
-            {"value": True, "attribute": ["save_credentials_backend"]}
-        ],
+        "requires": {True: ("save_credentials_backend",), False: ()},
     },
     "get_refresh_token": {"type": bool, "required": False},
     "client_config_file": {
-        "type": str,
+        "type": str | PathLike,
         "required": False,
         "default": "client_secrets.json",
     },
     "save_credentials_backend": {
         "type": str,
         "required": False,
-        "allowed": ("file", "dictionary"),
-        "dependency": [
-            {"value": "file", "attribute": ["save_credentials_file"]},
-            {
-                "value": "dictionary",
-                "attribute": ["save_credentials_dict", "save_credentials_key"],
-            },
-        ],
+        "requires": {
+            "file": ("save_credentials_file",),
+            "dictionary": ("save_credentials_dict", "save_credentials_key"),
+        },
     },
     "client_config": {
         "type": dict,
@@ -77,8 +66,14 @@ SETTINGS_STRUCT = {
                 "default": None,
             },
             "client_service_email": {"type": str, "required": False},
-            "client_pkcs12_file_path": {"type": str, "required": False},
-            "client_json_file_path": {"type": str, "required": False},
+            "client_pkcs12_file_path": {
+                "type": str | PathLike,
+                "required": False,
+            },
+            "client_json_file_path": {
+                "type": str | PathLike,
+                "required": False,
+            },
             "client_json_dict": {
                 "type": dict,
                 "required": False,
@@ -94,7 +89,7 @@ SETTINGS_STRUCT = {
         "default": ["https://www.googleapis.com/auth/drive"],
     },
     "save_credentials_file": {
-        "type": str,
+        "type": str | PathLike,
         "required": False,
         "non_empty": True,
     },
@@ -118,19 +113,28 @@ def LoadSettingsFile(filename=SETTINGS_FILE):
     :type filename: str.
     :raises: SettingsError
     """
+    problem = None
     try:
         with open(filename, "rb") as stream:
-            data = load(stream, Loader=SafeLoader)
+            import yaml
+
+            loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+            try:
+                data = yaml.load(stream, Loader=loader)
+            except (yaml.YAMLError, ValueError) as exc:
+                # The parser's own message can quote the file, which may hold secrets.
+                problem = type(exc).__name__
+                mark = getattr(exc, "problem_mark", None)
+                if mark is not None:
+                    problem += (
+                        f" at line {mark.line + 1}, column {mark.column + 1}"
+                    )
     except OSError as exc:
         raise SettingsError(
             f"Cannot read settings file {filename}: {exc.strerror or exc}"
         ) from exc
-    except (YAMLError, ValueError) as exc:
-        # The parser's own message can quote the file, which may hold secrets.
-        problem = type(exc).__name__
-        mark = getattr(exc, "problem_mark", None)
-        if mark is not None:
-            problem += f" at line {mark.line + 1}, column {mark.column + 1}"
+    if problem is not None:
+        # Raising here keeps the parser exception out of the error chain.
         raise SettingsError(
             f"Cannot read settings file {filename}: invalid YAML ({problem})"
         ) from None
@@ -142,7 +146,7 @@ def LoadSettingsFile(filename=SETTINGS_FILE):
 
 
 def ValidateSettings(data):
-    """Validates if current settings is valid.
+    """Validate settings in place and fill defaults for the selected backends.
 
     :param data: dictionary containing all settings.
     :type data: dict.
@@ -153,8 +157,8 @@ def ValidateSettings(data):
     _ValidateSettingsStruct(data, SETTINGS_STRUCT)
 
 
-def _ValidateSettingsStruct(data, struct):
-    """Check supplied settings and require dependencies of the chosen backend."""
+def _ValidateSettingsStruct(data, struct, *, active=True):
+    """Check supplied values in all sections, requiring keys only in active ones."""
     validated = set()
 
     def validate(key, *, required):
@@ -174,22 +178,21 @@ def _ValidateSettingsStruct(data, struct):
             )
 
         validated.add(key)
-        if "allowed" in rule and value not in rule["allowed"]:
-            raise InvalidConfigError(f"Unknown {key}: {value!r}")
         if rule.get("non_empty") and not value:
             raise InvalidConfigError(f"Setting {key} cannot be empty")
         if rule["type"] is dict:
-            _ValidateSettingsStruct(value, rule["struct"])
+            _ValidateSettingsStruct(value, rule["struct"], active=required)
         elif rule["type"] is list and not all(
             isinstance(item, rule["struct"]) for item in value
         ):
             raise InvalidConfigError(
                 f"Setting {key} should be list of {rule['struct']}"
             )
-        for dependency in rule.get("dependency", ()):
-            if value == dependency["value"]:
-                for child in dependency["attribute"]:
-                    validate(child, required=True)
+        if "requires" in rule:
+            if value not in rule["requires"]:
+                raise InvalidConfigError(f"Unknown {key}: {value!r}")
+            for child in rule["requires"][value]:
+                validate(child, required=True)
 
     for key, rule in struct.items():
-        validate(key, required=rule["required"])
+        validate(key, required=active and rule["required"])
