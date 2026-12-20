@@ -15,7 +15,7 @@ from pydrive2.fs.spec import FOLDER_MIME_TYPE, GDriveAuthError
 from pydrive2.test.http_mock import error_response, query, response
 
 
-def test_fsspec_discovers_backend_without_eager_import():
+def test_fsspec_discovers_backend_without_eager_import(tmp_path):
     subprocess.run(
         [
             sys.executable,
@@ -26,9 +26,16 @@ def test_fsspec_discovers_backend_without_eager_import():
                 "assert 'googleapiclient.discovery' not in sys.modules\n"
                 "cls = fsspec.get_filesystem_class('gdrive')\n"
                 "from pydrive2.fs import GDriveFileSystem\n"
-                "assert cls is GDriveFileSystem"
+                "assert cls is GDriveFileSystem\n"
+                "from pydrive2.auth import GoogleAuth\n"
+                "GoogleAuth()\n"
+                "assert 'google_auth_oauthlib' not in sys.modules\n"
+                "assert 'oauthlib' not in sys.modules\n"
+                "assert 'webbrowser' not in sys.modules\n"
+                "assert 'yaml' not in sys.modules"
             ),
         ],
+        cwd=tmp_path,
         check=True,
     )
 
