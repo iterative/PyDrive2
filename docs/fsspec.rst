@@ -435,9 +435,13 @@ Using filesystem
 
 ``mkdir(path, create_parents=False)`` requires an existing parent.
 ``makedirs(path, exist_ok=True)`` creates missing parents and accepts an
-existing directory. The filesystem caches directory IDs to speed up
-repeated lookups. After an external move or deletion, use
-``fs.invalidate_cache(path)`` for the affected path or
+existing directory. Both reuse cached metadata for the mounted folder
+when creating subfolders. Calling ``fs.makedirs("FOLDER_ID", exist_ok=True)``
+on the mount itself checks it directly with Drive.
+
+If another client moves, trashes, or deletes a folder, call
+``fs.invalidate_cache(path)`` before writing there again. Use
+``fs.invalidate_cache("FOLDER_ID")`` for the mount itself or
 ``fs.invalidate_cache()`` to clear the whole cache.
 
 When listing a single Drive folder, ``ls()`` returns entries in page order.
