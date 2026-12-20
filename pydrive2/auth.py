@@ -3,7 +3,6 @@ import errno
 import json
 import os
 import threading
-import webbrowser
 from contextlib import suppress
 from contextvars import ContextVar
 from functools import partial, wraps
@@ -21,15 +20,15 @@ from google.auth.transport.requests import Request as SessionRequest
 from google.oauth2 import credentials as user_credentials
 from google.oauth2 import service_account
 from google_auth_httplib2 import AuthorizedHttp, Request
-from google_auth_oauthlib.flow import InstalledAppFlow, WSGITimeoutError
 from googleapiclient.discovery import build
-from oauthlib.oauth2 import AccessDeniedError, OAuth2Error
 from requests.adapters import HTTPAdapter
 
 from ._credentials import (
     CredentialStore,
     InvalidCredentialsError,
     StoredUserCredentials,
+    _credential_error_reason,
+    _CredentialFormatError,
 )
 from .apiattr import ApiAttribute, ApiAttributeMixin
 from .settings import (
@@ -78,20 +77,37 @@ class RefreshError(AuthError):
     """Access token refresh error."""
 
 
-def _refresh_failure(exc):
-    """Describe a google-auth refresh error by its OAuth error alone.
+# Only report known OAuth codes. Other response fields can contain tokens.
+_REFRESH_ERRORS = {
+    "access_denied",
+    "invalid_client",
+    "invalid_grant",
+    "invalid_request",
+    "invalid_scope",
+    "server_error",
+    "temporarily_unavailable",
+    "unauthorized_client",
+    "unsupported_grant_type",
+}
 
-    google-auth's own message can hold the whole token response.
-    """
+
+def _refresh_failure(exc):
     response = exc.args[1] if len(exc.args) > 1 else None
-    fields = response if isinstance(response, dict) else {}
-    code = fields.get("error")
-    description = fields.get("error_description")
-    if not isinstance(code, str):
-        return "Access token refresh failed."
-    if not isinstance(description, str):
+    code = response.get("error") if isinstance(response, dict) else None
+    if isinstance(code, str) and code in _REFRESH_ERRORS:
         return f"Access token refresh failed: ({code})"
-    return f"Access token refresh failed: ({code}) {description}"
+    return "Access token refresh failed."
+
+
+def _call_refresh(call, /, *args, **kwargs):
+    """Translate explicit and automatic refresh failures the same way."""
+    try:
+        return call(*args, **kwargs)
+    except GoogleRefreshError as exc:
+        message = _refresh_failure(exc)
+        cause = GoogleRefreshError(message, retryable=bool(exc.retryable))
+    # Raising inside the handler would retain the response via __context__.
+    raise RefreshError(message) from cause
 
 
 class _RequestCredentials:
@@ -148,9 +164,7 @@ class _RefreshTransport:
         current = _RequestCredentials(self._credentials, self._refresh_lock)
         token = self._active.set(current)
         try:
-            return send(*args, **kwargs)
-        except GoogleRefreshError as exc:
-            raise RefreshError(_refresh_failure(exc)) from exc
+            return _call_refresh(send, *args, **kwargs)
         finally:
             self._active.reset(token)
 
@@ -175,12 +189,12 @@ class _DownloadSession(_RefreshTransport, AuthorizedSession):
         if bundle is not None:
             self.verify = bundle
 
-    def request(self, *args, **kwargs):
-        return self._request_with_refresh(super().request, *args, **kwargs)
-
     def close(self):
         self._refresh_session.close()
         super().close()
+
+    def request(self, *args, **kwargs):
+        return self._request_with_refresh(super().request, *args, **kwargs)
 
 
 class _AuthorizedHttp(_RefreshTransport, AuthorizedHttp):
@@ -221,17 +235,12 @@ def LoadAuth(decoratee):
             with _auth_creation_lock:
                 if self.auth is None:
                     self.auth = GoogleAuth()
-        # Re-create access token if it expired.
-        if self.auth.access_token_expired:
+        # Re-create access token if it expired and initialise service if needed.
+        if self.auth.access_token_expired or self.auth.service is None:
             # A second thread waits here until the first has signed in.
             with self.auth._refresh_lock:
                 _sign_in_if_expired(self.auth)
-
-        # Initialise service if not built yet.
-        if self.auth.service is None:
-            with self.auth._refresh_lock:
-                if self.auth.service is None:
-                    self.auth.Authorize()
+                self.auth._authorize_if_needed()
 
         # Ensure that a thread-safe HTTP object is provided.
         transport = None
@@ -357,7 +366,8 @@ class GoogleAuth(ApiAttributeMixin):
 
         :returns: bool -- True if access token doesn't exist or is expired.
         """
-        return self.credentials is None or not self.credentials.valid
+        credentials = self.credentials
+        return credentials is None or not credentials.valid
 
     def _use_flow_credentials(self, credentials):
         if self.settings.get("save_credentials"):
@@ -395,25 +405,42 @@ class GoogleAuth(ApiAttributeMixin):
         :type bind_addr: str.
         :raises: AuthenticationRejected, AuthenticationError
         """
-        if self.settings.get("save_credentials"):
-            self._require_cache_from_creation(saving=True)
-            if self.credentials is None:
-                self._load_credentials(self._login_store)
-        if not self.access_token_expired:
-            return
-        if self.credentials is not None and (
-            not isinstance(self.credentials, user_credentials.Credentials)
-            or self.credentials.refresh_token
-            or self.credentials.refresh_handler
-        ):
-            self._refresh_if_expired()
-            return
+        with self._refresh_lock:
+            if self.settings.get("save_credentials"):
+                self._require_cache_from_creation(saving=True)
+                if self.credentials is None:
+                    self._load_credentials(self._login_store)
+            if not self.access_token_expired:
+                self._authorize_if_needed()
+                return
+            can_refresh = self.credentials is not None and (
+                not isinstance(self.credentials, user_credentials.Credentials)
+                or self.credentials.refresh_token
+                or self.credentials.refresh_handler
+            )
+            if not can_refresh:
+                self._run_local_server(
+                    host_name, port_numbers, launch_browser, bind_addr
+                )
+                return
+        self._refresh_if_expired()
+        self._authorize_if_needed()
+
+    def _run_local_server(
+        self, host_name, port_numbers, launch_browser, bind_addr
+    ):
         if self.flow is None and not self._oauth_client_loaded():
             self._reject_service_settings()
         if os.getenv("GDRIVE_NON_INTERACTIVE"):
             raise AuthenticationError(
                 "Non interactive mode (GDRIVE_NON_INTERACTIVE env) is enabled"
             )
+
+        import webbrowser
+
+        from google_auth_oauthlib.flow import WSGITimeoutError
+        from oauthlib.oauth2 import AccessDeniedError, OAuth2Error
+
         if self.flow is None:
             self.GetFlow()
         if port_numbers is None:
@@ -437,21 +464,23 @@ class GoogleAuth(ApiAttributeMixin):
                     raise
                 continue
             except WSGITimeoutError:
-                raise AuthenticationError(
+                oauth_error: AuthError = AuthenticationError(
                     f"No sign-in response reached {self.flow.redirect_uri}. "
                     "Check that the browser can open that address."
-                ) from None
-            except AccessDeniedError as exc:
-                raise AuthenticationRejected(
+                )
+            except AccessDeniedError:
+                oauth_error = AuthenticationRejected(
                     "User rejected authentication"
-                ) from exc
-            except (OAuth2Error, Warning) as exc:
-                raise AuthenticationError(
+                )
+            except (OAuth2Error, Warning):
+                oauth_error = AuthenticationError(
                     "OAuth2 authorization failed"
-                ) from exc
-            self._use_flow_credentials(credentials)
-            self.Authorize()
-            return
+                )
+            else:
+                self._use_flow_credentials(credentials)
+                self.Authorize()
+                return
+            raise oauth_error from None
         raise AuthenticationError(
             "Could not bind to any configured OAuth callback port"
         )
@@ -462,58 +491,62 @@ class GoogleAuth(ApiAttributeMixin):
 
     def ServiceAuth(self):
         """Authenticate with a service account, optionally acting for a user."""
-        self.auth_method = "service"
-        if not isinstance(self.credentials, service_account.Credentials):
-            self.LoadServiceConfigSettings()
-            config = self.client_config
-            options = {
-                "scopes": self.settings["oauth_scope"],
-                "subject": config.get("client_user_email"),
-            }
-            if "client_pkcs12_file_path" in config:
-                with open(config["client_pkcs12_file_path"], "rb") as stream:
-                    key, _, _ = pkcs12.load_key_and_certificates(
-                        stream.read(), b"notasecret"
-                    )
-                if key is None:
-                    raise InvalidCredentialsError(
-                        "No private key in PKCS12 file"
-                    )
-                self.credentials = service_account.Credentials(
-                    RSASigner(key),
-                    config["client_service_email"],
-                    "https://oauth2.googleapis.com/token",
-                    **options,
-                )
-            else:
-                try:
-                    if "client_json_dict" in config:
-                        source = "in client_json_dict"
-                        info = config["client_json_dict"]
-                    elif "client_json" in config:
-                        source = "in client_json"
-                        info = json.loads(config["client_json"])
-                    else:
-                        path = config["client_json_file_path"]
-                        source = f"file {path}"
-                        with open(path, encoding="utf-8") as stream:
-                            info = json.load(stream)
-                    info = {
-                        "token_uri": "https://oauth2.googleapis.com/token",
-                        **info,
-                    }
-                    self.credentials = (
-                        service_account.Credentials.from_service_account_info(
-                            info, **options
+        with self._refresh_lock:
+            if not isinstance(self.credentials, service_account.Credentials):
+                self.LoadServiceConfigSettings()
+                config = self.client_config
+                options = {
+                    "scopes": self.settings["oauth_scope"],
+                    "subject": config.get("client_user_email"),
+                }
+                if "client_pkcs12_file_path" in config:
+                    with open(
+                        config["client_pkcs12_file_path"], "rb"
+                    ) as stream:
+                        key, _, _ = pkcs12.load_key_and_certificates(
+                            stream.read(), b"notasecret"
                         )
+                    if key is None:
+                        raise InvalidCredentialsError(
+                            "No private key in PKCS12 file"
+                        )
+                    self.credentials = service_account.Credentials(
+                        RSASigner(key),
+                        config["client_service_email"],
+                        "https://oauth2.googleapis.com/token",
+                        **options,
                     )
-                except (TypeError, ValueError) as exc:
-                    raise InvalidConfigError(
-                        f"Invalid service account key {source}: {exc}"
-                    ) from exc
-        self._refresh_if_expired()
-        if self.service is None:
-            self.Authorize()
+                else:
+                    self.credentials = self._service_account_from_json(
+                        config, **options
+                    )
+            self.auth_method = "service"
+            self._refresh_if_expired()
+            self._authorize_if_needed()
+
+    @staticmethod
+    def _service_account_from_json(config, **options):
+        try:
+            if "client_json_dict" in config:
+                source = "in client_json_dict"
+                info = config["client_json_dict"]
+            elif "client_json" in config:
+                source = "in client_json"
+                info = json.loads(config["client_json"])
+            else:
+                path = config["client_json_file_path"]
+                source = f"file {path}"
+                with open(path, encoding="utf-8") as stream:
+                    info = json.load(stream)
+            info = {"token_uri": "https://oauth2.googleapis.com/token", **info}
+            return service_account.Credentials.from_service_account_info(
+                info, **options
+            )
+        except (TypeError, ValueError) as exc:
+            reason = _credential_error_reason(exc)
+        raise InvalidConfigError(
+            f"Invalid service account key {source}: {reason}"
+        ) from None
 
     def _cache_destination(self):
         """The cache setting as it is written, and the place it names."""
@@ -549,8 +582,7 @@ class GoogleAuth(ApiAttributeMixin):
                 raise InvalidConfigError(
                     "Please specify credentials file to read"
                 )
-            # The file is fixed now: a later chdir() does not move the cache.
-            return CredentialStore(Path(os.path.abspath(filename)))
+            return CredentialStore(Path(filename))
         if backend == "dictionary":
             dictionary = self.settings.get("save_credentials_dict")
             key = self.settings.get("save_credentials_key")
@@ -708,13 +740,19 @@ class GoogleAuth(ApiAttributeMixin):
                 {"web"},
                 {"installed"},
             ):
-                raise ValueError("expected one 'web' or 'installed' client")
+                raise _CredentialFormatError(
+                    "expected one 'web' or 'installed' client"
+                )
             (info,) = config.values()
             if not isinstance(info, dict):
-                raise TypeError("expected one 'web' or 'installed' client")
+                raise _CredentialFormatError(
+                    "expected one 'web' or 'installed' client"
+                )
             redirect_uris = info["redirect_uris"]
             if not isinstance(redirect_uris, list) or not redirect_uris:
-                raise ValueError("'redirect_uris' must be a non-empty list")
+                raise _CredentialFormatError(
+                    "'redirect_uris' must be a non-empty list"
+                )
             return {
                 "client_id": info["client_id"],
                 "client_secret": info["client_secret"],
@@ -722,16 +760,18 @@ class GoogleAuth(ApiAttributeMixin):
                 "token_uri": info["token_uri"],
                 "redirect_uri": redirect_uris[0],
             }
-        except (OSError, KeyError, IndexError, TypeError, ValueError) as exc:
-            if isinstance(exc, OSError):
-                reason = exc.strerror or str(exc)
-            elif isinstance(exc, KeyError):
-                reason = f"missing {exc}"
-            else:
-                reason = str(exc)
+        except OSError as exc:
+            reason = exc.strerror or str(exc)
             raise InvalidConfigError(
                 f"Invalid client secrets file {client_config_file}: {reason}"
             ) from exc
+        except KeyError as exc:
+            reason = f"missing {exc}"
+        except (TypeError, ValueError) as exc:
+            reason = _credential_error_reason(exc)
+        raise InvalidConfigError(
+            f"Invalid client secrets file {client_config_file}: {reason}"
+        ) from None
 
     def LoadServiceConfigSettings(self):
         """Loads client configuration from settings.
@@ -808,6 +848,8 @@ class GoogleAuth(ApiAttributeMixin):
 
         :raises: InvalidConfigError
         """
+        from google_auth_oauthlib.flow import InstalledAppFlow
+
         if not self._oauth_client_loaded():
             self._reject_service_settings()
             self.LoadClientConfig()
@@ -830,6 +872,11 @@ class GoogleAuth(ApiAttributeMixin):
         with self._refresh_lock:
             if self.access_token_expired:
                 self.Refresh()
+
+    def _authorize_if_needed(self):
+        with self._refresh_lock:
+            if self.service is None:
+                self.Authorize()
 
     def Refresh(self):
         """Refreshes the access_token.
@@ -860,10 +907,7 @@ class GoogleAuth(ApiAttributeMixin):
                 if isinstance(self.http, AuthorizedHttp)
                 else self.http
             )
-            try:
-                self.credentials.refresh(Request(http))
-            except GoogleRefreshError as exc:
-                raise RefreshError(_refresh_failure(exc)) from exc
+            _call_refresh(self.credentials.refresh, Request(http))
             if (
                 user
                 and self.settings.get("save_credentials")
@@ -898,6 +942,8 @@ class GoogleAuth(ApiAttributeMixin):
         :type code: str.
         :raises: AuthenticationError
         """
+        from oauthlib.oauth2 import OAuth2Error
+
         if self.settings.get("save_credentials"):
             self._require_cache_from_creation(saving=True)
         if self.flow is None:
@@ -905,10 +951,11 @@ class GoogleAuth(ApiAttributeMixin):
         try:
             self.flow.fetch_token(code=code)
             self._use_flow_credentials(self.flow.credentials)
-        except (OAuth2Error, Warning) as exc:
-            raise AuthenticationError(
-                f"OAuth2 code exchange failed: {exc}"
-            ) from exc
+            return
+        except (OAuth2Error, Warning):
+            # A scope-change warning can carry the entire token response.
+            pass
+        raise AuthenticationError("OAuth2 code exchange failed") from None
 
     def _build_http(self):
         bundle = _ca_bundle()
