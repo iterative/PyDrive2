@@ -4,6 +4,7 @@ import json
 import os
 import threading
 from contextlib import suppress
+from contextvars import ContextVar
 from functools import partial, wraps
 from inspect import signature
 from pathlib import Path
@@ -109,17 +110,77 @@ def _call_refresh(call, /, *args, **kwargs):
     raise RefreshError(message) from cause
 
 
-class _DownloadSession(AuthorizedSession):
-    """Translate refresh failures on the streaming transport."""
+class _RequestCredentials:
+    """Coordinate the two google-auth callbacks for one request attempt."""
 
-    def __init__(self, credentials, timeout, bundle):
+    def __init__(self, credentials, lock):
+        self._credentials = credentials
+        self._lock = lock
+
+    def before_request(self, request, method, url, headers):
+        # google-auth can refresh an expired token here, before sending.
+        with self._lock:
+            self._credentials.before_request(request, method, url, headers)
+            self._sent_token = self._credentials.token
+
+    def refresh(self, request):
+        # A 401 refers to the token sent, even if a concurrent request has
+        # since replaced it. Let google-auth retry with that replacement.
+        with self._lock:
+            if (
+                self._credentials.token == self._sent_token
+                or not self._credentials.valid
+            ):
+                self._credentials.refresh(request)
+
+    # Preserve google-auth's isinstance checks for service account credentials.
+    __class__ = property(lambda self: self._credentials.__class__)
+
+    def __getattr__(self, name):
+        return getattr(self._credentials, name)
+
+
+class _RefreshTransport:
+    """Leave retries, deadlines and body rewinds to Google's transports."""
+
+    def __init__(self, *, refresh_lock, **kwargs):
+        self._refresh_lock = refresh_lock
+        self._active: ContextVar[_RequestCredentials] = ContextVar(
+            "request_credentials"
+        )
+        super().__init__(**kwargs)
+
+    @property
+    def credentials(self):
+        return self._active.get(self._credentials)
+
+    @credentials.setter
+    def credentials(self, value):
+        self._credentials = value
+
+    def _request_with_refresh(self, send, /, *args, **kwargs):
+        # Keep the original credentials visible outside this request, even
+        # when two threads share the service's HTTP object.
+        current = _RequestCredentials(self._credentials, self._refresh_lock)
+        token = self._active.set(current)
+        try:
+            return _call_refresh(send, *args, **kwargs)
+        finally:
+            self._active.reset(token)
+
+
+class _DownloadSession(_RefreshTransport, AuthorizedSession):
+    """Use the configured timeout and CA bundle for download refreshes."""
+
+    def __init__(self, credentials, timeout, bundle, refresh_lock):
         self._refresh_session = requests.Session()
         self._refresh_session.mount("https://", HTTPAdapter(max_retries=3))
         options = {"timeout": timeout}
         if bundle is not None:
             options["verify"] = bundle
         super().__init__(
-            credentials,
+            credentials=credentials,
+            refresh_lock=refresh_lock,
             auth_request=partial(
                 SessionRequest(self._refresh_session), **options
             ),
@@ -133,16 +194,14 @@ class _DownloadSession(AuthorizedSession):
         super().close()
 
     def request(self, *args, **kwargs):
-        return _call_refresh(super().request, *args, **kwargs)
+        return self._request_with_refresh(super().request, *args, **kwargs)
 
 
-class _AuthorizedHttp(AuthorizedHttp):
-    """AuthorizedHttp that raises PyDrive2's RefreshError."""
+class _AuthorizedHttp(_RefreshTransport, AuthorizedHttp):
+    """Drive metadata transport."""
 
     def request(self, *args, **kwargs):
-        # google-auth refreshes the token inside a request when it expires
-        # or when Drive answers 401.
-        return _call_refresh(super().request, *args, **kwargs)
+        return self._request_with_refresh(super().request, *args, **kwargs)
 
 
 _auth_creation_lock = threading.Lock()
@@ -922,7 +981,11 @@ class GoogleAuth(ApiAttributeMixin):
                 self.http = self._build_http()
             if isinstance(self.http, AuthorizedHttp):
                 self.http = self.http.http
-            self.http = _AuthorizedHttp(self.credentials, http=self.http)
+            self.http = _AuthorizedHttp(
+                credentials=self.credentials,
+                http=self.http,
+                refresh_lock=self._refresh_lock,
+            )
             self.service = build(
                 "drive", "v3", http=self.http, cache_discovery=False
             )
@@ -933,7 +996,11 @@ class GoogleAuth(ApiAttributeMixin):
         :return: The http object to be used in each call.
         :rtype: httplib2.Http
         """
-        return _AuthorizedHttp(self.credentials, http=self._build_http())
+        return _AuthorizedHttp(
+            credentials=self.credentials,
+            http=self._build_http(),
+            refresh_lock=self._refresh_lock,
+        )
 
     def _download_session(self):
         """This thread's requests session, which can stream a download."""
@@ -944,7 +1011,10 @@ class GoogleAuth(ApiAttributeMixin):
             and session.credentials is not self.credentials
         ):
             session = _DownloadSession(
-                self.credentials, self.http_timeout, _ca_bundle()
+                self.credentials,
+                self.http_timeout,
+                _ca_bundle(),
+                self._refresh_lock,
             )
             self.thread_local.session = session
         return session
