@@ -17,6 +17,7 @@ import tempfile
 import time
 import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -33,11 +34,11 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from fsspec.callbacks import Callback
 from fsspec.spec import AbstractFileSystem
-from google.auth.exceptions import RefreshError as GoogleRefreshError
 from google.auth.exceptions import TransportError
 from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials
 from httplib2 import Response, ServerNotFoundError
+from requests import Response as RequestsResponse
 from requests import get as request_get
 from requests.exceptions import ChunkedEncodingError, ReadTimeout
 from requests.exceptions import ConnectionError as RequestsConnectionError
@@ -1936,6 +1937,28 @@ def test_cp_file_of_a_file_onto_its_own_path_changes_nothing(
     drive, requests = mock_drive(listing(file))
     filesystem(drive).cp_file("root/file", "root/file")
     assert [r[1] for r in requests] == ["GET"]
+
+
+def test_cp_file_of_a_file_onto_another_path_to_the_same_file_changes_nothing(
+    mock_drive,
+):
+    file = {
+        "id": "A",
+        "name": "file",
+        "mimeType": "text/plain",
+        "parents": ["L", "R"],
+    }
+    drive, requests = mock_drive(
+        listing(folder("right", "R")),
+        listing(file),
+        listing(folder("left", "L")),
+        listing(file),
+        listing(file),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/right/file")
+    fs.cp_file("root/left/file", "root/right/file")
+    assert [r[1] for r in requests] == ["GET"] * 5
 
 
 @pytest.mark.parametrize("alias", ["root", "appDataFolder"])
@@ -4014,16 +4037,40 @@ def test_file_mutation_reuses_cached_parent(mock_drive, operation):
 
 
 @pytest.mark.parametrize("trash_only", [False, True])
-def test_shared_drive_delete_permission_error(mock_drive, trash_only):
+@pytest.mark.parametrize(
+    "error_detail",
+    [
+        {"reason": "insufficientFilePermissions"},
+        {"reason": "forbidden", "location": "file.permissions"},
+    ],
+    ids=["reason", "location"],
+)
+def test_shared_drive_delete_permission_error(
+    mock_drive, trash_only, error_detail
+):
+    denied = (
+        {"status": "403"},
+        json.dumps({"error": {"code": 403, "errors": [error_detail]}}),
+    )
     drive, requests = mock_drive(
         response({"driveId": "shared"}),
         listing(folder("dir", "folder-id")),
         listing(),  # The folder is empty.
-        error_response(403, "insufficientFilePermissions"),
+        denied,
     )
     fs = filesystem(drive, "shared", trash_only=trash_only)
-    with pytest.raises(PermissionError, match="Manager"):
+    with pytest.raises(PermissionError) as caught:
         fs.rm_file("shared/dir")
+    message = str(caught.value)
+    if trash_only:
+        assert "move the file into Trash" in message
+        assert "Manager or Content Manager" in message
+        assert requests[-1][1] == "PATCH"
+    else:
+        assert "permanently delete the file" in message
+        assert "Manager" in message
+        assert "Content Manager" not in message
+        assert requests[-1][1] == "DELETE"
     assert fs.exists("shared/dir")
     assert len(requests) == 4
 
@@ -6213,12 +6260,15 @@ def ca_environment(monkeypatch):
     return monkeypatch
 
 
+@contextmanager
 def pydrive2_session(drive):
-    """Answer downloads in the session PyDrive2 builds, not the fixture's."""
+    """Use the fixture responses for both downloads and token refreshes."""
     adapter = drive.auth.thread_local.session.get_adapter("https://")
     del drive.auth.thread_local.session
-    drive.auth._download_session().mount("https://", adapter)
-    return adapter
+    with drive.auth._download_session() as session:
+        session.mount("https://", adapter)
+        session._refresh_session.mount("https://", adapter)
+        yield adapter
 
 
 @pytest.mark.parametrize(
@@ -6240,8 +6290,8 @@ def test_get_file_after_setting_ca_bundles_checks_both_libraries_with_the_first(
         ca_environment.setenv(name, str(tmp_path / f"{name}.pem"))
     first = str(tmp_path / f"{names[0]}.pem")
     drive, _ = mock_drive(note_of(b"data"), DOWNLOAD)
-    adapter = pydrive2_session(drive)
-    filesystem(drive).get_file("root/note", tmp_path / "note")
+    with pydrive2_session(drive) as adapter:
+        filesystem(drive).get_file("root/note", tmp_path / "note")
     assert drive.auth.Get_Http_Object().http.ca_certs == first
     assert adapter.verified == [first]
 
@@ -6251,8 +6301,8 @@ def test_get_file_after_setting_a_ca_directory_checks_only_requests_with_it(
 ):
     ca_environment.setenv("REQUESTS_CA_BUNDLE", str(tmp_path))
     drive, _ = mock_drive(note_of(b"data"), DOWNLOAD)
-    adapter = pydrive2_session(drive)
-    filesystem(drive).get_file("root/note", tmp_path / "note")
+    with pydrive2_session(drive) as adapter:
+        filesystem(drive).get_file("root/note", tmp_path / "note")
     assert drive.auth.Get_Http_Object().http.ca_certs is None
     assert adapter.verified == [str(tmp_path)]
 
@@ -6333,27 +6383,79 @@ def test_download_session_refresh_uses_http_timeout_and_wraps_errors(
     mocker, timeout
 ):
     auth = GoogleAuth(settings_file=None, http_timeout=timeout)
-    auth.credentials = Credentials("token")
-    session = auth._download_session()
-
-    def refresh(request, method, url, headers):
-        request(url="https://example.invalid/token", method="POST")
-
-    mocker.patch.object(
-        auth.credentials, "before_request", side_effect=refresh
+    auth.credentials = Credentials(
+        None,
+        refresh_token="refresh",
+        token_uri="https://example.invalid/token",
+        client_id="client",
+        client_secret="secret",
     )
-    send = mocker.patch(
-        "requests.Session.request",
-        side_effect=GoogleRefreshError(
-            "raw token response",
-            {"error": "invalid_grant", "access_token": "secret"},
-        ),
+    bad_grant = RequestsResponse()
+    bad_grant.status_code = 400
+    bad_grant.headers["content-type"] = "application/json"
+    bad_grant.raw = io.BytesIO(
+        b'{"error":"invalid_grant","access_token":"secret"}'
     )
-    with pytest.raises(RefreshError, match="invalid_grant") as caught:
-        session.get("https://example.invalid/file", timeout=timeout)
-    assert "secret" not in str(caught.value)
-    assert send.call_args.kwargs["timeout"] == timeout
-    session.close()
+    with auth._download_session() as session:
+        send = mocker.patch.object(
+            session._refresh_session, "request", return_value=bad_grant
+        )
+        mocker.patch.object(
+            session,
+            "send",
+            side_effect=AssertionError("Unexpected download request"),
+        )
+        with pytest.raises(RefreshError, match="invalid_grant") as caught:
+            session.get("https://example.invalid/file", timeout=timeout)
+        assert "secret" not in str(caught.value)
+        send.assert_called_once()
+        method, url = send.call_args.args[:2]
+        assert (method, url) == ("POST", "https://example.invalid/token")
+        assert send.call_args.kwargs["timeout"] == timeout
+
+
+def test_streaming_download_refreshes_and_retries_on_401(mock_drive):
+    credentials = Credentials(
+        "stale",
+        refresh_token="refresh",
+        token_uri="https://example.invalid/token",
+        client_id="client",
+        client_secret="secret",
+    )
+    drive, requests = mock_drive(
+        error_response(401, "authError"),
+        response({"access_token": "fresh", "expires_in": 3600}),
+        DOWNLOAD,
+        credentials=credentials,
+    )
+    fs = filesystem(drive, "note-id")
+    with pydrive2_session(drive), fs.open("note-id", block_size=2) as stream:
+        assert stream.read() == DOWNLOAD[1]
+
+    first, refresh, retry = requests
+    assert first[:2] == retry[:2]
+    assert first[1] == "GET"
+    assert urlsplit(first[0]).path == "/drive/v3/files/note-id"
+    assert refresh[:2] == (credentials.token_uri, "POST")
+    assert first[3]["Authorization"] == "Bearer stale"
+    assert retry[3]["Authorization"] == "Bearer fresh"
+
+
+def test_mock_drive_blocks_real_requests(mock_drive):
+    drive, _ = mock_drive()
+    auth = drive.auth
+    assert auth.http.http is auth.thread_local.http
+    url = "https://example.invalid/file"
+    with pytest.raises(AssertionError, match="Unexpected real network"):
+        auth.Get_Http_Object().request(url)
+    with pytest.raises(AssertionError, match="Unexpected real network"):
+        auth._download_session().get("http://example.invalid/file")
+    del auth.thread_local.session
+    with (
+        auth._download_session() as session,
+        pytest.raises(AssertionError, match="Unexpected real network"),
+    ):
+        session.get(url)
 
 
 def test_download_session_after_setting_a_ca_bundle_keeps_refresh_retries(
@@ -6363,8 +6465,9 @@ def test_download_session_after_setting_a_ca_bundle_keeps_refresh_retries(
     ca_environment.setenv("REQUESTS_CA_BUNDLE", str(tmp_path / "bundle.pem"))
     auth = GoogleAuth(settings_file=None)
     auth.credentials = Credentials("token")
-    refresh = auth._download_session()._auth_request.func.session
-    assert refresh.get_adapter("https://").max_retries.total == 3
+    with auth._download_session() as session:
+        refresh = session._auth_request.func.session
+        assert refresh.get_adapter("https://").max_retries.total == 3
 
 
 def test_token_refresh_after_setting_both_ca_bundles_checks_with_the_first(
@@ -6382,8 +6485,12 @@ def test_token_refresh_after_setting_both_ca_bundles_checks_with_the_first(
         client_id="client",
         client_secret="secret",
     )
-    session = auth._download_session()
-    assert session.get(f"{url}/file", verify=pem).content == b"data"
+    with auth._download_session() as session:
+        assert session.verify == pem
+        assert (
+            session.get(f"{url}/file", verify=session.verify).content
+            == b"data"
+        )
     assert auth.credentials.token == "fresh"
 
 
