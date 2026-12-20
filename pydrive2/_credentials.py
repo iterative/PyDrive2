@@ -24,6 +24,20 @@ class InvalidCredentialsError(IOError):
     """Error trying to read or write credentials."""
 
 
+class _CredentialFormatError(ValueError):
+    """A format diagnostic written by PyDrive2 without credential values."""
+
+
+def _credential_error_reason(exc):
+    if isinstance(exc, _CredentialFormatError):
+        return str(exc)
+    if isinstance(exc, json.JSONDecodeError):
+        return f"{exc.msg}: line {exc.lineno} column {exc.colno}"
+    if isinstance(exc, UnicodeDecodeError):
+        return "invalid UTF-8"
+    return "invalid credential data"
+
+
 class CredentialStore:
     def __init__(self, destination: Path | tuple[dict[str, str], str]):
         self.destination = destination
@@ -42,28 +56,28 @@ class CredentialStore:
         return "file" if isinstance(self.destination, Path) else "dictionary"
 
     def load(self) -> "StoredUserCredentials | None":
-        if isinstance(self.destination, Path):
-            serialized = _read_file(self.destination, self.lock)
-        else:
-            dictionary, key = self.destination
-            with self.lock:
-                serialized = dictionary.get(key)
-        if not serialized:
-            return None
-
         try:
+            if isinstance(self.destination, Path):
+                serialized = _read_file(self.destination, self.lock)
+            else:
+                dictionary, key = self.destination
+                with self.lock:
+                    serialized = dictionary.get(key)
+            if not serialized:
+                return None
+
             info = json.loads(serialized)
             if isinstance(info, dict) and (
                 "_class" in info or "_module" in info
             ):
-                raise ValueError("they were saved by PyDrive2 1.x")
+                raise _CredentialFormatError("they were saved by PyDrive2 1.x")
             if (
                 not isinstance(info, dict)
                 or info.get("type", "authorized_user") != "authorized_user"
                 or "access_token" in info
                 or not (info.get("token") or info.get("refresh_token"))
             ):
-                raise ValueError(
+                raise _CredentialFormatError(
                     "they are not in the format that PyDrive2 2.x saves"
                 )
             if not info.get("refresh_token"):
@@ -79,18 +93,22 @@ class CredentialStore:
                 "_pydrive2_session"
             ) or _token_identity(credentials)
         except (AttributeError, TypeError, ValueError) as exc:
-            if isinstance(self.destination, Path):
-                where = f"in {self.destination}"
-                advice = "Use a new credential file and sign in again."
-            else:
-                where = f"under save_credentials_key {self.destination[1]!r}"
-                advice = "Choose a new save_credentials_key and sign in again."
-            reason = str(exc).rstrip(".")
-            raise InvalidCredentialsError(
-                f"Cannot use the user credentials {where}: {reason}. {advice}"
-            ) from exc
-        credentials.store = self
-        return credentials
+            reason = _credential_error_reason(exc)
+        else:
+            credentials.store = self
+            return credentials
+
+        if isinstance(self.destination, Path):
+            where = f"in {self.destination}"
+            advice = "Use a new credential file and sign in again."
+        else:
+            where = f"under save_credentials_key {self.destination[1]!r}"
+            advice = "Choose a new save_credentials_key and sign in again."
+        # The filesystem uses the cause to describe inline client_json.
+        # Leave the original parser exception and its input behind.
+        raise InvalidCredentialsError(
+            f"Cannot use the user credentials {where}: {reason}. {advice}"
+        ) from ValueError(reason)
 
     def save(self, credentials: Credentials):
         if credentials.refresh_token:

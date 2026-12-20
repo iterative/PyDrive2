@@ -232,49 +232,46 @@ def test_refresh_retries_failed_cache_write(tmp_path, mocker, token_endpoint):
     assert json.loads(path.read_text())["token"] == "fresh"
 
 
+def _assert_no_payload(error):
+    assert "secret-value" not in "".join(traceback.format_exception(error))
+    while error is not None:
+        # Even a suppressed context can retain the original response.
+        assert (
+            error.__context__ is None or error.__context__ is error.__cause__
+        )
+        assert "secret-value" not in repr((error, error.args, vars(error)))
+        error = error.__cause__
+
+
 @pytest.mark.parametrize(
-    ("status", "response", "message"),
+    ("status", "payload", "message"),
     [
-        pytest.param(
+        (
             "400",
-            json.dumps(
-                {
-                    "error": "invalid_grant",
-                    "error_description": "Token has been revoked.",
-                    "refresh_token": "secret-value",
-                }
-            ),
-            "Access token refresh failed: "
-            "(invalid_grant) Token has been revoked.",
-            id="oauth-error",
+            {
+                "error": "invalid_grant",
+                "error_description": "secret-value",
+                "refresh_token": "secret-value",
+            },
+            "Access token refresh failed: (invalid_grant)",
         ),
-        pytest.param(
+        (
             "400",
-            json.dumps(
-                {"error": "invalid_client", "id_token": "secret-value"}
-            ),
+            {"error": "invalid_client", "id_token": "secret-value"},
             "Access token refresh failed: (invalid_client)",
-            id="oauth-error-without-description",
         ),
-        pytest.param(
-            "200",
-            json.dumps({"id_token": "secret-value"}),
-            "Access token refresh failed.",
-            id="no-access-token",
-        ),
-        pytest.param(
-            "400",
-            json.dumps({"message": "secret-value"}),
-            "Access token refresh failed.",
-            id="json-without-an-error",
-        ),
+        ("200", {"id_token": "secret-value"}, "Access token refresh failed."),
+        ("400", {"message": "secret-value"}, "Access token refresh failed."),
+        ("400", {"error": "secret-value"}, "Access token refresh failed."),
     ],
 )
-def test_refresh_after_a_failed_token_response_reports_only_its_oauth_error(
-    monkeypatch, status, response, message
+def test_refresh_reports_only_known_oauth_errors(
+    monkeypatch, status, payload, message
 ):
     def request(http, uri, method="GET", body=None, **kwargs):
-        return httplib2.Response({"status": status}), response.encode()
+        return httplib2.Response({"status": status}), json.dumps(
+            payload
+        ).encode()
 
     monkeypatch.setattr(httplib2.Http, "request", request)
     auth = GoogleAuth(settings_file=None)
@@ -288,6 +285,57 @@ def test_refresh_after_a_failed_token_response_reports_only_its_oauth_error(
     with pytest.raises(RefreshError) as error:
         auth.Refresh()
     assert str(error.value) == message
+    assert isinstance(error.value.__cause__, GoogleRefreshError)
+    _assert_no_payload(error.value)
+
+
+def test_http_and_download_refresh_errors_scrub_raw_token_payloads(
+    monkeypatch, mocker
+):
+    auth = GoogleAuth(settings_file=None)
+    auth.credentials = Credentials(
+        "old",
+        refresh_token="refresh",
+        client_id="id",
+        client_secret="secret",
+        token_uri=TOKEN_URI,
+        expiry=datetime(2099, 1, 1),
+    )
+
+    http = auth.Get_Http_Object()
+
+    def http_request(uri, method="GET", **kwargs):
+        if uri == TOKEN_URI:
+            payload = {
+                "error": "invalid_grant",
+                "error_description": "Token has been revoked.",
+                "refresh_token": "secret-value",
+            }
+            return httplib2.Response({"status": "400"}), json.dumps(
+                payload
+            ).encode()
+        return httplib2.Response({"status": "401"}), b"{}"
+
+    monkeypatch.setattr(http.http, "request", http_request)
+    with pytest.raises(RefreshError) as http_error:
+        http.request("https://example.test/drive")
+    assert http_error.value.__cause__.retryable is False
+    _assert_no_payload(http_error.value)
+
+    with auth._download_session() as session:
+        mocker.patch.object(
+            auth.credentials,
+            "before_request",
+            side_effect=GoogleRefreshError(
+                "raw token response: secret-value",
+                {"error": "invalid_grant", "id_token": "secret-value"},
+                retryable=True,
+            ),
+        )
+        with pytest.raises(RefreshError) as download_error:
+            session.get("https://example.test/file")
+    assert download_error.value.__cause__.retryable is True
+    _assert_no_payload(download_error.value)
 
 
 @pytest.fixture
@@ -344,9 +392,7 @@ def test_request_whose_token_refresh_fails_raises_refresh_error(
 ):
     with pytest.raises(RefreshError) as error:
         request_drive(login_drive_rejects)
-    message = str(error.value)
-    assert message.startswith("Access token refresh failed: (invalid_client) ")
-    assert "{" not in message
+    assert str(error.value) == "Access token refresh failed: (invalid_client)"
     assert isinstance(error.value.__cause__, GoogleRefreshError)
 
 
@@ -374,9 +420,7 @@ def test_download_whose_refresh_fails_after_the_first_chunk_raises_refresh_error
     monkeypatch.setattr(reader.http, "credentials", expired)
     with pytest.raises(RefreshError) as error:
         stream.read()
-    message = str(error.value)
-    assert message.startswith("Access token refresh failed: (invalid_client) ")
-    assert "{" not in message
+    assert str(error.value) == "Access token refresh failed: (invalid_client)"
     assert isinstance(error.value.__cause__, GoogleRefreshError)
 
 
@@ -392,9 +436,7 @@ def test_service_auth_after_google_refuses_the_account_reports_its_oauth_error(
     )
     with pytest.raises(RefreshError) as error:
         auth.ServiceAuth()
-    message = str(error.value)
-    assert message.startswith("Access token refresh failed: (invalid_grant) ")
-    assert "{" not in message
+    assert str(error.value) == "Access token refresh failed: (invalid_grant)"
 
 
 def test_concurrent_login_refreshes_and_saves_once(mocker, token_endpoint):
@@ -434,21 +476,188 @@ def test_concurrent_login_refreshes_and_saves_once(mocker, token_endpoint):
     assert json.loads(saved["user"])["token"] == "fresh"
 
 
-@pytest.mark.parametrize("local_server", [False, True])
-def test_scope_change_raises_authentication_error(mocker, local_server):
+@pytest.mark.parametrize("command_line", [False, True])
+def test_login_discards_scope_warning_with_tokens(mocker, command_line):
     auth = GoogleAuth(settings_file=None)
     auth.flow = mocker.Mock()
-    error = Warning("Scope has changed")
-    if local_server:
-        auth.flow.run_local_server.side_effect = error
-    else:
-        auth.flow.fetch_token.side_effect = error
-    with pytest.raises(AuthenticationError) as raised:
-        if local_server:
-            auth.LocalWebserverAuth(launch_browser=False)
+    warning = Warning("Scope has changed")
+    warning.token = {"access_token": "secret-value"}
+    auth.flow.run_local_server.side_effect = warning
+    with pytest.raises(
+        AuthenticationError, match="OAuth2 authorization failed"
+    ) as error:
+        if command_line:
+            auth.CommandLineAuth()
         else:
-            auth.Authenticate("code")
-    assert raised.value.__cause__ is error
+            auth.LocalWebserverAuth(launch_browser=False)
+    _assert_no_payload(error.value)
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected", "message"),
+    [
+        (
+            oauth2.OAuth2Error,
+            AuthenticationError,
+            "OAuth2 authorization failed",
+        ),
+        (
+            oauth2.AccessDeniedError,
+            AuthenticationRejected,
+            "User rejected authentication",
+        ),
+    ],
+)
+def test_browser_login_discards_oauth_details(
+    mocker, failure, expected, message
+):
+    auth = GoogleAuth(settings_file=None)
+    auth.flow = mocker.Mock()
+    auth.flow.run_local_server.side_effect = failure(
+        description="secret-value"
+    )
+    with pytest.raises(expected, match=message) as error:
+        auth.LocalWebserverAuth(launch_browser=False)
+    _assert_no_payload(error.value)
+
+
+@pytest.mark.parametrize(
+    ("status_code", "payload"),
+    [
+        (
+            200,
+            {
+                "access_token": "secret-value",
+                "refresh_token": "secret-value",
+                "id_token": "secret-value",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "scope": "https://www.googleapis.com/auth/drive.readonly",
+            },
+        ),
+        (400, {"error": "invalid_grant", "error_description": "secret-value"}),
+    ],
+)
+def test_code_exchange_discards_token_response(
+    monkeypatch, status_code, payload
+):
+    monkeypatch.delenv("OAUTHLIB_RELAX_TOKEN_SCOPE", raising=False)
+    flow_auth = GoogleAuth(settings=dict(CLIENT_SETTINGS))
+
+    def token_response(session, request, **kwargs):
+        response = requests.Response()
+        response.request = request
+        response.status_code = status_code
+        response._content = json.dumps(payload).encode()
+        return response
+
+    monkeypatch.setattr(requests.Session, "send", token_response)
+    with pytest.raises(AuthenticationError) as raised:
+        flow_auth.Authenticate("code")
+
+    assert str(raised.value) == "OAuth2 code exchange failed"
+    _assert_no_payload(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("content", "reason"),
+    [
+        (b'{"token": "secret-value",', "line 1 column"),
+        (b'{"token": "secret-value"\xff', "invalid UTF-8"),
+    ],
+)
+def test_credential_file_errors_omit_the_input(tmp_path, content, reason):
+    path = tmp_path / "bad.json"
+    path.write_bytes(content)
+    auth = GoogleAuth(settings_file=None)
+    with pytest.raises(InvalidCredentialsError, match=reason) as user:
+        auth.LoadCredentialsFile(path)
+    with pytest.raises(InvalidConfigError, match=reason) as client:
+        auth.LoadClientConfigFile(path)
+    service_auth = GoogleAuth(
+        settings={
+            "client_config_backend": "service",
+            "service_config": {"client_json_file_path": str(path)},
+        }
+    )
+    with pytest.raises(InvalidConfigError, match=reason) as service:
+        service_auth.ServiceAuth()
+    for error in (user, client, service):
+        assert str(path) in str(error.value)
+        _assert_no_payload(error.value)
+
+
+def test_service_account_discards_invalid_key_details():
+    auth = GoogleAuth(
+        settings={
+            "client_config_backend": "service",
+            "service_config": {
+                "client_json_dict": {
+                    "type": "service_account",
+                    "client_email": EMAIL,
+                    "private_key": ["secret-value"],
+                }
+            },
+        }
+    )
+    with pytest.raises(
+        InvalidConfigError,
+        match="Invalid service account key in client_json_dict",
+    ) as error:
+        auth.ServiceAuth()
+    _assert_no_payload(error.value)
+
+
+@pytest.mark.parametrize(
+    ("service", "payload", "expected"),
+    [
+        (True, '{"private_key":"secret-value",', InvalidConfigError),
+        (
+            True,
+            json.dumps(
+                {
+                    "type": "service_account",
+                    "client_email": EMAIL,
+                    "private_key": ["secret-value"],
+                }
+            ),
+            InvalidConfigError,
+        ),
+        (False, '{"token":"secret-value",', InvalidCredentialsError),
+        (
+            False,
+            '{"token":"tok","expiry":"secret-value"}',
+            InvalidCredentialsError,
+        ),
+    ],
+)
+def test_filesystem_omits_invalid_client_json(service, payload, expected):
+    options = {} if service else {"client_id": "id", "client_secret": "secret"}
+    with pytest.raises(GDriveAuthError, match="in client_json") as error:
+        GDriveFileSystem(
+            "root",
+            use_service_account=service,
+            client_json=payload,
+            skip_instance_cache=True,
+            **options,
+        )
+    assert isinstance(error.value.__cause__, expected)
+    _assert_no_payload(error.value)
+
+
+def test_saved_credentials_discard_sdk_error_text(tmp_path, mocker):
+    path = tmp_path / "credentials.json"
+    path.write_text('{"token":"tok"}')
+    mocker.patch.object(
+        Credentials,
+        "from_authorized_user_info",
+        side_effect=ValueError("they contain secret-value"),
+    )
+    with pytest.raises(
+        InvalidCredentialsError, match="invalid credential data"
+    ) as error:
+        GoogleAuth(settings_file=None).LoadCredentialsFile(path)
+    _assert_no_payload(error.value)
 
 
 @pytest.mark.parametrize(
@@ -862,7 +1071,10 @@ def test_filesystem_refresh_error_leaves_out_the_token_response(
             use_service_account=True,
             client_json=json.dumps(service_info),
         )
-    assert "secret-value" not in str(error.value)
+    refresh_err = error.value.__cause__
+    assert isinstance(refresh_err, RefreshError)
+    assert isinstance(refresh_err.__cause__, GoogleRefreshError)
+    _assert_no_payload(error.value)
 
 
 @pytest.fixture
@@ -1901,8 +2113,7 @@ def test_settings_file_error_does_not_quote_the_file(tmp_path, line):
         GoogleAuth(path)
     assert error.value.__context__ is None
     assert str(path) in str(error.value)
-    shown = "".join(traceback.format_exception(error.value))
-    assert "secret-value" not in shown
+    _assert_no_payload(error.value)
 
 
 def test_settings_file_with_an_invalid_date_raises_with_its_path(tmp_path):
