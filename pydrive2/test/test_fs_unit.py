@@ -399,7 +399,7 @@ def test_detailed_find_selects_the_lowest_file_id_across_pages(mock_drive):
     )
     fs = filesystem(drive)
     assert fs.find("root", maxdepth=1, detail=True)["root/x"]["size"] == 5
-    assert fs.find("root", maxdepth=1) == ["root/x"] * 3
+    assert fs.find("root", maxdepth=1) == ["root/x"]
     assert len(requests) == 3
 
 
@@ -422,6 +422,108 @@ def test_detailed_find_and_info_agree_at_the_start(mock_drive, folder_id):
     assert found["root/x"] == dict(fs.info("root/x"), name="root/x")
     (lookup,) = requests[before:]
     assert "name='x'" in query(lookup)["q"][0]
+
+
+@pytest.mark.parametrize("withdirs", [False, True])
+@pytest.mark.parametrize("mixed_dir_id", ["M0", "M2"])
+def test_find_deduplicates_names_to_match_detailed_keys(
+    mock_drive, withdirs, mixed_dir_id
+):
+    file_a = {
+        "name": "dup.txt",
+        "id": "A",
+        "mimeType": "text/plain",
+        "parents": ["root"],
+        "size": "5",
+    }
+    file_b = dict(file_a, id="B", size="7")
+    dir_1 = dict(folder("dir", "D1"), parents=["root"])
+    dir_2 = dict(folder("dir", "D2"), parents=["root"])
+    nested_1 = dict(file_a, name="same.txt", id="N1", parents=["D1"])
+    nested_2 = dict(file_a, name="same.txt", id="N2", parents=["D2"])
+    sub_1 = dict(folder("sub", "S1"), parents=["D1"])
+    sub_2 = dict(folder("sub", "S2"), parents=["D2"])
+    mixed_file = dict(file_a, name="mixed", id="M1", parents=["root"])
+    mixed_dir = dict(folder("mixed", mixed_dir_id), parents=["root"])
+    inside = dict(file_a, name="inside.txt", id="I1", parents=[mixed_dir_id])
+    slash_file = dict(file_a, name="dir/same.txt", id="SL", parents=["root"])
+
+    root_items = [
+        file_a,
+        file_b,
+        dir_1,
+        dir_2,
+        mixed_file,
+        mixed_dir,
+        slash_file,
+    ]
+    level_1 = [nested_1, nested_2, sub_1, sub_2, inside]
+    cold_pages = [listing(*root_items), listing(*level_1), listing()]
+    warm_pages = [listing(*root_items, *level_1)]
+
+    drive, _ = mock_drive(*cold_pages, *warm_pages)
+    fs = filesystem(drive)
+    paths = fs.find("root", withdirs=withdirs, detail=False)
+    detailed = fs.find("root", withdirs=withdirs, detail=True)
+    expected = (
+        [
+            "root",
+            "root/dir",
+            "root/dir/same.txt",
+            "root/dir/sub",
+            "root/dup.txt",
+            "root/mixed",
+            "root/mixed/inside.txt",
+        ]
+        if withdirs
+        else [
+            "root/dir/same.txt",
+            "root/dup.txt",
+            "root/mixed",
+            "root/mixed/inside.txt",
+        ]
+    )
+    assert paths == expected
+    assert paths == list(detailed)
+
+
+@pytest.mark.parametrize("trash_only", [True, False], ids=["trash", "delete"])
+def test_bounded_rm_removes_all_same_name_siblings_despite_find_deduplication(
+    mock_drive, trash_only
+):
+    first = {
+        "name": "dup.txt",
+        "id": "A",
+        "mimeType": "text/plain",
+        "parents": ["D"],
+        "size": "5",
+    }
+    second = dict(first, id="B", size="7")
+    mutation = (
+        response({"id": "ok", "trashed": True}) if trash_only else response({})
+    )
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        listing(first, second),
+        listing(first, second),  # _rm_bounded resolves both IDs for dup.txt
+        mutation,  # remove B
+        mutation,  # remove A
+        listing(),  # verify D is now empty
+        mutation,  # remove D
+    )
+    fs = filesystem(drive, trash_only=trash_only)
+    fs.rm("root/dir", recursive=True, maxdepth=1)
+    expected_method = "PATCH" if trash_only else "DELETE"
+    removed = [
+        (method, urlsplit(uri).path)
+        for uri, method, *_ in requests
+        if method != "GET"
+    ]
+    assert removed == [
+        (expected_method, "/drive/v3/files/B"),
+        (expected_method, "/drive/v3/files/A"),
+        (expected_method, "/drive/v3/files/D"),
+    ]
 
 
 @pytest.fixture
