@@ -11,12 +11,13 @@ import uuid
 import webbrowser
 from base64 import urlsafe_b64encode
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from http.client import HTTPConnection
 from pathlib import Path
-from threading import Barrier, Event
+from threading import Barrier, BrokenBarrierError, Event
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import fsspec
@@ -29,12 +30,15 @@ from cryptography.hazmat.primitives.serialization import pkcs12
 from filelock import Timeout
 from google.auth import jwt
 from google.auth.exceptions import RefreshError as GoogleRefreshError
+from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials
 from google_auth_httplib2 import AuthorizedHttp, Request
+from oauthlib import oauth2
 
 from pydrive2._credentials import CredentialStore
 from pydrive2.auth import (
     AuthenticationError,
+    AuthenticationRejected,
     GoogleAuth,
     InvalidCredentialsError,
     RefreshError,
@@ -42,7 +46,11 @@ from pydrive2.auth import (
 from pydrive2.drive import GoogleDrive
 from pydrive2.fs import GDriveFileSystem
 from pydrive2.fs.spec import GDriveAuthError
-from pydrive2.settings import InvalidConfigError, SettingsError
+from pydrive2.settings import (
+    InvalidConfigError,
+    SettingsError,
+    ValidateSettings,
+)
 from pydrive2.test import test_util
 from pydrive2.test.test_util import pydrive_retry
 
@@ -161,7 +169,7 @@ def test_login_respects_save_credentials(
             "client_config_backend": "file",
             "save_credentials": save_credentials,
             "save_credentials_backend": "file",
-            "save_credentials_file": str(path),
+            "save_credentials_file": path,
         }
     )
     auth.LoadCredentialsFile(path)
@@ -188,7 +196,16 @@ def test_login_respects_save_credentials(
     assert json.loads(path.read_text())["token"] == "fresh"
 
 
-def test_refresh_only_credentials_round_trip(tmp_path, token_endpoint):
+def _assert_authorized(auth):
+    assert auth.service is not None
+    assert isinstance(auth.http, AuthorizedHttp)
+    assert auth.http.credentials is auth.credentials
+
+
+@pytest.mark.parametrize(
+    "login", [GoogleAuth.LocalWebserverAuth, GoogleAuth.CommandLineAuth]
+)
+def test_refresh_only_credentials_round_trip(login, tmp_path, token_endpoint):
     auth = GoogleAuth(settings_file=None)
     auth.credentials = Credentials(
         None,
@@ -202,10 +219,17 @@ def test_refresh_only_credentials_round_trip(tmp_path, token_endpoint):
 
     other = GoogleAuth(settings_file=None)
     other.LoadCredentialsFile(path)
-    other.LocalWebserverAuth()
+    login(other)
     assert other.credentials.valid
+    _assert_authorized(other)
     assert json.loads(path.read_text())["token"] == "fresh"
     assert len(token_endpoint) == 1
+
+    service = other.service
+    other.credentials.expiry = datetime(2000, 1, 1)
+    login(other)
+    assert other.service is service
+    assert len(token_endpoint) == 2
 
 
 def test_refresh_retries_failed_cache_write(tmp_path, mocker, token_endpoint):
@@ -229,49 +253,46 @@ def test_refresh_retries_failed_cache_write(tmp_path, mocker, token_endpoint):
     assert json.loads(path.read_text())["token"] == "fresh"
 
 
+def _assert_no_payload(error):
+    assert "secret-value" not in "".join(traceback.format_exception(error))
+    while error is not None:
+        # Even a suppressed context can retain the original response.
+        assert (
+            error.__context__ is None or error.__context__ is error.__cause__
+        )
+        assert "secret-value" not in repr((error, error.args, vars(error)))
+        error = error.__cause__
+
+
 @pytest.mark.parametrize(
-    ("status", "response", "message"),
+    ("status", "payload", "message"),
     [
-        pytest.param(
+        (
             "400",
-            json.dumps(
-                {
-                    "error": "invalid_grant",
-                    "error_description": "Token has been revoked.",
-                    "refresh_token": "secret-value",
-                }
-            ),
-            "Access token refresh failed: "
-            "(invalid_grant) Token has been revoked.",
-            id="oauth-error",
+            {
+                "error": "invalid_grant",
+                "error_description": "secret-value",
+                "refresh_token": "secret-value",
+            },
+            "Access token refresh failed: (invalid_grant)",
         ),
-        pytest.param(
+        (
             "400",
-            json.dumps(
-                {"error": "invalid_client", "id_token": "secret-value"}
-            ),
+            {"error": "invalid_client", "id_token": "secret-value"},
             "Access token refresh failed: (invalid_client)",
-            id="oauth-error-without-description",
         ),
-        pytest.param(
-            "200",
-            json.dumps({"id_token": "secret-value"}),
-            "Access token refresh failed.",
-            id="no-access-token",
-        ),
-        pytest.param(
-            "400",
-            json.dumps({"message": "secret-value"}),
-            "Access token refresh failed.",
-            id="json-without-an-error",
-        ),
+        ("200", {"id_token": "secret-value"}, "Access token refresh failed."),
+        ("400", {"message": "secret-value"}, "Access token refresh failed."),
+        ("400", {"error": "secret-value"}, "Access token refresh failed."),
     ],
 )
-def test_refresh_after_a_failed_token_response_reports_only_its_oauth_error(
-    monkeypatch, status, response, message
+def test_refresh_reports_only_known_oauth_errors(
+    monkeypatch, status, payload, message
 ):
     def request(http, uri, method="GET", body=None, **kwargs):
-        return httplib2.Response({"status": status}), response.encode()
+        return httplib2.Response({"status": status}), json.dumps(
+            payload
+        ).encode()
 
     monkeypatch.setattr(httplib2.Http, "request", request)
     auth = GoogleAuth(settings_file=None)
@@ -285,6 +306,59 @@ def test_refresh_after_a_failed_token_response_reports_only_its_oauth_error(
     with pytest.raises(RefreshError) as error:
         auth.Refresh()
     assert str(error.value) == message
+    assert isinstance(error.value.__cause__, GoogleRefreshError)
+    _assert_no_payload(error.value)
+
+
+def test_http_and_download_refresh_errors_scrub_raw_token_payloads(
+    monkeypatch, mocker
+):
+    auth = GoogleAuth(settings_file=None)
+    auth.credentials = Credentials(
+        "old",
+        refresh_token="refresh",
+        client_id="id",
+        client_secret="secret",
+        token_uri=TOKEN_URI,
+        expiry=datetime(2099, 1, 1),
+    )
+
+    http = auth.Get_Http_Object()
+
+    def http_request(uri, method="GET", **kwargs):
+        if uri == TOKEN_URI:
+            payload = {
+                "error": "invalid_grant",
+                "error_description": "Token has been revoked.",
+                "refresh_token": "secret-value",
+            }
+            return httplib2.Response({"status": "400"}), json.dumps(
+                payload
+            ).encode()
+        return httplib2.Response({"status": "401"}), b"{}"
+
+    monkeypatch.setattr(http.http, "request", http_request)
+    with pytest.raises(RefreshError) as http_error:
+        http.request("https://example.test/drive")
+    assert http.credentials is auth.credentials
+    assert http_error.value.__cause__.retryable is False
+    _assert_no_payload(http_error.value)
+
+    with auth._download_session() as session:
+        mocker.patch.object(
+            auth.credentials,
+            "before_request",
+            side_effect=GoogleRefreshError(
+                "raw token response: secret-value",
+                {"error": "invalid_grant", "id_token": "secret-value"},
+                retryable=True,
+            ),
+        )
+        with pytest.raises(RefreshError) as download_error:
+            session.get("https://example.test/file")
+        assert session.credentials is auth.credentials
+    assert download_error.value.__cause__.retryable is True
+    _assert_no_payload(download_error.value)
 
 
 @pytest.fixture
@@ -341,9 +415,7 @@ def test_request_whose_token_refresh_fails_raises_refresh_error(
 ):
     with pytest.raises(RefreshError) as error:
         request_drive(login_drive_rejects)
-    message = str(error.value)
-    assert message.startswith("Access token refresh failed: (invalid_client) ")
-    assert "{" not in message
+    assert str(error.value) == "Access token refresh failed: (invalid_client)"
     assert isinstance(error.value.__cause__, GoogleRefreshError)
 
 
@@ -371,9 +443,7 @@ def test_download_whose_refresh_fails_after_the_first_chunk_raises_refresh_error
     monkeypatch.setattr(reader.http, "credentials", expired)
     with pytest.raises(RefreshError) as error:
         stream.read()
-    message = str(error.value)
-    assert message.startswith("Access token refresh failed: (invalid_client) ")
-    assert "{" not in message
+    assert str(error.value) == "Access token refresh failed: (invalid_client)"
     assert isinstance(error.value.__cause__, GoogleRefreshError)
 
 
@@ -389,9 +459,7 @@ def test_service_auth_after_google_refuses_the_account_reports_its_oauth_error(
     )
     with pytest.raises(RefreshError) as error:
         auth.ServiceAuth()
-    message = str(error.value)
-    assert message.startswith("Access token refresh failed: (invalid_grant) ")
-    assert "{" not in message
+    assert str(error.value) == "Access token refresh failed: (invalid_grant)"
 
 
 def test_concurrent_login_refreshes_and_saves_once(mocker, token_endpoint):
@@ -422,6 +490,7 @@ def test_concurrent_login_refreshes_and_saves_once(mocker, token_endpoint):
     mocker.patch.object(
         auth, "_refresh_if_expired", side_effect=refresh_together
     )
+    authorize = mocker.spy(auth, "Authorize")
     with ThreadPoolExecutor(max_workers=2) as pool:
         calls = [pool.submit(auth.LocalWebserverAuth) for _ in range(2)]
         for call in calls:
@@ -429,23 +498,192 @@ def test_concurrent_login_refreshes_and_saves_once(mocker, token_endpoint):
 
     assert len(token_endpoint) == 1
     assert json.loads(saved["user"])["token"] == "fresh"
+    assert authorize.call_count == 1
+    _assert_authorized(auth)
 
 
-@pytest.mark.parametrize("local_server", [False, True])
-def test_scope_change_raises_authentication_error(mocker, local_server):
+@pytest.mark.parametrize("command_line", [False, True])
+def test_login_discards_scope_warning_with_tokens(mocker, command_line):
     auth = GoogleAuth(settings_file=None)
     auth.flow = mocker.Mock()
-    error = Warning("Scope has changed")
-    if local_server:
-        auth.flow.run_local_server.side_effect = error
-    else:
-        auth.flow.fetch_token.side_effect = error
-    with pytest.raises(AuthenticationError) as raised:
-        if local_server:
-            auth.LocalWebserverAuth(launch_browser=False)
+    warning = Warning("Scope has changed")
+    warning.token = {"access_token": "secret-value"}
+    auth.flow.run_local_server.side_effect = warning
+    with pytest.raises(
+        AuthenticationError, match="OAuth2 authorization failed"
+    ) as error:
+        if command_line:
+            auth.CommandLineAuth()
         else:
-            auth.Authenticate("code")
-    assert raised.value.__cause__ is error
+            auth.LocalWebserverAuth(launch_browser=False)
+    _assert_no_payload(error.value)
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected", "message"),
+    [
+        (
+            oauth2.OAuth2Error,
+            AuthenticationError,
+            "OAuth2 authorization failed",
+        ),
+        (
+            oauth2.AccessDeniedError,
+            AuthenticationRejected,
+            "User rejected authentication",
+        ),
+    ],
+)
+def test_browser_login_discards_oauth_details(
+    mocker, failure, expected, message
+):
+    auth = GoogleAuth(settings_file=None)
+    auth.flow = mocker.Mock()
+    auth.flow.run_local_server.side_effect = failure(
+        description="secret-value"
+    )
+    with pytest.raises(expected, match=message) as error:
+        auth.LocalWebserverAuth(launch_browser=False)
+    _assert_no_payload(error.value)
+
+
+@pytest.mark.parametrize(
+    ("status_code", "payload"),
+    [
+        (
+            200,
+            {
+                "access_token": "secret-value",
+                "refresh_token": "secret-value",
+                "id_token": "secret-value",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "scope": "https://www.googleapis.com/auth/drive.readonly",
+            },
+        ),
+        (400, {"error": "invalid_grant", "error_description": "secret-value"}),
+    ],
+)
+def test_code_exchange_discards_token_response(
+    monkeypatch, status_code, payload
+):
+    monkeypatch.delenv("OAUTHLIB_RELAX_TOKEN_SCOPE", raising=False)
+    flow_auth = GoogleAuth(settings=dict(CLIENT_SETTINGS))
+
+    def token_response(session, request, **kwargs):
+        response = requests.Response()
+        response.request = request
+        response.status_code = status_code
+        response._content = json.dumps(payload).encode()
+        return response
+
+    monkeypatch.setattr(requests.Session, "send", token_response)
+    with pytest.raises(AuthenticationError) as raised:
+        flow_auth.Authenticate("code")
+
+    assert str(raised.value) == "OAuth2 code exchange failed"
+    _assert_no_payload(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("content", "reason"),
+    [
+        (b'{"token": "secret-value",', "line 1 column"),
+        (b'{"token": "secret-value"\xff', "invalid UTF-8"),
+    ],
+)
+def test_credential_file_errors_omit_the_input(tmp_path, content, reason):
+    path = tmp_path / "bad.json"
+    path.write_bytes(content)
+    auth = GoogleAuth(settings_file=None)
+    with pytest.raises(InvalidCredentialsError, match=reason) as user:
+        auth.LoadCredentialsFile(path)
+    with pytest.raises(InvalidConfigError, match=reason) as client:
+        auth.LoadClientConfigFile(path)
+    service_auth = GoogleAuth(
+        settings={
+            "client_config_backend": "service",
+            "service_config": {"client_json_file_path": str(path)},
+        }
+    )
+    with pytest.raises(InvalidConfigError, match=reason) as service:
+        service_auth.ServiceAuth()
+    for error in (user, client, service):
+        assert str(path) in str(error.value)
+        _assert_no_payload(error.value)
+
+
+def test_service_account_discards_invalid_key_details():
+    auth = GoogleAuth(
+        settings={
+            "client_config_backend": "service",
+            "service_config": {
+                "client_json_dict": {
+                    "type": "service_account",
+                    "client_email": EMAIL,
+                    "private_key": ["secret-value"],
+                }
+            },
+        }
+    )
+    with pytest.raises(
+        InvalidConfigError,
+        match="Invalid service account key in client_json_dict",
+    ) as error:
+        auth.ServiceAuth()
+    _assert_no_payload(error.value)
+
+
+@pytest.mark.parametrize(
+    ("service", "payload", "expected"),
+    [
+        (True, '{"private_key":"secret-value",', InvalidConfigError),
+        (
+            True,
+            json.dumps(
+                {
+                    "type": "service_account",
+                    "client_email": EMAIL,
+                    "private_key": ["secret-value"],
+                }
+            ),
+            InvalidConfigError,
+        ),
+        (False, '{"token":"secret-value",', InvalidCredentialsError),
+        (
+            False,
+            '{"token":"tok","expiry":"secret-value"}',
+            InvalidCredentialsError,
+        ),
+    ],
+)
+def test_filesystem_omits_invalid_client_json(service, payload, expected):
+    options = {} if service else {"client_id": "id", "client_secret": "secret"}
+    with pytest.raises(GDriveAuthError, match="in client_json") as error:
+        GDriveFileSystem(
+            "root",
+            use_service_account=service,
+            client_json=payload,
+            skip_instance_cache=True,
+            **options,
+        )
+    assert isinstance(error.value.__cause__, expected)
+    _assert_no_payload(error.value)
+
+
+def test_saved_credentials_discard_sdk_error_text(tmp_path, mocker):
+    path = tmp_path / "credentials.json"
+    path.write_text('{"token":"tok"}')
+    mocker.patch.object(
+        Credentials,
+        "from_authorized_user_info",
+        side_effect=ValueError("they contain secret-value"),
+    )
+    with pytest.raises(
+        InvalidCredentialsError, match="invalid credential data"
+    ) as error:
+        GoogleAuth(settings_file=None).LoadCredentialsFile(path)
+    _assert_no_payload(error.value)
 
 
 @pytest.mark.parametrize(
@@ -480,7 +718,7 @@ def test_service_account_signing(
             config["client_service_email"] = EMAIL
         else:
             keyfile.write_text(json.dumps(service_info))
-        config[source] = str(keyfile)
+        config[source] = keyfile
     settings = {
         "client_config_backend": "service",
         "service_config": config,
@@ -859,7 +1097,10 @@ def test_filesystem_refresh_error_leaves_out_the_token_response(
             use_service_account=True,
             client_json=json.dumps(service_info),
         )
-    assert "secret-value" not in str(error.value)
+    refresh_err = error.value.__cause__
+    assert isinstance(refresh_err, RefreshError)
+    assert isinstance(refresh_err.__cause__, GoogleRefreshError)
+    _assert_no_payload(error.value)
 
 
 @pytest.fixture
@@ -912,31 +1153,30 @@ def test_get_auth_url_with_service_account_settings_uses_a_loaded_oauth_client(
 
 
 @pytest.mark.parametrize(
-    ("settings", "message"),
+    "settings",
     [
-        pytest.param({}, "'service_config' setting", id="default-settings"),
+        pytest.param({}, id="default-settings"),
         pytest.param(
             {"client_config_backend": "service", "service_config": {}},
-            "'service_config' setting",
             id="empty-service-config",
-        ),
-        pytest.param(
-            {"client_config_backend": "file", "service_config": "key.json"},
-            "'service_config' setting must be a mapping",
-            id="service-config-that-is-not-a-mapping",
-        ),
-        pytest.param(
-            {"client_config_backend": "file", "service_config": []},
-            "'service_config' setting must be a mapping",
-            id="service-config-that-is-an-empty-list",
         ),
     ],
 )
 def test_service_auth_without_a_usable_service_config_names_the_setting(
-    settings, message
+    settings,
 ):
     auth = GoogleAuth(settings=settings)
-    with pytest.raises(InvalidConfigError, match=message):
+    with pytest.raises(InvalidConfigError, match="'service_config' setting"):
+        auth.ServiceAuth()
+
+
+@pytest.mark.parametrize("service_config", ["key.json", []])
+def test_service_auth_rechecks_mutated_service_config(service_config):
+    auth = GoogleAuth(settings_file=None)
+    auth.settings["service_config"] = service_config
+    with pytest.raises(
+        InvalidConfigError, match="'service_config' setting must be a mapping"
+    ):
         auth.ServiceAuth()
 
 
@@ -1272,11 +1512,12 @@ def test_save_waits_for_open_credential_reader(tmp_path, monkeypatch):
     assert writer.load().token == "updated"
 
 
-def test_read_only_and_missing_cache(tmp_path, mocker):
+@pytest.mark.parametrize("code", [errno.EACCES, errno.EPERM, errno.EROFS])
+def test_read_only_and_missing_cache(tmp_path, mocker, code):
     path = tmp_path / "user.json"
     store = CredentialStore(path)
     acquire = mocker.patch.object(
-        store.lock, "acquire", side_effect=OSError(errno.EROFS, "read only")
+        store.lock, "acquire", side_effect=OSError(code, "read only")
     )
     assert store.load() is None
     acquire.assert_not_called()
@@ -1479,7 +1720,7 @@ def test_token_endpoint_comes_from_client_configuration(
                 }
             )
         )
-        settings["client_config_file"] = str(client_file)
+        settings["client_config_file"] = client_file
     auth = GoogleAuth(settings=settings)
     auth.credentials = Credentials(
         None,
@@ -1549,7 +1790,10 @@ def test_cached_login_ignores_unrelated_client_config(
 
 
 @pytest.mark.parametrize("expiry", [None, datetime(2099, 1, 1)])
-def test_token_only_cache(tmp_path, expiry):
+@pytest.mark.parametrize(
+    "login", [GoogleAuth.LocalWebserverAuth, GoogleAuth.CommandLineAuth]
+)
+def test_token_only_cache(tmp_path, expiry, login):
     auth = GoogleAuth(settings_file=None)
     auth.credentials = Credentials("token", expiry=expiry)
     path = tmp_path / "user.json"
@@ -1558,8 +1802,17 @@ def test_token_only_cache(tmp_path, expiry):
     assert auth.credentials.valid
     assert auth.credentials.expiry == expiry
 
+    login(auth)
+    _assert_authorized(auth)
+    service = auth.service
+    login(auth)
+    assert auth.service is service
 
-def test_noninteractive_refresh_handler(monkeypatch):
+
+@pytest.mark.parametrize(
+    "login", [GoogleAuth.LocalWebserverAuth, GoogleAuth.CommandLineAuth]
+)
+def test_noninteractive_refresh_handler(monkeypatch, login):
     monkeypatch.setenv("GDRIVE_NON_INTERACTIVE", "true")
     auth = GoogleAuth(settings_file=None)
     auth.credentials = Credentials(
@@ -1569,9 +1822,10 @@ def test_noninteractive_refresh_handler(monkeypatch):
             datetime(2099, 1, 1),
         ),
     )
-    auth.LocalWebserverAuth()
+    login(auth)
     assert auth.credentials.token == "brokered"
     assert auth.credentials.valid
+    _assert_authorized(auth)
 
 
 def test_fsspec_upgrade_uses_new_cache(tmp_path, mocker):
@@ -1811,10 +2065,18 @@ def test_local_service_key_is_relative_to_test_directory(
     )
 
 
-def test_settings_file_passed_by_path_is_used(tmp_path):
+def test_settings_file_is_streamed_from_the_given_path(tmp_path, mocker):
+    import yaml
+
+    load = mocker.spy(yaml, "load")
     path = tmp_path / "custom.yaml"
     path.write_text("save_credentials: false\nget_refresh_token: true\n")
-    assert GoogleAuth(path).settings["get_refresh_token"] is True
+    auth = GoogleAuth(path)
+    assert auth.settings["get_refresh_token"] is True
+    assert auth.settings["client_config_file"] == "client_secrets.json"
+    (stream,) = load.call_args.args
+    assert stream.name == str(path)
+    assert stream.closed
 
 
 def test_explicit_settings_file_that_does_not_exist_raises_with_its_path(
@@ -1889,9 +2151,9 @@ def test_settings_file_error_does_not_quote_the_file(tmp_path, line):
     path.write_text(f"client_config:\n  {line}\n")
     with pytest.raises(SettingsError, match="invalid YAML") as error:
         GoogleAuth(path)
+    assert error.value.__context__ is None
     assert str(path) in str(error.value)
-    shown = "".join(traceback.format_exception(error.value))
-    assert "secret-value" not in shown
+    _assert_no_payload(error.value)
 
 
 def test_settings_file_with_an_invalid_date_raises_with_its_path(tmp_path):
@@ -1914,6 +2176,182 @@ def test_settings_file_in_utf16_is_read(tmp_path):
     path = tmp_path / "settings.yaml"
     path.write_bytes("get_refresh_token: true\n".encode("utf-16"))
     assert GoogleAuth(path).settings["get_refresh_token"] is True
+
+
+@pytest.mark.parametrize(
+    "extra", [{}, {"client_config": None}, {"client_config": {}}]
+)
+def test_partial_settings_can_refresh_a_cached_login(
+    extra, tmp_path, monkeypatch, token_endpoint
+):
+    monkeypatch.chdir(tmp_path)
+    auth = GoogleAuth(settings={"get_refresh_token": True, **extra})
+    assert auth.settings["client_config_backend"] == "file"
+    assert auth.settings["client_config_file"] == "client_secrets.json"
+    assert auth.settings["save_credentials"] is False
+    assert auth.settings["oauth_scope"] == [DRIVE_SCOPE]
+
+    path = tmp_path / "user.json"
+    path.write_text(
+        Credentials(
+            None,
+            refresh_token="refresh",
+            client_id="id",
+            client_secret="secret",
+            token_uri=TOKEN_URI,
+        ).to_json()
+    )
+    auth.LoadCredentialsFile(path)
+    auth.Refresh()
+    assert auth.credentials.token == "fresh"
+    assert len(token_endpoint) == 1
+
+
+@pytest.mark.parametrize(
+    ("settings", "field"),
+    [
+        ({"get_refresh_token": "false"}, "get_refresh_token"),
+        ({"service_config": "key.json"}, "service_config"),
+        ({"service_config": []}, "service_config"),
+        (
+            {"service_config": {"client_json_file_path": 123}},
+            "client_json_file_path",
+        ),
+        ({"service_config": {"client_json_dict": "key"}}, "client_json_dict"),
+        ({"client_config": "invalid"}, "client_config"),
+        ({"client_config": {"client_id": 123}}, "client_id"),
+        ({"save_credentials_file": 123}, "save_credentials_file"),
+        ({"save_credentials_dict": "invalid"}, "save_credentials_dict"),
+        ({"save_credentials_key": 123}, "save_credentials_key"),
+    ],
+)
+def test_optional_settings_reject_wrong_types(settings, field):
+    with pytest.raises(InvalidConfigError, match=field):
+        GoogleAuth(settings=settings)
+
+
+def test_optional_settings_preserve_none():
+    service_config = dict.fromkeys(
+        ["client_user_email", "client_json", "client_json_file_path"]
+    )
+    auth = GoogleAuth(
+        settings={
+            "client_config_backend": "service",
+            "service_config": service_config.copy(),
+            "get_refresh_token": None,
+        }
+    )
+    assert auth.settings["service_config"] == service_config
+    assert auth.settings["get_refresh_token"] is None
+
+
+@pytest.mark.parametrize(
+    ("settings", "field"),
+    [
+        ({"client_config_backend": "unknown"}, "client_config_backend"),
+        ({"client_config_backend": ""}, "client_config_backend"),
+        ({"save_credentials_backend": "unknown"}, "save_credentials_backend"),
+        (
+            {"save_credentials": True, "save_credentials_backend": "unknown"},
+            "save_credentials_backend",
+        ),
+    ],
+)
+def test_settings_reject_unknown_backends(settings, field):
+    with pytest.raises(InvalidConfigError, match=f"Unknown {field}"):
+        GoogleAuth(settings=settings)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {},
+        {"save_credentials_backend": "file"},
+        {"save_credentials_backend": "file", "save_credentials": True},
+    ],
+)
+def test_empty_credentials_filename_is_invalid(extra):
+    with pytest.raises(
+        InvalidConfigError, match="save_credentials_file cannot be empty"
+    ):
+        GoogleAuth(settings={"save_credentials_file": "", **extra})
+
+
+@pytest.mark.parametrize(
+    ("settings", "missing"),
+    [
+        (
+            {"client_config_backend": "settings", "client_config": {}},
+            "client_id",
+        ),
+        ({"save_credentials": True}, "save_credentials_backend"),
+        ({"save_credentials_backend": "file"}, "save_credentials_file"),
+        (
+            {
+                "save_credentials_backend": "dictionary",
+                "save_credentials_key": "user",
+            },
+            "save_credentials_dict",
+        ),
+        (
+            {
+                "save_credentials_backend": "dictionary",
+                "save_credentials_dict": {},
+            },
+            "save_credentials_key",
+        ),
+    ],
+)
+def test_selected_backend_requires_its_settings(settings, missing):
+    with pytest.raises(
+        InvalidConfigError, match=f"Missing required setting {missing}"
+    ):
+        GoogleAuth(settings=settings)
+
+
+@pytest.mark.parametrize(
+    "settings", [[], "", 0, False, ["a"], "settings.yaml", 42]
+)
+def test_non_dict_settings_raise_invalid_config(settings):
+    with pytest.raises(InvalidConfigError, match="mapping"):
+        GoogleAuth(settings=settings)
+    with pytest.raises(InvalidConfigError, match="mapping"):
+        ValidateSettings(settings)
+
+
+def test_validate_settings_rejects_none():
+    with pytest.raises(InvalidConfigError, match="mapping"):
+        ValidateSettings(None)
+
+
+def test_validate_settings_reads_each_supplied_key_once():
+    class CountingDict(dict):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.reads = []
+
+        def get(self, key, default=None):
+            self.reads.append(key)
+            return super().get(key, default)
+
+    client = CountingDict(client_id="id", client_secret="secret")
+    cache = {}
+    settings = CountingDict(
+        client_config_backend="settings",
+        client_config=client,
+        save_credentials=True,
+        save_credentials_backend="dictionary",
+        save_credentials_dict=cache,
+        save_credentials_key="user",
+        get_refresh_token=True,
+    )
+    ValidateSettings(settings)
+    assert settings["save_credentials_dict"] is cache
+    for mapping in (settings, client):
+        assert set(mapping) <= set(mapping.reads)
+        assert len(mapping.reads) == len(set(mapping.reads))
+    assert settings["oauth_scope"] == [DRIVE_SCOPE]
+    assert client["token_uri"] == TOKEN_URI
 
 
 CLIENT_SETTINGS = {
@@ -2001,3 +2439,564 @@ def test_authenticate_prints_nothing(mocker, capsys):
     auth.Authenticate("code")
     assert auth.credentials.token == "token"
     assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(
+    "tag", [0xA0000003, 0xA000000C], ids=["junction", "symlink"]
+)
+def test_credentials_reject_windows_links(tmp_path, mocker, tag):
+    path = tmp_path / "user.json"
+    path.write_text('{"token": "original"}')
+    store = CredentialStore(path)
+    info = SimpleNamespace(st_mode=path.stat().st_mode, st_reparse_tag=tag)
+    mocker.patch.object(Path, "lstat", return_value=info)
+    with pytest.raises(InvalidCredentialsError, match="symbolic link"):
+        store.load()
+    with pytest.raises(InvalidCredentialsError, match="symbolic link"):
+        store.save(Credentials("updated"))
+
+
+def test_lock_acquire_reraises_unexpected_os_error(tmp_path, mocker):
+    path = tmp_path / "user.json"
+    path.write_text('{"token": "provisioned"}')
+    store = CredentialStore(path)
+    mocker.patch.object(
+        store.lock, "acquire", side_effect=OSError(errno.EIO, "io failure")
+    )
+    with pytest.raises(OSError) as caught:
+        store.load()
+    assert caught.value.errno == errno.EIO
+
+
+@pytest.mark.parametrize(
+    "change", ["replaced", "missing", "junction", "compressed"]
+)
+def test_windows_checks_the_opened_credentials_file(tmp_path, mocker, change):
+    path = tmp_path / "user.json"
+    path.write_text('{"token": "original"}')
+    store = CredentialStore(path)
+    before = path.lstat()
+    if change == "replaced":
+        other = tmp_path / "other.json"
+        other.touch()
+        after = other.lstat()
+    elif change == "missing":
+        after = FileNotFoundError(path)
+    else:
+        # Compressed files are safe to read. Junctions redirect the path.
+        after = SimpleNamespace(
+            st_mode=before.st_mode,
+            st_ino=before.st_ino,
+            st_dev=before.st_dev,
+            st_reparse_tag=0xA0000003 if change == "junction" else 0x80000017,
+        )
+    mocker.patch("pydrive2._credentials.sys", platform="win32")
+    mocker.patch.object(Path, "lstat", side_effect=[before, after])
+    if change == "compressed":
+        assert store.load().token == "original"
+    else:
+        reason = (
+            "symbolic link"
+            if change == "junction"
+            else "changed while opening"
+        )
+        with pytest.raises(InvalidCredentialsError, match=reason):
+            store.load()
+
+
+def test_command_line_auth_does_not_launch_the_browser(mocker):
+    auth = GoogleAuth(settings=dict(CLIENT_SETTINGS))
+    auth.GetFlow()
+    run_local = mocker.patch.object(
+        auth.flow, "run_local_server", return_value=Credentials("cli-token")
+    )
+    auth.CommandLineAuth()
+    assert run_local.call_args.kwargs["open_browser"] is False
+    assert auth.credentials.token == "cli-token"
+
+
+def test_access_denied_raises_authentication_rejected_and_fs_safe_reason(
+    tmp_path, mocker
+):
+    auth = GoogleAuth(settings=dict(CLIENT_SETTINGS))
+    mocker.patch(
+        "google_auth_oauthlib.flow.InstalledAppFlow.run_local_server",
+        side_effect=oauth2.AccessDeniedError(
+            description="sensitive-oauth-detail"
+        ),
+    )
+    with pytest.raises(AuthenticationRejected) as direct:
+        auth.LocalWebserverAuth(launch_browser=False)
+    assert str(direct.value) == "User rejected authentication"
+
+    with pytest.raises(GDriveAuthError) as wrapped:
+        GDriveFileSystem(
+            "root",
+            client_id="id",
+            client_secret="secret",
+            client_json_file_path=str(tmp_path / "user.json"),
+            skip_instance_cache=True,
+        )
+    assert (
+        str(wrapped.value)
+        == "Failed to authenticate GDrive: the sign-in was rejected"
+    )
+    assert isinstance(wrapped.value.__cause__, AuthenticationRejected)
+
+
+def test_local_webserver_auth_port_exhaustion_and_unexpected_os_error(mocker):
+    auth = GoogleAuth(settings=dict(CLIENT_SETTINGS))
+    auth.GetFlow()
+    run_local = mocker.patch.object(
+        auth.flow,
+        "run_local_server",
+        side_effect=[
+            OSError(errno.EADDRINUSE, "in use"),
+            OSError(errno.EACCES, "permission denied"),
+        ],
+    )
+    with pytest.raises(
+        AuthenticationError,
+        match="Could not bind to any configured OAuth callback port",
+    ):
+        auth.LocalWebserverAuth(
+            port_numbers=[8080, 8090], launch_browser=False
+        )
+    assert [c.kwargs["port"] for c in run_local.call_args_list] == [8080, 8090]
+
+    run_local.reset_mock()
+    run_local.side_effect = [OSError(errno.ENETUNREACH, "network unreachable")]
+    with pytest.raises(OSError) as caught:
+        auth.LocalWebserverAuth(
+            port_numbers=[8080, 8090], launch_browser=False
+        )
+    assert caught.value.errno == errno.ENETUNREACH
+    assert [c.kwargs["port"] for c in run_local.call_args_list] == [8080]
+
+
+def test_get_flow_rewrites_legacy_oob_redirect_uri():
+    auth = GoogleAuth(
+        settings={
+            "client_config_backend": "settings",
+            "client_config": {
+                "client_id": "id",
+                "client_secret": "secret",
+                "redirect_uri": "urn:ietf:wg:oauth:2.0:oob",
+            },
+        }
+    )
+    auth.GetFlow()
+    assert auth.flow.redirect_uri == "http://localhost"
+    query = parse_qs(urlparse(auth.GetAuthUrl()).query)
+    assert query["redirect_uri"] == ["http://localhost"]
+
+
+def test_refresh_without_credentials_or_refresh_token_raises():
+    auth = GoogleAuth(settings_file=None)
+    with pytest.raises(RefreshError, match="No credential to refresh"):
+        auth.Refresh()
+
+    auth.credentials = Credentials("access-only")
+    with pytest.raises(RefreshError, match="No refresh_token found"):
+        auth.Refresh()
+
+
+@pytest.mark.parametrize(
+    "credentials",
+    [None, Credentials("expired", expiry=datetime(2001, 1, 1))],
+    ids=["missing", "expired"],
+)
+def test_authorize_rejects_missing_or_expired_credentials(credentials):
+    auth = GoogleAuth(settings_file=None)
+    auth.credentials = credentials
+    with pytest.raises(
+        AuthenticationError, match="No valid credentials provided to authorize"
+    ):
+        auth.Authorize()
+
+
+def test_pkcs12_requires_the_service_account_email():
+    auth = GoogleAuth(
+        settings={
+            "client_config_backend": "service",
+            "service_config": {"client_pkcs12_file_path": "key.p12"},
+        }
+    )
+    with pytest.raises(
+        InvalidConfigError, match="Missing client_service_email"
+    ):
+        auth.ServiceAuth()
+
+
+def test_pkcs12_without_private_key(tmp_path, mocker):
+    path = tmp_path / "cert-only.p12"
+    path.touch()
+    mocker.patch.object(
+        pkcs12, "load_key_and_certificates", return_value=(None, None, [])
+    )
+    auth = GoogleAuth(
+        settings={
+            "client_config_backend": "service",
+            "service_config": {
+                "client_pkcs12_file_path": str(path),
+                "client_service_email": EMAIL,
+            },
+        }
+    )
+    with pytest.raises(
+        InvalidCredentialsError, match="No private key in PKCS12 file"
+    ):
+        auth.ServiceAuth()
+
+
+@pytest.mark.parametrize("backend", ["file", "dictionary"])
+@pytest.mark.parametrize(
+    ("credentials", "message"),
+    [
+        pytest.param(
+            Credentials("tok", refresh_token="r", client_secret="secret"),
+            "client ID and client secret",
+            id="missing-client-id",
+        ),
+        pytest.param(
+            Credentials("tok", refresh_token="r", client_id="id"),
+            "client ID and client secret",
+            id="missing-client-secret",
+        ),
+        pytest.param(
+            Credentials(None),
+            "No user token to save",
+            id="missing-token",
+        ),
+    ],
+)
+def test_credential_store_save_rejects_incomplete_credentials(
+    tmp_path, backend, credentials, message
+):
+    saved: dict[str, str] = {}
+    path = tmp_path / "user.json"
+    store = CredentialStore(path if backend == "file" else (saved, "user"))
+    with pytest.raises(InvalidCredentialsError, match=message):
+        store.save(credentials)
+    assert not path.exists()
+    assert not saved
+
+
+def test_refresh_after_chdir_updates_explicit_relative_credentials_file(
+    tmp_path, monkeypatch, token_endpoint
+):
+    start, elsewhere = tmp_path / "start", tmp_path / "elsewhere"
+    start.mkdir()
+    elsewhere.mkdir()
+    monkeypatch.chdir(start)
+
+    setup = GoogleAuth(settings_file=None)
+    setup.credentials = Credentials(
+        None,
+        refresh_token="refresh",
+        client_id="id",
+        client_secret="secret",
+        token_uri=TOKEN_URI,
+    )
+    setup.SaveCredentialsFile("creds.json")
+
+    auth = GoogleAuth(settings_file=None)
+    auth.LoadCredentialsFile("creds.json")
+    monkeypatch.chdir(elsewhere)
+    auth.Refresh()
+
+    assert auth.credentials.valid
+    assert len(token_endpoint) == 1
+    assert json.loads((start / "creds.json").read_text())["token"] == "fresh"
+    assert list(elsewhere.iterdir()) == []
+
+
+def test_concurrent_service_auth_authorizes_and_refreshes_once(
+    service_info, mocker, token_endpoint
+):
+    auth = GoogleAuth(
+        settings={
+            "client_config_backend": "service",
+            "service_config": {"client_json_dict": service_info},
+        }
+    )
+    orig_from_info = service_account.Credentials.from_service_account_info
+    created = 0
+    both_building = Barrier(2)
+
+    def build_credentials(*args, **kwargs):
+        nonlocal created
+        created += 1
+        with suppress(BrokenBarrierError):
+            both_building.wait(timeout=0.1)
+        return orig_from_info(*args, **kwargs)
+
+    mocker.patch.object(
+        service_account.Credentials,
+        "from_service_account_info",
+        side_effect=build_credentials,
+    )
+    authorize = mocker.spy(auth, "Authorize")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        calls = [pool.submit(auth.ServiceAuth) for _ in range(2)]
+        for call in calls:
+            call.result()
+
+    assert created == 1
+    assert authorize.call_count == 1
+    assert len(token_endpoint) == 1
+    assert auth.auth_method == "service"
+    _assert_authorized(auth)
+
+
+@pytest.mark.parametrize(
+    "service_config",
+    [{}, {"client_json": "{not-json"}],
+)
+def test_failed_service_auth_does_not_set_auth_method(service_config):
+    auth = GoogleAuth(
+        settings={
+            "client_config_backend": "service",
+            "service_config": service_config,
+        }
+    )
+    with pytest.raises(InvalidConfigError):
+        auth.ServiceAuth()
+    assert auth.auth_method is None
+
+
+def test_concurrent_local_webserver_auth_loads_cache_once(mocker):
+    saved = {}
+    setup = dictionary_cache_auth(saved)
+    setup.credentials = Credentials("cached", expiry=datetime(2099, 1, 1))
+    setup.SaveCredentials()
+
+    auth = dictionary_cache_auth(saved)
+    auth.credentials = None
+    orig_load = auth._load_credentials
+    both_loading = Barrier(2)
+
+    def load_credentials(store):
+        with suppress(BrokenBarrierError):
+            both_loading.wait(timeout=0.1)
+        orig_load(store)
+
+    load = mocker.patch.object(
+        auth, "_load_credentials", side_effect=load_credentials
+    )
+    authorize = mocker.spy(auth, "Authorize")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        calls = [pool.submit(auth.LocalWebserverAuth) for _ in range(2)]
+        for call in calls:
+            call.result()
+
+    assert load.call_count == 1
+    assert authorize.call_count == 1
+    assert auth.credentials.valid
+    _assert_authorized(auth)
+
+
+def test_concurrent_local_webserver_auth_runs_interactive_login_once(mocker):
+    auth = GoogleAuth(settings=dict(CLIENT_SETTINGS))
+    runs = 0
+    both_signing_in = Barrier(2)
+
+    def run_local_server(*args, **kwargs):
+        nonlocal runs
+        runs += 1
+        with suppress(BrokenBarrierError):
+            both_signing_in.wait(timeout=0.1)
+        return Credentials("signed-in", expiry=datetime(2099, 1, 1))
+
+    mocker.patch(
+        "google_auth_oauthlib.flow.InstalledAppFlow.run_local_server",
+        side_effect=run_local_server,
+    )
+    get_flow = mocker.spy(auth, "GetFlow")
+    authorize = mocker.spy(auth, "Authorize")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        calls = [
+            pool.submit(auth.LocalWebserverAuth, launch_browser=False)
+            for _ in range(2)
+        ]
+        for call in calls:
+            call.result()
+
+    assert runs == 1
+    assert get_flow.call_count == 1
+    assert authorize.call_count == 1
+    assert auth.credentials.token == "signed-in"
+    _assert_authorized(auth)
+
+
+def test_load_auth_refreshes_when_token_expires_before_authorize(
+    mocker, token_endpoint
+):
+    class _ExpiringCredentials(Credentials):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._checks = 0
+
+        @property
+        def valid(self):
+            self._checks += 1
+            if self._checks == 1:
+                return True
+            return super().valid
+
+    auth = GoogleAuth(settings_file=None)
+    auth.credentials = _ExpiringCredentials(
+        None,
+        refresh_token="refresh",
+        client_id="id",
+        client_secret="secret",
+        token_uri=TOKEN_URI,
+    )
+    mocker.patch("googleapiclient.http.HttpRequest.execute", return_value={})
+
+    GoogleDrive(auth).GetAbout()
+
+    assert len(token_endpoint) == 1
+    assert auth.credentials.token == "fresh"
+    assert auth.credentials.valid
+    _assert_authorized(auth)
+
+
+def test_loading_an_unreadable_credentials_file_raises_permission_error(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "credentials.json"
+    path.write_text('{"token": "cached"}')
+
+    def deny_open(*args, **kwargs):
+        raise PermissionError(errno.EACCES, "Permission denied", str(path))
+
+    monkeypatch.setattr("pydrive2._credentials.open", deny_open, raising=False)
+    auth = GoogleAuth(settings_file=None)
+    with pytest.raises(PermissionError) as error:
+        auth.LoadCredentialsFile(path)
+    assert not isinstance(error.value, InvalidCredentialsError)
+
+
+def _make_refresh_credentials(kind, service_info, expiry):
+    if kind == "service":
+        creds = service_account.Credentials.from_service_account_info(
+            service_info, scopes=["https://www.googleapis.com/auth/drive"]
+        )
+        creds.token = "old"
+        creds.expiry = expiry
+        return creds
+    return Credentials(
+        "old",
+        refresh_token="refresh",
+        client_id="id",
+        client_secret="secret",
+        token_uri=TOKEN_URI,
+        expiry=expiry,
+    )
+
+
+@pytest.mark.parametrize("kind", ["user", "service"])
+@pytest.mark.parametrize("trigger", ["expired", "401"])
+@pytest.mark.parametrize("pair", ["metadata", "download", "mixed"])
+def test_concurrent_requests_share_one_refresh(
+    service_info, monkeypatch, kind, trigger, pair
+):
+    auth = GoogleAuth(settings_file=None)
+    expiry = datetime(2000 if trigger == "expired" else 2099, 1, 1)
+    auth.credentials = _make_refresh_credentials(kind, service_info, expiry)
+    started = Barrier(2)
+    rejected = Barrier(2)
+    exchanges = []
+
+    def respond(url, headers, body):
+        if url == TOKEN_URI:
+            if kind == "user":
+                # A second exchange with the original token would be rejected.
+                data = body.decode() if isinstance(body, bytes) else body
+                submitted = parse_qs(data)["refresh_token"]
+                if exchanges and submitted == ["refresh"]:
+                    return 400, b'{"error":"invalid_grant"}'
+                assert submitted == ["refresh"]
+            exchanges.append(url)
+            return 200, json.dumps(
+                {
+                    "access_token": "fresh",
+                    "refresh_token": "rotated",
+                    "expires_in": 3600,
+                }
+            ).encode()
+        if headers["authorization"] == "Bearer old":
+            assert trigger == "401"
+            # Both requests must reach Drive before either gets its 401.
+            rejected.wait(timeout=5)
+            return 401, b"unauthorized"
+        assert headers["authorization"] == "Bearer fresh"
+        return 200, b"ok"
+
+    def metadata(self, uri, method="GET", body=None, headers=None, **kwargs):
+        status, content = respond(uri, headers, body)
+        return httplib2.Response({"status": str(status)}), content
+
+    def download(self, request, **kwargs):
+        response = requests.Response()
+        response.status_code, response._content = respond(
+            request.url, request.headers, request.body
+        )
+        return response
+
+    monkeypatch.setattr(httplib2.Http, "request", metadata)
+    monkeypatch.setattr(requests.Session, "send", download)
+
+    def run(transport):
+        url = "https://example.test/file"
+        if transport == "metadata":
+            http = auth.Get_Http_Object()
+            started.wait(timeout=5)
+            data = http.request(url)[1]
+            assert http.credentials is auth.credentials
+            return data
+        session = auth._download_session()
+        started.wait(timeout=5)
+        data = session.get(url).content
+        assert session.credentials is auth.credentials
+        return data
+
+    transports = ("metadata", "download") if pair == "mixed" else (pair, pair)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(run, transports)) == [b"ok", b"ok"]
+    assert len(exchanges) == 1
+    if kind == "user":
+        assert auth.credentials.refresh_token == "rotated"
+
+
+def test_download_retry_keeps_total_deadline(monkeypatch):
+    auth = GoogleAuth(settings_file=None)
+    auth.credentials = Credentials("old")
+    session = auth._download_session()
+    now = 0
+    sent = []
+
+    def send(self, request, **kwargs):
+        nonlocal now
+        now += 3
+        sent.append(request.headers["authorization"])
+        response = requests.Response()
+        response.status_code = 401 if len(sent) == 1 else 200
+        return response
+
+    def refresh(request):
+        auth.credentials.token = "fresh"
+
+    monkeypatch.setattr(
+        "google.auth.transport.requests.time",
+        SimpleNamespace(time=lambda: now),
+    )
+    monkeypatch.setattr(requests.Session, "send", send)
+    monkeypatch.setattr(auth.credentials, "refresh", refresh)
+    with pytest.raises(requests.exceptions.Timeout):
+        session.get("https://example.test/file", max_allowed_time=5)
+    assert sent == ["Bearer old", "Bearer fresh"]
+    assert session.credentials is auth.credentials

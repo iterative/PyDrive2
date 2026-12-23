@@ -29,10 +29,10 @@ dependencies = [
     "google-auth-oauthlib>=1.5.0",
     "filelock>=3.30.0",
     "httplib2>=0.21.0",
-    "oauthlib>=3.0.0",
+    "oauthlib>=3.2.2",
     "PyYAML>=6.0.1",
-    "requests>=2.20.0",
-    "cryptography>=3.4",
+    "requests>=2.32.4",
+    "cryptography>=42.0.4",
     "pywin32>=305; sys_platform == 'win32'",
 ]
 license = "Apache-2.0"
@@ -51,9 +51,9 @@ tests = [
     "timeout-decorator",
     "pytest-mock",
     "pyinstaller",
-    "ruff==0.17.6",
+    "ruff==0.17.8",
 ]
-typing = ["mypy==2.4.1", "types-httplib2", "types-PyYAML"]
+typing = ["mypy==2.5.0", "types-httplib2", "types-PyYAML"]
 
 [project.entry-points.pyinstaller40]
 hook-dirs = "pydrive2.__pyinstaller:get_hook_dirs"
@@ -72,6 +72,10 @@ packages=[
 ]
 
 [tool.setuptools_scm]
+
+[tool.check-wheel-contents]
+# PyInstaller discovers hooks by hyphenated filename, e.g. hook-googleapiclient.py.
+ignore = ["W004"]
 
 [tool.ruff]
 line-length = 79

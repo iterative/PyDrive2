@@ -206,14 +206,19 @@ class DirectoryCache:
         return ids
 
     def has_directory(self, path, mount, *, folders_only=True):
-        # One known folder suffices for exists and makedirs. Operations that
-        # select a specific Drive ID must resolve all same-name matches.
+        # One known folder suffices for folders_only callers (makedirs, mv).
+        # exists() passes folders_only=False so every ancestor sibling must be
+        # verified and a colliding lower-ID file is not missed.
         with self.lock:
             if mount and not self._known_folder_ids(mount, verified=True):
                 return False
             parent_path, _, name = path.rpartition("/")
-            parents = self._known_folder_ids(parent_path, verified=True)
             if not folders_only:
+                _, parents, remaining = self.prefix(
+                    parent_path, self.generation, folders_only=True
+                )
+                if remaining:
+                    return False
                 if len(parents) == 1:
                     return bool(
                         self._folders(parents, name, folders_only=False)
@@ -238,10 +243,11 @@ class DirectoryCache:
                     bool(folder_revisions)
                     and missing_revisions <= folder_revisions
                 )
+            known_parents = self._known_folder_ids(parent_path, verified=True)
             return any(
                 (parent, name) not in self.incomplete
                 and self.children.get(parent, {}).get(name)
-                for parent in parents
+                for parent in known_parents
             )
 
     def first_child_folder(self, parents, name):
@@ -279,6 +285,14 @@ class DirectoryCache:
             for parent in parents:
                 self._listed_parents.pop(parent, None)
                 self._drop_subtrees(self._remove_name(parent, name))
+
+    def refresh(self, path):
+        """Force re-resolution of path and its ancestors without dropping siblings."""
+        with self.lock:
+            self.invalidate(path)
+            while "/" in path:
+                path = path.rpartition("/")[0]
+                self._recheck_path(path)
 
     def removed(self, item_id, path):
         """Discard this folder and recheck any same-name siblings."""
@@ -541,7 +555,7 @@ class KnownFiles:
         """Remember a replacement unless a concurrent mutation overtook it."""
         with self._dirs.lock:
             if observed != self.removal_state:
-                self.recheck(dict.fromkeys((*parents, parent)), path, observed)
+                self.require_lookup(dict.fromkeys((*parents, parent)), path)
                 return
             self.add(parent, path, file_id, mime_type)
 
@@ -551,18 +565,6 @@ class KnownFiles:
         with self._dirs.lock:
             for parent in parents:
                 self._add((parent, name), path, None, None)
-
-    def recheck(self, parents, path, observed):
-        """Request a fresh lookup on parents that have not been detached."""
-        with self._dirs.lock:
-            if observed is None or observed[0] != self._dirs.generation:
-                parents = [
-                    p
-                    for p in parents
-                    if p == self._dirs.root or p in self._dirs.parents
-                ]
-            if parents:
-                self.require_lookup(parents, path)
 
     def found(self, path, match, generation, revision):
         """Publish a lookup unless a folder change or file removal overtook it."""
@@ -699,7 +701,7 @@ class KnownFiles:
                 for other in survivors:
                     self.add(other.parent, path, other.id, other.mime_type)
             else:
-                self.recheck(match.searched, path, match_observed)
+                self.require_lookup(match.searched, path)
             return result
 
     def discard_item(self, item, *, observed=None):
@@ -714,7 +716,14 @@ class KnownFiles:
         )
 
     def discard(
-        self, parent, name, *, file_id=None, aliases_of=None, observed=None
+        self,
+        parent,
+        name,
+        *,
+        file_id=None,
+        aliases_of=None,
+        keep_name=None,
+        observed=None,
     ):
         """Forget a target and advance a current observation past our own removal."""
         with self._dirs.lock:
@@ -728,7 +737,7 @@ class KnownFiles:
                 for key in [
                     k
                     for k, (cached_id, _, _) in self._files.items()
-                    if cached_id == aliases_of
+                    if cached_id == aliases_of and k[1] != keep_name
                 ]:
                     self._forget(key)
             self.revision += 1
