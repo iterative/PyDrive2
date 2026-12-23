@@ -2,7 +2,6 @@
 Drive account.
 """
 
-import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -10,11 +9,11 @@ from googleapiclient.errors import HttpError
 
 from pydrive2.auth import GoogleAuth
 from pydrive2.drive import GoogleDrive
-from pydrive2.files import FOLDER_MIME_TYPE, ApiRequestError
+from pydrive2.files import ApiRequestError
 from pydrive2.test.test_util import (
-    RUN_FOLDER_PREFIX,
     PyDriveRetriableError,
     auth_test_settings,
+    new_run_folder_metadata,
     pydrive_retry,
     remove_old_run_folders,
 )
@@ -78,11 +77,9 @@ def test_sweep_after_a_two_day_old_run_folder_deletes_it_and_keeps_this_one(
     drive = GoogleDrive(service_auth)
     two_days_ago = datetime.now(UTC) - timedelta(days=2)
     old = drive.CreateFile(
-        {
-            "name": RUN_FOLDER_PREFIX + uuid.uuid4().hex,
-            "mimeType": FOLDER_MIME_TYPE,
-            "createdTime": f"{two_days_ago:%Y-%m-%dT%H:%M:%S}Z",
-        }
+        new_run_folder_metadata(
+            createdTime=f"{two_days_ago:%Y-%m-%dT%H:%M:%S}Z"
+        )
     )
     pydrive_retry(old.Upload)
     # Drive answers the upload with the createdTime it stored.

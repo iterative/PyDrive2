@@ -153,11 +153,15 @@ transport instead. Filesystem listings and path lookups now request Drive
 metadata directly. Streaming downloads use Requests and its proxy settings.
 See :doc:`oauth` for CA bundle selection.
 
-Downloads replace the local destination only after a successful transfer
-and any available integrity checks. A failed overwrite leaves the previous
-copy intact. An integrity mismatch raises ``OSError`` with ``errno.EIO``.
+Filesystem downloads (``fs.get()`` and ``fs.get_file()``) replace each local
+file only after its transfer and any available integrity checks succeed.
+A failed overwrite leaves the previous copy intact. An integrity mismatch
+raises ``OSError`` with ``errno.EIO``.
 A successful overwrite replaces a symlink itself and leaves other hard
 links to the old file intact. See :doc:`fsspec` for permissions.
+
+``GoogleDriveFile.GetContentFile()`` writes directly to the destination.
+If a later read fails, the file contains only the chunks already written.
 
 Content download errors
 -----------------------
