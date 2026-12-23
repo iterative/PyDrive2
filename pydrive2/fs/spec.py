@@ -1554,9 +1554,9 @@ class GDriveFileSystem(AbstractFileSystem):
         """Return whether item_id left or is leaving path since since_seq."""
         key = (item_id, path)
         with self._dirs.lock:
-            return key in self._item_busy or (
-                since_seq is not None
-                and self._item_left.get(key, 0) > since_seq
+            return (
+                key in self._item_busy
+                or self._item_left.get(key, 0) > since_seq
             )
 
     @contextmanager
@@ -1588,8 +1588,7 @@ class GDriveFileSystem(AbstractFileSystem):
                         del self._item_busy[key]
                     if claim.changed:
                         self._item_seq += 1
-                        if self._item_scopes:
-                            self._item_left[key] = self._item_seq
+                        self._item_left[key] = self._item_seq
                     if acquired:
                         self._item_cond.notify_all()
 
@@ -2679,7 +2678,7 @@ class GDriveFileSystem(AbstractFileSystem):
         match,
         observed,
         *,
-        replace_seq=None,
+        replace_seq,
     ):
         """Best-effort removal after the replacement is already at the path."""
         with self._claim_item(replaced.id, path, replace_seq) as claim:
@@ -2825,7 +2824,7 @@ class GDriveFileSystem(AbstractFileSystem):
         target_match=None,
         observed=None,
         *,
-        replace_seq=None,
+        replace_seq,
     ):
         src_name = posixpath.basename(path1)
         src_parent = self._parent(path1)
