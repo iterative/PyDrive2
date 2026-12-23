@@ -4405,6 +4405,35 @@ def uploaded_file(name, data):
     }
 
 
+@pytest.mark.parametrize("replace", [False, True])
+def test_upload_retries_token_refresh_before_sending_media(
+    mock_drive, mocker, replace
+):
+    credentials = Credentials("initial", refresh_token="test-refresh")
+    completed = uploaded_file("note", b"data")
+    drive, requests = mock_drive(
+        response(completed), response(completed), credentials=credentials
+    )
+    fs = filesystem(drive)
+    if replace:
+        fs.pipe_file("root/note", b"data")
+    credentials.token = None
+
+    def refresh(request):
+        if attempts.call_count == 1:
+            raise TransportError("unavailable")
+        credentials.token = "refreshed"
+
+    attempts = mocker.patch.object(credentials, "refresh", side_effect=refresh)
+    sleep = mocker.patch("time.sleep")
+    fs.pipe_file("root/note", b"data")
+    assert attempts.call_count == 2
+    sleep.assert_called_once()
+    assert [r[1] for r in requests] == (
+        ["POST", "PATCH"] if replace else ["POST"]
+    )
+
+
 def test_expired_upload_recovers_a_completed_create(
     mock_drive, mocker, upload_stream
 ):

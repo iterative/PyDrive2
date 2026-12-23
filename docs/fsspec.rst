@@ -323,7 +323,9 @@ result when Drive receives it twice. A removal that finds the file already
 gone on a repeat is done.
 
 The HTTP library can itself send a request again when a connection closes
-before any answer arrives. A permanent removal that worked can then end in
+before any answer arrives. If it repeats a small file creation, the
+filesystem has no chance to check for a completed upload first. This can
+leave two files. A permanent removal that worked can then end in
 ``FileNotFoundError``.
 
 Authentication

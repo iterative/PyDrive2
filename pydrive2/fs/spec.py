@@ -44,6 +44,7 @@ from pydrive2.auth import (
     GoogleAuth,
     InvalidCredentialsError,
     RefreshError,
+    _sign_in_if_expired,
 )
 from pydrive2.drive import GoogleDrive
 from pydrive2.files import (
@@ -948,6 +949,13 @@ class _UploadSession:
         self.recover = recover
         self.outcome_unknown = False
         self.restarts = 0
+
+    def upload(self, item):
+        # Retry sign-in separately. Repeating the whole upload could create
+        # a second file before we check whether the first request succeeded.
+        if item.auth.access_token_expired:
+            _gdrive_retry(_sign_in_if_expired)(item.auth)
+        item._Upload(None, None, retry=self)
 
     def __call__(self, execute, request):
         self.initial = request
@@ -2375,7 +2383,7 @@ class GDriveFileSystem(AbstractFileSystem):
         item = self.client.CreateFile(metadata)
         item.content = stream
         try:
-            item._Upload(None, None, retry=_UploadSession())
+            _UploadSession().upload(item)
         except ApiRequestError as exc:
             if exc.error.get("code") == 403 and (
                 exc.GetField("reason")
@@ -2420,7 +2428,7 @@ class GDriveFileSystem(AbstractFileSystem):
         def recover():
             return self._find_uploaded_file(name, parent_id, stream)
 
-        item._Upload(None, None, retry=_UploadSession(recover))
+        _UploadSession(recover).upload(item)
         return item
 
     def _find_uploaded_file(self, name, parent_id, stream):

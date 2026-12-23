@@ -139,16 +139,18 @@ _auth_creation_lock = threading.Lock()
 
 
 def _sign_in_if_expired(auth):
-    if not auth.access_token_expired:
-        return
-    if auth.credentials is not None and not isinstance(
-        auth.credentials, user_credentials.Credentials
-    ):
-        auth._refresh_if_expired()
-    elif auth.credentials is None and auth.auth_method == "service":
-        auth.ServiceAuth()
-    else:
-        auth.LocalWebserverAuth()
+    # Check again inside the lock in case another thread signed in.
+    with auth._refresh_lock:
+        if not auth.access_token_expired:
+            return
+        if auth.credentials is not None and not isinstance(
+            auth.credentials, user_credentials.Credentials
+        ):
+            auth._refresh_if_expired()
+        elif auth.credentials is None and auth.auth_method == "service":
+            auth.ServiceAuth()
+        else:
+            auth.LocalWebserverAuth()
 
 
 def LoadAuth(decoratee):
@@ -168,9 +170,7 @@ def LoadAuth(decoratee):
                     self.auth = GoogleAuth()
         # Re-create access token if it expired.
         if self.auth.access_token_expired:
-            # A second thread waits here until the first has signed in.
-            with self.auth._refresh_lock:
-                _sign_in_if_expired(self.auth)
+            _sign_in_if_expired(self.auth)
 
         # Initialise service if not built yet.
         if self.auth.service is None:
