@@ -369,14 +369,28 @@ def _http_error(response, uri):
     return errors.HttpError(resp, content, uri=uri)
 
 
+def _is_identity_encoding(response):
+    """Whether the response body is sent without content decoding."""
+    encoding = (
+        (response.headers.get("content-encoding") or "").strip(" \t").lower()
+    )
+    return encoding in ("", "identity")
+
+
 def _range_answer(response):
-    """The first byte and the total size in a 206 answer, else None."""
-    if response.status_code != 206:
+    """The first byte, last byte, and total size in a 206 answer, else None."""
+    if response.status_code != 206 or not _is_identity_encoding(response):
         return None
     match = re.fullmatch(
-        r"bytes (\d+)-\d+/(\d+)", response.headers.get("content-range", "")
+        r"bytes ([0-9]+)-([0-9]+)/([0-9]+)",
+        (response.headers.get("content-range") or "").strip(" \t"),
     )
-    return (int(match[1]), int(match[2])) if match else None
+    if not match:
+        return None
+    start, end, total = int(match[1]), int(match[2]), int(match[3])
+    if not (start <= end < total):
+        return None
+    return (start, end, total)
 
 
 class _MediaStream:
@@ -400,7 +414,8 @@ class _MediaStream:
         self._chunksize = chunksize
         self._timeout = timeout
         self._response = None
-        self.size = None
+        self._response_end: int | None = None
+        self.size: int | None = None
         self.progress = 0
         self.done = False
         self._pieces: Iterator[bytes] | None = self._open()
@@ -417,59 +432,90 @@ class _MediaStream:
             timeout=self._timeout,
             verify=self._session.verify,
         )
-        if self.progress:
-            if response.status_code not in (200, 206, 404, 410, 416):
+        try:
+            self._response = response
+            expected = (
+                (200, 206, 404, 410, 416) if self.progress else (200, 206)
+            )
+            if response.status_code not in expected:
                 raise ApiRequestError(_http_error(response, self._uri))
-            answer = _range_answer(response)
-            if (
-                answer is None
-                or answer[0] != self.progress
-                or (self.size is not None and answer[1] != self.size)
-            ):
-                response.close()
-                raise OSError(
-                    errno.EIO,
-                    "Drive cannot continue this download from byte "
-                    f"{self.progress}; it changed or must start over",
-                )
-            self.size = answer[1]
-        else:
-            if response.status_code not in (200, 206):
-                raise ApiRequestError(_http_error(response, self._uri))
-            length = response.headers.get("content-length")
-            self.size = int(length) if length else None
-        self._response = response
-        return response.iter_content(self._chunksize)
+            size: int | None
+            response_end: int | None
+            if self.progress or response.status_code == 206:
+                answer = _range_answer(response)
+                if (
+                    answer is None
+                    or answer[0] != self.progress
+                    or (
+                        self.progress
+                        and self.size is not None
+                        and answer[2] != self.size
+                    )
+                ):
+                    message = (
+                        "Drive cannot continue this download from byte "
+                        f"{self.progress}; it changed or must start over"
+                        if self.progress
+                        else "Drive returned an unexpected partial response "
+                        "for the start of this download"
+                    )
+                    raise OSError(errno.EIO, message)
+                _, end, size = answer
+                response_end = end + 1
+            elif _is_identity_encoding(response):
+                length = response.headers.get("content-length")
+                if length and not re.fullmatch(r"[0-9]+", length.strip(" \t")):
+                    raise ValueError(f"Invalid Content-Length: {length!r}")
+                size = response_end = int(length) if length else None
+            else:
+                size = response_end = None
+            pieces = response.iter_content(self._chunksize)
+            self.size = size
+            self._response_end = response_end
+            return pieces
+        except BaseException:
+            self.close()
+            raise
 
     def read(self):
         """Return the next piece of up to chunksize bytes, or None at the end."""
         if self.done:
             return None
-        if self._pieces is None:
-            self._pieces = self._open()
         try:
+            if self._pieces is None:
+                self._pieces = self._open()
             piece = next(self._pieces, None)
-            if piece is None and self.progress < (self.size or 0):
-                raise ConnectionError(
-                    f"The download ended after {self.progress} of "
-                    f"{self.size} bytes"
+            if piece is None:
+                if self.progress < (self.size or 0):
+                    raise ConnectionError(
+                        f"The download ended after {self.progress} of "
+                        f"{self.size} bytes"
+                    )
+                self.done = True
+                self.close()
+                return None
+            next_progress = self.progress + len(piece)
+            if (
+                self._response_end is not None
+                and next_progress > self._response_end
+            ):
+                raise OSError(
+                    errno.EIO,
+                    "Drive sent more bytes than declared for this download "
+                    f"({next_progress} > {self._response_end})",
                 )
-        except Exception:
-            # A broken response cannot go on, so the next read opens another.
+            self.progress = next_progress
+            return piece
+        except BaseException:
             self.close()
             raise
-        if piece is None:
-            self.close()
-            self.done = True
-            return None
-        self.progress += len(piece)
-        return piece
 
     def close(self):
         """Release the connection."""
-        if self._response is not None:
-            self._response.close()
-        self._response = self._pieces = None
+        response = self._response
+        self._response = self._pieces = self._response_end = None
+        if response is not None:
+            response.close()
 
 
 class _FileState:
