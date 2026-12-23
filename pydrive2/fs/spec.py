@@ -20,7 +20,7 @@ from dataclasses import dataclass, field, replace
 from functools import wraps
 from glob import has_magic
 from http.client import HTTPException, IncompleteRead
-from itertools import count, islice, pairwise
+from itertools import count, groupby, islice, pairwise
 from operator import attrgetter
 from weakref import WeakValueDictionary
 
@@ -95,10 +95,7 @@ _LIST_ALL_SCOPES = {
     for suffix in ("", ".readonly", ".metadata", ".metadata.readonly")
 }
 _APP_DATA_SCOPES = {_DRIVE_SCOPE + ".appdata", _DRIVE_SCOPE + ".appfolder"}
-_EXPORT_REFUSALS = _EXPORT_FORMAT_REFUSALS | {
-    "cannotDownloadFile",
-    "exportSizeLimitExceeded",
-}
+_EXPORT_REFUSALS = _EXPORT_FORMAT_REFUSALS | {"cannotDownloadFile"}
 # rclone's default --drive-export-formats: the extension and export type.
 _EXPORT_FORMATS = {
     "application/vnd.google-apps.document": (
@@ -211,11 +208,9 @@ class _GetCall:
     explicit_sources: set[str]
     refused_exports: list[str] | None
     local_root: str | None = None
-    written_files: set[str] = field(default_factory=set)
-    written_dirs: set[str] = field(default_factory=set)
-    file_ids: set[tuple[int, int]] = field(default_factory=set)
-    dir_ids: set[tuple[int, int]] = field(default_factory=set)
-    skipped_dirs: dict[str, set[str]] = field(default_factory=dict)
+    written_files: set[str | tuple[int, int]] = field(default_factory=set)
+    written_dirs: set[str | tuple[int, int]] = field(default_factory=set)
+    skipped_dirs: set[str] = field(default_factory=set)
     # Aliases belong to this download. Never publish them in the directory
     # cache used to resolve uploads, moves and deletes.
     linked_dirs: dict[str, dict[str, _LinkedDirectory]] = field(
@@ -471,51 +466,26 @@ class _GetCall:
                     rows.append(item)
                 yield parent, rows, complete
 
-    def is_under_skipped_dir(self, rpath, lpath):
+    def is_under_skipped_dir(self, lpath):
+        # Flattened children with a different local destination can still fit.
         if not self.skipped_dirs:
             return False
-        # A flattened list can still save a child outside the blocked folder.
-        parents = set(
-            _local_ancestors(os.path.normcase(os.path.abspath(lpath)))
-        )
-        return any(
-            not parents.isdisjoint(self.skipped_dirs.get(parent, ()))
-            for parent in _ancestors(rpath)
+        parent = os.path.normcase(os.path.realpath(os.path.dirname(lpath)))
+        return parent in self.skipped_dirs or not self.skipped_dirs.isdisjoint(
+            _local_ancestors(parent)
         )
 
-    def has_local_collision(self, lpath, *, for_dir=False):
-        abs_path = os.path.abspath(lpath)
-        local_key = os.path.normcase(abs_path)
-        if local_key in self.written_files or (
-            not for_dir and local_key in self.written_dirs
-        ):
-            return True
-        # The volume may ignore case even when normcase preserves it.
-        if not (self.written_files or (not for_dir and self.dir_ids)):
-            return False
-        try:
-            existing = os.lstat(abs_path)
-        except (FileNotFoundError, NotADirectoryError):
-            return False
-        if not existing.st_ino:
-            return False
-        file_id = (existing.st_dev, existing.st_ino)
-        return file_id in self.file_ids or (
-            not for_dir and file_id in self.dir_ids
-        )
+    def skip_directory(self, rpath, path):
+        key = os.path.normcase(path)
+        if key not in self.skipped_dirs:
+            self.skipped_dirs.add(key)
+            logger.warning(
+                "Skipping %s: another item was saved as %s", rpath, path
+            )
 
     def record_dir(self, path):
-        key = os.path.normcase(path)
-        if key in self.written_dirs:
-            return
-        self.written_dirs.add(key)
-        info = os.lstat(path)
-        if info.st_ino:
-            self.dir_ids.add((info.st_dev, info.st_ino))
-        if stat.S_ISLNK(info.st_mode):
-            target = os.stat(path)
-            if target.st_ino:
-                self.dir_ids.add((target.st_dev, target.st_ino))
+        if os.path.normcase(path) not in self.written_dirs:
+            self.written_dirs.update(_local_keys(path))
 
     def record_parents(self, path, created):
         for directory in created:
@@ -524,21 +494,16 @@ class _GetCall:
         if self.local_root is None:
             return
         ancestors: list[str] = []
-        for directory in _local_ancestors(os.path.abspath(path)):
+        for directory in _local_ancestors(path):
             if os.path.normcase(directory) == self.local_root:
                 for ancestor in ancestors:
                     self.record_dir(ancestor)
                 break
             ancestors.append(directory)
 
-    def record_file(self, lpath, destination, created):
-        abs_path = os.path.abspath(lpath)
-        self.written_files.add(os.path.normcase(abs_path))
-        self.written_files.add(os.path.normcase(destination))
-        saved = os.lstat(destination)
-        if saved.st_ino:
-            self.file_ids.add((saved.st_dev, saved.st_ino))
-        self.record_parents(abs_path, created)
+    def record_file(self, destination, created):
+        self.written_files.update(_local_keys(destination))
+        self.record_parents(destination, created)
 
 
 class _RecursiveDownload(AbstractFileSystem):
@@ -1037,13 +1002,23 @@ def _destination_mode(path):
     return mode
 
 
+def _local_keys(path):
+    """Check both the name and inode on case-insensitive volumes."""
+    keys: set[str | tuple[int, int]] = {os.path.normcase(path)}
+    with suppress(FileNotFoundError, NotADirectoryError):
+        info = os.lstat(path)
+        if info.st_ino:
+            keys.add((info.st_dev, info.st_ino))
+    return keys
+
+
 def _missing_parents(path, call):
-    """Return missing parents, or None if an earlier download blocks them."""
+    """Return missing parents or the path of a file blocking the download."""
     missing = []
-    for parent in _local_ancestors(os.path.abspath(path)):
+    for parent in _local_ancestors(path):
         key = os.path.normcase(parent)
         if call and key in call.written_files:
-            return None
+            return parent
         if call and key in call.written_dirs:
             break
         try:
@@ -1052,16 +1027,14 @@ def _missing_parents(path, call):
             # A non-directory ancestor can appear as a missing path on Windows.
             missing.append(parent)
             continue
-        if stat.S_ISDIR(info.st_mode) or (
-            stat.S_ISLNK(info.st_mode) and os.path.isdir(parent)
-        ):
+        if stat.S_ISDIR(info.st_mode):
             break
         if (
             call
             and info.st_ino
-            and (info.st_dev, info.st_ino) in call.file_ids
+            and (info.st_dev, info.st_ino) in call.written_files
         ):
-            return None
+            return parent
         raise NotADirectoryError(
             errno.ENOTDIR, os.strerror(errno.ENOTDIR), path
         )
@@ -1148,6 +1121,38 @@ def _wrap_errors(client_json=False):
         ) from exc
 
 
+def _validate_cache_segment(value: object, label: str) -> str:
+    """Validate a single path segment used in the local token cache."""
+    if (
+        not isinstance(value, str)
+        or not value
+        # Also rejects ".", "..", and Windows trailing-dot/space names.
+        or value.endswith((".", " "))
+        or "/" in value
+        or "\\" in value
+        or ":" in value
+        or "\x00" in value
+    ):
+        raise ValueError(
+            f"Invalid {label}: {value!r} must be a single path segment"
+        )
+    return value
+
+
+def _ensure_private_dir(path: str) -> None:
+    try:
+        os.makedirs(path, mode=0o700)
+    except OSError as exc:
+        # Read-only mounts can report EROFS before EEXIST for an existing dir.
+        if (
+            isinstance(exc, FileExistsError) or exc.errno == errno.EROFS
+        ) and os.path.isdir(path):
+            return
+        raise
+    if os.name != "nt":
+        os.chmod(path, 0o700)
+
+
 def _client_auth(
     client_id=None,
     client_secret=None,
@@ -1165,14 +1170,17 @@ def _client_auth(
     else:
         creds_file = client_json_file_path
         if not creds_file:
-            cache_dir = os.path.join(
-                _user_cache_dir("pydrive2fs"),
-                "v2",
-                client_id,
-            )
-            os.makedirs(cache_dir, exist_ok=True)
+            client_id = _validate_cache_segment(client_id, "client_id")
+            if profile is None or (isinstance(profile, str) and not profile):
+                profile = "default"
+            profile = _validate_cache_segment(profile, "profile")
 
-            profile = profile or "default"
+            cache_root = _user_cache_dir("pydrive2fs")
+            v2_dir = os.path.join(cache_root, "v2")
+            cache_dir = os.path.join(v2_dir, client_id)
+            for directory in (cache_root, v2_dir, cache_dir):
+                _ensure_private_dir(directory)
+
             creds_file = os.path.join(cache_dir, f"{profile}.json")
 
         save_settings = {
@@ -1279,7 +1287,7 @@ class GDriveFileSystem(AbstractFileSystem):
             and token refreshes when the filesystem signs in itself. None
             waits without a limit. A google_auth passed in keeps its own.
         :type http_timeout: float | None.
-        :raises: GDriveAuthError
+        :raises: GDriveAuthError, ValueError
         """
         super().__init__(**kwargs)
         self.path = path
@@ -1381,11 +1389,17 @@ class GDriveFileSystem(AbstractFileSystem):
 
     def invalidate_cache(self, path=None):
         base = self._split_mounted_path(path)[1] if path else ""
+        self._invalidate_cache(path, base)
+
+    def _invalidate_cache(self, path, base, *, refresh=False):
         super().invalidate_cache(path)
         with self._dirs.lock:
             if not base:
                 self._root_metadata = {}
-            self._dirs.invalidate(base)
+            if refresh:
+                self._dirs.refresh(base)
+            else:
+                self._dirs.invalidate(base)
 
     def _forget_removed(self, item_id, path, *, is_folder, file=None):
         with self._dirs.lock:
@@ -1845,7 +1859,9 @@ class GDriveFileSystem(AbstractFileSystem):
         root, base = self._split_mounted_path(path)
         cached = base and self._dirs.has_directory(base, self.base)
         if not cached and root not in _ROOT_ALIASES:
-            metadata = self._get_root_metadata(root, fresh=True)
+            # Check the mount itself on request. For children, reuse its
+            # metadata just as uploads do, avoiding a GET per directory.
+            metadata = self._get_root_metadata(root, fresh=not base)
             if metadata.get("mimeType") != FOLDER_MIME_TYPE:
                 if base:
                     raise NotADirectoryError(
@@ -1866,15 +1882,17 @@ class GDriveFileSystem(AbstractFileSystem):
         if not leaf.folders or (not exist_ok and not created):
             raise FileExistsError(path)
 
-    def exists(self, path):
+    def exists(self, path, refresh=False, **kwargs):
         root, base = self._split_mounted_path(path)
-        if base and self._dirs.has_directory(
+        if refresh:
+            self._invalidate_cache(path, base, refresh=True)
+        elif base and self._dirs.has_directory(
             base, self.base, folders_only=False
         ):
             return True
         try:
             if not base and root not in _ROOT_ALIASES:
-                self.info(path)
+                self.info(path, **kwargs)
             else:
                 with _translate_not_found(path):
                     self._get_item_id(path)
@@ -1883,8 +1901,10 @@ class GDriveFileSystem(AbstractFileSystem):
         else:
             return True
 
-    def info(self, path):
+    def info(self, path, refresh=False, **kwargs):
         bucket, base = self._split_mounted_path(path)
+        if refresh:
+            self._invalidate_cache(path, base, refresh=True)
         if not base and bucket not in _ROOT_ALIASES:
             gdrive_file = self._get_root_metadata(
                 path,
@@ -1903,18 +1923,17 @@ class GDriveFileSystem(AbstractFileSystem):
             return item.entry(name)
         else:
             with _translate_not_found(path):
-                item_id = self._get_item_id(path)
-                gdrive_file = self.client.CreateFile({"id": item_id})
+                gdrive_file = self.client.CreateFile({"id": bucket})
                 _gdrive_retry_repeatable(gdrive_file.FetchMetadata)(
                     fields=_INFO_FIELDS
                 )
 
-        return _file_entry(
-            posixpath.join(bucket, base).rstrip("/"), gdrive_file
-        )
+        return _file_entry(bucket, gdrive_file)
 
-    def ls(self, path, detail=False):
+    def ls(self, path, detail=False, refresh=False, **kwargs):
         bucket, base = self._split_mounted_path(path)
+        if refresh:
+            self._invalidate_cache(path, base, refresh=True)
 
         root_path = posixpath.join(bucket, base)
         if not base and bucket not in _ROOT_ALIASES:
@@ -2055,11 +2074,10 @@ class GDriveFileSystem(AbstractFileSystem):
         ) is getattr(GDriveFileSystem, name)
 
     def glob(self, path, maxdepth=None, **kwargs):
-        active = _TRANSFER_LISTING.get()
         if (
-            active is not None
-            and active[0] is self
-            and not kwargs.get("detail")
+            not kwargs.get("detail")
+            and isinstance(path, str)
+            and has_magic(self._strip_protocol(path))
             and self._uses_default("find")
         ):
             # fsspec's path-only glob asks find(detail=True) to identify dirs.
@@ -2076,6 +2094,7 @@ class GDriveFileSystem(AbstractFileSystem):
             detail,
             glob_types_only=kwargs.get("_glob_types_only", False),
             call=kwargs.get("_get_call"),
+            refresh=kwargs.get("refresh", False),
         )
 
     def _find(
@@ -2088,6 +2107,7 @@ class GDriveFileSystem(AbstractFileSystem):
         directory_suffix="",
         call=None,
         glob_types_only=False,
+        refresh=False,
     ):
         # PyDrive2 1.x took detail as the second argument, and True is 1.
         if isinstance(maxdepth, bool):
@@ -2112,6 +2132,8 @@ class GDriveFileSystem(AbstractFileSystem):
             item = call.linked_files[start]
             return {start: item.entry(start)} if detail else [start]
         else:
+            if refresh:
+                self._invalidate_cache(path, base, refresh=True)
             resolver = self._resolver()
             try:
                 last, match = resolver._walk(
@@ -2160,7 +2182,7 @@ class GDriveFileSystem(AbstractFileSystem):
                         None, dict(metadata, id=root, name=root)
                     )
                     match = _PathMatch([], [item])
-        file = min(match.files, key=lambda item: item.id, default=None)
+        file = min(match.files, key=attrgetter("id"), default=None)
         if not match.folders:
             if file is None:
                 return {} if detail else []
@@ -2261,7 +2283,9 @@ class GDriveFileSystem(AbstractFileSystem):
             contents.sort(key=lambda entry: entry["name"])
             return {entry["name"]: entry for entry in _drain(contents)}
         contents.sort()
-        return contents
+        # Deduplicate after sorting; the walk above still records every Drive ID
+        # in transfer listings and the directory cache without a per-folder sort.
+        return [name for name, _ in groupby(contents)]
 
     def _plan_transfer(
         self, source, recursive, maxdepth, *, download, **kwargs
@@ -2859,7 +2883,7 @@ class GDriveFileSystem(AbstractFileSystem):
             recursive,
             {self._canonical_path(p) for p in sources} if recursive else set(),
             [] if on_error == "raise" else None,
-            os.path.normcase(os.path.abspath(raw_lpath))
+            os.path.normcase(os.path.realpath(make_path_posix(raw_lpath)))
             if raw_lpath
             else None,
         )
@@ -2887,23 +2911,22 @@ class GDriveFileSystem(AbstractFileSystem):
         if call is None:
             os.makedirs(lpath, exist_ok=True)
             return
-        created = _missing_parents(lpath, call)
-        if created is None or call.has_local_collision(lpath, for_dir=True):
-            logger.warning(
-                "Skipping %s: another item was saved as %s", rpath, lpath
-            )
-            call.skipped_dirs.setdefault(rpath, set()).add(
-                os.path.normcase(os.path.abspath(lpath))
-            )
+        directory = os.path.realpath(lpath)
+        created = _missing_parents(directory, call)
+        if isinstance(created, str):
+            call.skip_directory(rpath, created)
             return
-        os.makedirs(lpath, exist_ok=True)
-        call.record_dir(os.path.abspath(lpath))
-        call.record_parents(lpath, created)
+        if not call.written_files.isdisjoint(_local_keys(directory)):
+            call.skip_directory(rpath, directory)
+            return
+        os.makedirs(directory, exist_ok=True)
+        call.record_dir(directory)
+        call.record_parents(directory, created)
 
     def _get_readable_file(self, rpath, lpath, callback, block_size, call):
         if call:
             rpath = self._canonical_path(rpath)
-            if call.is_under_skipped_dir(rpath, lpath):
+            if call.is_under_skipped_dir(lpath):
                 return
         discovered = (
             call
@@ -2933,12 +2956,19 @@ class GDriveFileSystem(AbstractFileSystem):
             ):
                 lpath += download.extension
         destination = _download_path(lpath)
-        created = _missing_parents(lpath, call)
-        if created is None or (call and call.has_local_collision(lpath)):
-            logger.warning(
-                "Skipping %s: another item was saved as %s", rpath, lpath
-            )
-            return
+        created = _missing_parents(destination, call)
+        if call:
+            if isinstance(created, str):
+                call.skip_directory(rpath, created)
+                return
+            keys = _local_keys(destination)
+            if not call.written_files.isdisjoint(
+                keys
+            ) or not call.written_dirs.isdisjoint(keys):
+                logger.warning(
+                    "Skipping %s: another item was saved as %s", rpath, lpath
+                )
+                return
         _destination_mode(destination)
         checked = download.checksum is not None
         with (
@@ -2962,7 +2992,7 @@ class GDriveFileSystem(AbstractFileSystem):
                     rpath,
                 )
         if call is not None:
-            call.record_file(lpath, destination, created)
+            call.record_file(destination, created)
 
     @staticmethod
     def _write_download(stream, lpath, callback, hash_content):
@@ -3044,7 +3074,12 @@ class GDriveFileSystem(AbstractFileSystem):
         """
         # File and directory keys are distinct even when Drive gives them the same name.
         found = self._find(
-            path, maxdepth, withdirs and not total, True, directory_suffix="/"
+            path,
+            maxdepth,
+            withdirs and not total,
+            True,
+            directory_suffix="/",
+            refresh=kwargs.get("refresh", False),
         )
         if total:
             return sum(entry["size"] or 0 for entry in found.values())
@@ -3073,10 +3108,13 @@ class GDriveFileSystem(AbstractFileSystem):
                 and not self._root_metadata.get("mimeType")
             )
             try_media_first = cold_id and not empty and not need_size
+            # Drive serves a trashed file by its ID, so ranged reads by ID do too.
             download = (
                 _Download(path, root)
                 if try_media_first
-                else self._readable(path, need_size=need_size)
+                else self._readable(
+                    path, allow_trashed=True, need_size=need_size
+                )
             )
             if empty:
                 return b""
@@ -3112,7 +3150,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 except ApiRequestError as error:
                     if not try_media_first or not error._is_media_refusal():
                         raise
-                    download = self._readable(path)
+                    download = self._readable(path, allow_trashed=True)
                     if download.shortcut and not download.export_type:
                         return read_range(download)
                     if not download.export_type:
