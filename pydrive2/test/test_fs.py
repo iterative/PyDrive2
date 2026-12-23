@@ -1210,7 +1210,7 @@ def test_du_counts_a_file_and_the_contents_of_a_same_name_folder(
     assert fs.du(path) == 9
 
 
-def test_cp_file_copies_a_google_doc_which_drive_gives_its_own_id(
+def test_cp_file_copies_a_google_doc(
     fs, fs_factory, remote_dir, workspace_files
 ):
     fs.makedirs(remote_dir)

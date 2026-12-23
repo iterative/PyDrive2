@@ -946,6 +946,7 @@ class _UploadSession:
 
     def __init__(self, recover=None):
         self.recover = recover
+        self.outcome_unknown = False
         self.restarts = 0
 
     def __call__(self, execute, request):
@@ -973,8 +974,10 @@ class _UploadSession:
         if self.request.resumable is not None:
             # A live session can tell us whether the upload finished.
             return restart
-        # A rate limit rejected the request before creating the file.
-        return not isinstance(exc, ApiRequestError) or exc.error["code"] >= 500
+        # A rate limit only rules out a create on the current attempt.
+        if not isinstance(exc, ApiRequestError) or exc.error["code"] >= 500:
+            self.outcome_unknown = True
+        return self.outcome_unknown
 
 
 def _destination_mode(path):
@@ -2430,8 +2433,6 @@ class GDriveFileSystem(AbstractFileSystem):
         checksum = None
         for item in self._query_children([parent_id], [name], fields=fields):
             if item["name"] != name or not item.get("md5Checksum"):
-                continue
-            if item.get("mimeType", "").startswith(_WORKSPACE_TYPE_PREFIX):
                 continue
             if item.get("size") != size:
                 continue

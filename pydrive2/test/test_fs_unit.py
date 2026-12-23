@@ -2391,7 +2391,7 @@ def test_third_delete_conflict_reaches_the_caller(
     ("trash_only", "code", "reason"),
     [
         (True, 409, "conflict"),
-        (False, 409, "fileIdInUse"),
+        (False, 409, "otherReason"),
         (False, 400, "badRequest"),
     ],
 )
@@ -4344,6 +4344,42 @@ def test_upload_only_resets_retries_after_new_progress(
     assert initial == advanced < expired < repeated
 
 
+@pytest.mark.parametrize("connection_error", [False, True])
+def test_upload_progress_restores_retry_budget(
+    mock_drive, mocker, monkeypatch, connection_error
+):
+    upload_in_parts(monkeypatch, PART)
+    sleep = mocker.patch("time.sleep")
+    # Each burst fits one retry budget, but the two together exceed it.
+    count = 2 if connection_error else 10
+    failures = (
+        []
+        if connection_error
+        else [error_response(503, "backendError")] * count
+    )
+    second = ({"status": "308", "range": f"bytes=0-{2 * PART - 1}"}, "")
+    attempts = iter(
+        [False, *([True] * count), False, *([True] * count), False]
+    )
+
+    def interrupt(request):
+        if connection_error and request[1] == "PUT" and next(attempts):
+            raise ConnectionResetError
+
+    drive, requests = mock_drive(
+        SESSION,
+        ACK,
+        *failures,
+        second,
+        *failures,
+        UPLOADED,
+        on_request=interrupt,
+    )
+    filesystem(drive).upload_fobj(io.BytesIO(bytes(3 * PART)), "root/large")
+    assert sleep.call_count == 2 * count
+    assert [r[1] for r in requests].count("POST") == 1
+
+
 def test_upload_exhausting_chunk_retries_does_not_restart(
     mock_drive, mocker, upload_stream
 ):
@@ -4387,6 +4423,21 @@ def test_expired_upload_recovers_a_completed_create(
     assert requests[-2][3]["Content-Range"] == f"bytes */{PART + 4}"
 
 
+def test_rate_limit_does_not_clear_an_earlier_uncertain_create(
+    mock_drive, mocker
+):
+    mocker.patch("time.sleep")
+    attempts, fail = fail_requests({1}, ConnectionResetError())
+    drive, _ = mock_drive(
+        listing(),
+        error_response(429, "rateLimitExceeded"),
+        listing(uploaded_file("note", b"data")),
+        on_request=fail,
+    )
+    filesystem(drive).pipe_file("root/note", b"data")
+    assert [r[1] for r in attempts] == ["POST", "GET", "POST", "GET"]
+
+
 def test_upload_retries_create_if_only_unrelated_items_exist(
     mock_drive, mocker
 ):
@@ -4396,7 +4447,7 @@ def test_upload_retries_create_if_only_unrelated_items_exist(
     drive, _ = mock_drive(
         listing(
             dict(completed, name="NOTE", id="case"),
-            dict(completed, id="shortcut", mimeType=SHORTCUT_MIME_TYPE),
+            {"name": "note", "id": "shortcut", "mimeType": SHORTCUT_MIME_TYPE},
             dict(completed, id="other", size="5"),
             dict(uploaded_file("note", b"old!"), id="old"),
         ),
