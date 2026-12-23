@@ -71,6 +71,11 @@ path where a folder shares its name with any other item. Drive checks and remove
 requests, so coordinate concurrent writers here too. A Drive root cannot
 be removed.
 
+``rm()`` treats every path as a glob pattern, including paths returned by
+``find()``. For example, ``fs.rm("root/a[1]")`` matches ``root/a1``. Use
+``fs.rm_file("root/a[1]")`` to remove a single file whose name contains
+a literal ``[``, ``*`` or ``?``.
+
 When expanding a glob or a list of names, ``rm()`` checks the parent paths
 against Drive and uses the IDs of files it can identify unambiguously
 during that call. If another client moves a selected file and creates a
@@ -158,11 +163,16 @@ or remove it. After a move, the source is already at the destination.
 Listings
 --------
 
-The filesystem extra requires fsspec 2026.9.0 or newer. Use
-``find(path, detail=True)`` to request metadata. The second positional
-argument specifies traversal depth. Directory names returned by ``ls()``
-and ``info()`` end in a slash. ``find(withdirs=True)`` returns directory
-paths without a trailing slash, like fsspec's other traversal methods.
+The filesystem extra requires fsspec 2026.9.0 or newer. By default,
+``ls()``, ``find()`` and ``glob()`` return paths. Pass ``detail=True`` to
+include file size and checksum when available. For example,
+``fs.glob("root/*.csv", detail=True)`` maps matching paths to their
+metadata, as ``find()`` does. Detailed ``ls()`` returns a list of entries.
+The second positional argument to ``find()`` specifies traversal depth.
+
+Directory names returned by ``ls()`` and ``info()`` end in a slash.
+``find(withdirs=True)`` returns directory paths without a trailing slash,
+like fsspec's other traversal methods.
 When several Drive items share a path, detailed ``find()`` reports the
 matching file with the lowest Drive ID. With ``withdirs=True``, folders
 also participate in that choice, as they do in ``info()``. The search
@@ -442,9 +452,13 @@ Using filesystem
 
 ``mkdir(path, create_parents=False)`` requires an existing parent.
 ``makedirs(path, exist_ok=True)`` creates missing parents and accepts an
-existing directory. The filesystem caches directory IDs to speed up
-repeated lookups. After an external move or deletion, use
-``fs.invalidate_cache(path)`` for the affected path or
+existing directory. Both reuse cached metadata for the mounted folder
+when creating subfolders. Calling ``fs.makedirs("FOLDER_ID", exist_ok=True)``
+on the mount itself checks it directly with Drive.
+
+If another client moves, trashes, or deletes a folder, call
+``fs.invalidate_cache(path)`` before writing there again. Use
+``fs.invalidate_cache("FOLDER_ID")`` for the mount itself or
 ``fs.invalidate_cache()`` to clear the whole cache.
 
 When listing a single Drive folder, ``ls()`` returns entries in page order.

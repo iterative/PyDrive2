@@ -5,9 +5,7 @@ import re
 import time
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
-from itertools import chain
 from pathlib import Path
-from shutil import rmtree
 from uuid import uuid4
 
 from googleapiclient.http import MediaIoBaseUpload
@@ -28,6 +26,7 @@ GDRIVE_USER_CREDENTIALS_DATA = "GDRIVE_USER_CREDENTIALS_DATA"
 
 # Each live session creates one folder in root with this name prefix.
 RUN_FOLDER_PREFIX = "pydrive2-test-"
+_RUN_FOLDER_NAME = re.compile(re.escape(RUN_FOLDER_PREFIX) + r"[0-9a-f]{32}")
 
 TESTS_ROOTDIR = os.path.dirname(__file__)
 SETTINGS_PATH = posixpath.join(TESTS_ROOTDIR, "settings/")
@@ -66,10 +65,15 @@ def _call_once(call, *args, **kwargs):
         return call(*args, **kwargs)
     except ApiRequestError as exception:
         code = exception.error["code"]
+        reason = exception.GetField("reason")
         # Drive sometimes answers 409 Conflict to a delete right after the
         # file changed.
-        conflict = code == 409 and exception.GetField("reason") == "conflict"
-        if conflict or code in (403, 429, 500, 502, 503, 504):
+        conflict = code == 409 and reason == "conflict"
+        rate_limited = code == 403 and reason in (
+            "rateLimitExceeded",
+            "userRateLimitExceeded",
+        )
+        if conflict or rate_limited or code in (429, 500, 502, 503, 504):
             raise PyDriveRetriableError(
                 f"Google API request failed: {exception}"
             ) from exception
@@ -100,18 +104,6 @@ def upload_in_parts(monkeypatch, part_size):
     return uploads
 
 
-def pydrive_list_item(drive, query, max_results=1000):
-    param = {"q": query, "pageSize": max_results}
-
-    file_list = drive.ListFile(param)
-
-    # Isolate and decorate fetching of remote drive items in pages
-    get_list = lambda: pydrive_retry(next, file_list, None)
-
-    # Fetch pages until None is received, lazily flatten the thing
-    return chain.from_iterable(iter(get_list, None))
-
-
 def delete_run_folder(folder):
     def delete():
         try:
@@ -129,6 +121,15 @@ def delete_run_folder(folder):
             raise
 
 
+def new_run_folder_metadata(**extra):
+    return {
+        "name": RUN_FOLDER_PREFIX + uuid4().hex,
+        "mimeType": FOLDER_MIME_TYPE,
+        "properties": {"pydrive2TestRun": "true"},
+        **extra,
+    }
+
+
 def remove_old_run_folders(drive):
     """Delete the run folders in root that are more than a day old."""
     cutoff = datetime.now(UTC) - timedelta(days=1)
@@ -138,11 +139,15 @@ def remove_old_run_folders(drive):
         f" and name contains '{RUN_FOLDER_PREFIX}'"
         f" and createdTime < '{cutoff:%Y-%m-%dT%H:%M:%S}Z'"
     )
-    for folder in pydrive_list_item(drive, query):
-        # Drive matches the start of any word in the name, not of the name.
-        if not folder["name"].startswith(RUN_FOLDER_PREFIX):
-            continue
-        delete_run_folder(folder)
+    listing = drive.ListFile(
+        {"q": query, "fields": "files(id,name,properties)"}
+    )
+    for folder in pydrive_retry(listing.GetList):
+        if (
+            _RUN_FOLDER_NAME.fullmatch(folder["name"])
+            and folder.get("properties", {}).get("pydrive2TestRun") == "true"
+        ):
+            delete_run_folder(folder)
 
 
 def CreateRandomFileName():
@@ -192,7 +197,3 @@ def delete_file(path):
         os.remove(path)
         return True
     return False
-
-
-def delete_dir(path):
-    rmtree(path, ignore_errors=True)
