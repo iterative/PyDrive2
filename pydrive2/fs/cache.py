@@ -206,19 +206,48 @@ class DirectoryCache:
         return ids
 
     def has_directory(self, path, mount, *, folders_only=True):
-        # One known folder suffices for exists and makedirs. Operations that
-        # select a specific Drive ID must resolve all same-name matches.
+        # One known folder suffices for folders_only callers (makedirs, mv).
+        # exists() passes folders_only=False so every ancestor sibling must be
+        # verified and a colliding lower-ID file is not missed.
         with self.lock:
             if mount and not self._known_folder_ids(mount, verified=True):
                 return False
             parent_path, _, name = path.rpartition("/")
-            parents = self._known_folder_ids(parent_path, verified=True)
             if not folders_only:
-                return self.has_verified_child_folder(parents, name)
+                _, parents, remaining = self.prefix(
+                    parent_path, self.generation, folders_only=True
+                )
+                if remaining:
+                    return False
+                if len(parents) == 1:
+                    return bool(
+                        self._folders(parents, name, folders_only=False)
+                    )
+                # A full listing only records file names that collided with a
+                # folder in that same listing. A separately listed sibling
+                # might contain a file even if its folder map lacks this name.
+                folder_revisions: set[int] = set()
+                missing_revisions: set[int | None] = set()
+                for parent in parents:
+                    edge = (parent, name)
+                    if edge in self.file_collisions or edge in self.incomplete:
+                        return False
+                    ids = self.children.get(parent, {}).get(name)
+                    if ids is None:
+                        missing_revisions.add(self._listed_parents.get(parent))
+                    else:
+                        folder_revisions.update(
+                            self.parents[i].revision for i in ids
+                        )
+                return (
+                    bool(folder_revisions)
+                    and missing_revisions <= folder_revisions
+                )
+            known_parents = self._known_folder_ids(parent_path, verified=True)
             return any(
                 (parent, name) not in self.incomplete
                 and self.children.get(parent, {}).get(name)
-                for parent in parents
+                for parent in known_parents
             )
 
     def first_child_folder(self, parents, name):
@@ -233,32 +262,6 @@ class DirectoryCache:
                     )
                 ),
                 default=None,
-            )
-
-    def has_verified_child_folder(self, parents, name) -> bool:
-        """Return whether a cached child folder has no unverified collisions."""
-        with self.lock:
-            if len(parents) == 1:
-                return bool(self._folders(parents, name, folders_only=False))
-            # A full listing only records file names that collided with a
-            # folder in that same listing. A separately listed sibling
-            # might contain a file even if its folder map lacks this name.
-            folder_revisions: set[int] = set()
-            missing_revisions: set[int | None] = set()
-            for parent in parents:
-                edge = (parent, name)
-                if edge in self.file_collisions or edge in self.incomplete:
-                    return False
-                ids = self.children.get(parent, {}).get(name)
-                if ids is None:
-                    missing_revisions.add(self._listed_parents.get(parent))
-                else:
-                    folder_revisions.update(
-                        self.parents[i].revision for i in ids
-                    )
-            return (
-                bool(folder_revisions)
-                and missing_revisions <= folder_revisions
             )
 
     def _parents_of_path(self, path):
@@ -282,6 +285,14 @@ class DirectoryCache:
             for parent in parents:
                 self._listed_parents.pop(parent, None)
                 self._drop_subtrees(self._remove_name(parent, name))
+
+    def refresh(self, path):
+        """Force re-resolution of path and its ancestors without dropping siblings."""
+        with self.lock:
+            self.invalidate(path)
+            while "/" in path:
+                path = path.rpartition("/")[0]
+                self._recheck_path(path)
 
     def removed(self, item_id, path):
         """Discard this folder and recheck any same-name siblings."""

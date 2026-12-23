@@ -26,11 +26,20 @@ gauth = GoogleAuth(settings_file=Path(__file__).with_name("settings.yaml"))
 gauth.CommandLineAuth()
 drive = GoogleDrive(gauth)
 
-# Drive query string literals escape backslashes and single quotes.
-escaped_name = file_name.replace("\\", "\\\\").replace("'", "\\'")
+
+def _escape_query_literal(value: str) -> str:
+    # Drive query string literals escape backslashes and single quotes.
+    return value.replace("\\", "\\\\").replace("'", "\\'")
+
+
+escaped_parent_id = _escape_query_literal(parent_id)
+escaped_name = _escape_query_literal(file_name)
 file_list = drive.ListFile(
     {
-        "q": f"'{parent_id}' in parents and name='{escaped_name}' and trashed=false"
+        "q": (
+            f"'{escaped_parent_id}' in parents "
+            f"and name='{escaped_name}' and trashed=false"
+        )
     }
 ).GetList()
 

@@ -35,7 +35,11 @@ DEFAULT_FILE_FIELDS = (
 )
 
 # File-level refusals keep Drive's message. Format refusals name the requested type.
-_EXPORT_FILE_REFUSALS = {"cannotExportFile", "fileNotExportable"}
+_EXPORT_FILE_REFUSALS = {
+    "cannotExportFile",
+    "exportSizeLimitExceeded",
+    "fileNotExportable",
+}
 _EXPORT_FORMAT_REFUSALS = _EXPORT_FILE_REFUSALS | {
     "conversionUnsupported",
     "exportFormatNotFound",
@@ -51,6 +55,7 @@ WORKSPACE_EXPORT_TYPES = frozenset(
         "application/vnd.google-apps.drawing",
     }
 )
+_ROOT_ALIASES = frozenset({"root", "appDataFolder"})
 
 # Drive v3 ignores fields it does not know, so these would be dropped silently.
 _V2_FILE_FIELDS = {
@@ -130,6 +135,18 @@ def _read_from_start(stream, size):
     return bytes(data)
 
 
+def _content_bytes(stream):
+    """Read a seekable binary stream without moving its position."""
+    if isinstance(stream, io.BytesIO):
+        return stream.getvalue()
+    position = stream.tell()
+    stream.seek(0)
+    try:
+        return stream.read()
+    finally:
+        stream.seek(position)
+
+
 # Usage: MIME_TYPE_TO_BOM['<Google Drive mime type>']['<download mimetype>'].
 MIME_TYPE_TO_BOM = {
     "application/vnd.google-apps.document": {"text/plain": "\ufeff".encode()}
@@ -184,7 +201,7 @@ class FileNotUploadedError(RuntimeError):
     """Error trying to access metadata of file that is not uploaded."""
 
 
-class ApiRequestError(IOError):
+class ApiRequestError(OSError):
     def __init__(self, http_error):
         assert isinstance(http_error, errors.HttpError)
         try:
@@ -225,9 +242,10 @@ class _FileMetadataPages(ApiResourceList):
 
     @LoadAuth
     def _GetList(self):
-        params = dict(
-            self, supportsAllDrives=True, includeItemsFromAllDrives=True
-        )
+        params = dict(self)
+        for key in ("supportsAllDrives", "includeItemsFromAllDrives"):
+            if params.get(key) is None:
+                params[key] = True
         fields = params.get("fields") or f"files({DEFAULT_FILE_FIELDS})"
         # Keep the cursor even when the caller selects only file fields.
         params["fields"] = _ensure_field(fields, "nextPageToken")
@@ -238,7 +256,7 @@ class _FileMetadataPages(ApiResourceList):
                 .execute(http=self.http)
             )
         except errors.HttpError as error:
-            raise ApiRequestError(error)
+            raise ApiRequestError(error) from error
 
         return self.metadata.get("files", [])
 
@@ -282,8 +300,9 @@ class MediaIoReadable:
         """File-like wrapper around MediaIoBaseDownload.
 
         :param pre_buffer: Whether to read one chunk into an internal buffer
-        immediately in order to raise any potential errors.
-        :param remove_prefix: Bytes prefix to remove from internal pre_buffer.
+            immediately in order to raise any potential errors.
+        :param remove_prefix: Bytes prefix to remove from the start of the
+            stream.
         :raises: ApiRequestError
         """
         self.done = False
@@ -460,6 +479,8 @@ class _FileState:
         "auth",
         "content",
         "content_changed",
+        "export_mimetype",
+        "has_bom",
         "metadata",
         "owns_content",
         "uploaded",
@@ -473,7 +494,7 @@ class _FileState:
 class _SharedAttribute(ApiAttribute):
     """An API attribute kept in the state a file's shallow copies share."""
 
-    def __get__(self, obj, type=None):
+    def __get__(self, obj, objtype=None):
         return self if obj is None else getattr(obj._state, self.name, None)
 
     def __set__(self, obj, value):
@@ -492,17 +513,13 @@ class GoogleDriveFile(ApiResource):
     """
 
     # Listings keep many of these, so they have slots instead of dictionaries.
-    __slots__ = (
-        "__weakref__",
-        "_export_mimetype",
-        "_state",
-        "has_bom",
-        "http",
-    )
+    __slots__ = ("__weakref__", "_state", "http")
 
     auth = _SharedAttribute("auth")
     metadata = _SharedAttribute("metadata")
     uploaded = _SharedAttribute("uploaded")
+    has_bom = _SharedAttribute("has_bom")
+    _export_mimetype = _SharedAttribute("export_mimetype")
     _content = _SharedAttribute("content")
     _owns_content = _SharedAttribute("owns_content")
     _content_changed = _SharedAttribute("content_changed")
@@ -575,6 +592,8 @@ class GoogleDriveFile(ApiResource):
             self._owns_content = False
         self._content = stream
         self._content_changed = stream is not None
+        self._export_mimetype = None
+        self.has_bom = True
 
     def SetContentString(self, content, encoding="utf-8"):
         """Set content of this file to be a string.
@@ -588,8 +607,6 @@ class GoogleDriveFile(ApiResource):
         :param content: content of the file in string.
         :type content: str
         """
-        self._export_mimetype = None
-        self.has_bom = True
         self.content = io.BytesIO(content.encode(encoding))
         if self.get("mimeType") is None and self.get("id") is None:
             self["mimeType"] = "text/plain"
@@ -619,6 +636,9 @@ class GoogleDriveFile(ApiResource):
     ):
         """Get content of this file as a string.
 
+        Pending edits are read locally. If the stream is closed, a pending
+        edit raises ValueError and an uploaded file is fetched from Drive.
+
         :param mimetype: The mimetype of the content string.
         :type mimetype: str
 
@@ -631,12 +651,14 @@ class GoogleDriveFile(ApiResource):
         :returns: File content decoded with the requested encoding.
         :raises: ApiRequestError, FileNotUploadedError, FileNotDownloadableError
         """
-        stale = not self._content_changed and (
-            self.has_bom == remove_bom or self._export_mimetype != mimetype
-        )
-        if not isinstance(self.content, io.BytesIO) or stale:
+        if not self._content_changed and (
+            not isinstance(self.content, io.BytesIO)
+            or self.content.closed
+            or self.has_bom == remove_bom
+            or self._export_mimetype != mimetype
+        ):
             self.FetchContent(mimetype, remove_bom)
-        return self.content.getvalue().decode(encoding)
+        return _content_bytes(self.content).decode(encoding)
 
     def GetContentFile(
         self,
@@ -659,7 +681,7 @@ class GoogleDriveFile(ApiResource):
         :param remove_bom: Whether to remove the byte order marking.
         :type remove_bom: bool
         :param callback: passed two arguments: (total transferred, file size).
-        :type param: callable
+        :type callback: callable
         :param chunksize: chunksize in bytes (standard 100 MB(1024*1024*100))
         :type chunksize: int
         :param acknowledge_abuse: Acknowledging the risk and download file
@@ -682,6 +704,7 @@ class GoogleDriveFile(ApiResource):
                 if callback:
                     callback(stream.progress, stream.size)
 
+    @LoadAuth
     def GetContentIOBuffer(
         self,
         mimetype=None,
@@ -710,29 +733,13 @@ class GoogleDriveFile(ApiResource):
         :raises: ApiRequestError, FileNotUploadedError, FileNotDownloadableError
         """
 
-        return self._OpenBuffer(
-            mimetype,
-            acknowledge_abuse,
-            remove_bom=remove_bom,
-            encoding=encoding,
-            chunksize=chunksize,
-        )
-
-    @LoadAuth
-    def _OpenBuffer(
-        self,
-        mimetype=None,
-        acknowledge_abuse=False,
-        *,
-        remove_bom=False,
-        **reader_options,
-    ):
         def open_stream(request, content_type):
             prefix = self._GetBOM(content_type) if remove_bom else b""
             return MediaIoReadable(
                 self._WrapRequest(request),
+                encoding=encoding,
                 remove_prefix=prefix,
-                **reader_options,
+                chunksize=chunksize,
             )
 
         file_id = self._FileId()
@@ -752,10 +759,8 @@ class GoogleDriveFile(ApiResource):
             try:
                 return open_stream(request, mimetype or source_type)
             except ApiRequestError as error:
-                if (
-                    error.error.get("code") != 403
-                    or error.GetField("reason") != "fileNotDownloadable"
-                    or _is_binary_mime_type(source_type)
+                if not error._is_media_refusal() or _is_binary_mime_type(
+                    source_type
                 ):
                     raise
                 download_error = error
@@ -779,7 +784,7 @@ class GoogleDriveFile(ApiResource):
             if download_error is not None and _is_binary_mime_type(
                 source_type
             ):
-                raise download_error
+                raise download_error from download_error.__cause__
             if reason in _EXPORT_FILE_REFUSALS:
                 raise FileNotDownloadableError(str(error)) from error
             message = f"Drive cannot export this file as {export_type}."
@@ -874,13 +879,15 @@ class GoogleDriveFile(ApiResource):
         metadata = self._Execute(request)
         # Edits made before this read are still waiting for an upload.
         pending = self.GetChanges()
-        # The ID is not one of them: Drive found the file under it.
+        # The ID and resource key are not edits: Drive found the file under them.
         pending.pop("id", None)
+        resource_key = pending.pop("resourceKey", None)
         self.uploaded = True
         # What Drive is known to hold: earlier answers, then this one.
-        self.metadata = _saved_copy(
-            {**self.metadata, "id": file_id, **metadata}
-        )
+        baseline = {**self.metadata, "id": file_id}
+        if resource_key is not None:
+            baseline["resourceKey"] = resource_key
+        self.metadata = _saved_copy({**baseline, **metadata})
         self.update(metadata)
         self.update(pending)
         self["id"] = self.metadata["id"]
@@ -914,6 +921,7 @@ class GoogleDriveFile(ApiResource):
         params = dict(param or {}, supportsAllDrives=True)
         params["fields"] = params.get("fields") or DEFAULT_FILE_FIELDS
         body = self.GetChanges()
+        body.pop("resourceKey", None)
         if len(body.get("parents", [])) > 1:
             raise ValueError("A Drive v3 file can have only one parent")
         file_id = self._FileId() if self.uploaded else self.get("id")
@@ -964,14 +972,16 @@ class GoogleDriveFile(ApiResource):
     def _MoveParents(self, parents, params):
         """Translate a changed parent list into Drive v3 update parameters."""
         previous = self.metadata.get("parents")
-        if previous is None:
+        if previous is None or any(
+            parent in _ROOT_ALIASES for parent in previous
+        ):
             request = self.auth.service.files().get(
                 fileId=self._FileId(), fields="parents", supportsAllDrives=True
             )
             previous = self._Execute(request).get("parents", [])
         if (
             parents
-            and parents[0] in {"root", "appDataFolder"}
+            and parents[0] in _ROOT_ALIASES
             and parents[0] not in previous
         ):
             root = self.auth.service.files().get(
@@ -1116,7 +1126,9 @@ class GoogleDriveFile(ApiResource):
     @LoadAuth
     def GetRevisions(self):
         """Return all revisions visible to the authenticated user."""
-        return self._ListChildren(self.auth.service.revisions(), "revisions")
+        return self._ListChildren(
+            self.auth.service.revisions(), "revisions", pageSize=1000
+        )
 
     def _ListChildren(self, resource, key, **params):
         params.update(fileId=self._FileId(), fields=f"nextPageToken,{key}(*)")
@@ -1162,8 +1174,7 @@ class GoogleDriveFile(ApiResource):
         """
         if self.http:
             request.http = self.http
-        request = self._AddResourceKeyHeaders(request)
-        return request
+        return self._AddResourceKeyHeaders(request)
 
     def _AddResourceKeyHeaders(self, request):
         """Add resourceKey headers to request if file is secured with resourceKey and
@@ -1197,3 +1208,4 @@ class GoogleDriveFile(ApiResource):
         for bom in MIME_TYPE_TO_BOM.values():
             if mimetype in bom:
                 return bom[mimetype]
+        return b""
