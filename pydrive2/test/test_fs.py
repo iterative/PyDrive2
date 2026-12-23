@@ -10,6 +10,7 @@ import uuid
 from concurrent import futures
 from contextlib import closing
 from io import BytesIO, StringIO
+from tempfile import TemporaryDirectory
 from urllib.parse import parse_qsl, urlsplit
 from zipfile import ZipFile
 
@@ -80,12 +81,15 @@ def fs(fs_factory):
 
 
 @pytest.mark.manual
-def test_fs_oauth():
-    GDriveFileSystem(
-        "root",
-        client_id="47794215776-cd9ssb6a4vv5otkq6n0iadpgc4efgjb1.apps.googleusercontent.com",
-        client_secret="i2gerGA7uBjZbR08HqSOSt9Z",
-    )
+def test_fs_oauth(tmp_path):
+    # Remove the saved token even when pytest retains its temporary files.
+    with TemporaryDirectory(dir=tmp_path) as directory:
+        GDriveFileSystem(
+            "root",
+            client_id=os.environ["GDRIVE_TEST_CLIENT_ID"],
+            client_secret=os.environ["GDRIVE_TEST_CLIENT_SECRET"],
+            client_json_file_path=os.path.join(directory, "credentials.json"),
+        )
 
 
 def test_fs_service_json_file(base_remote_dir, tmp_path):
@@ -611,6 +615,7 @@ def test_name_two_files_share_reads_as_the_file_with_the_lowest_id(
     assert fs.ls(remote_dir) == [path, path]
     assert fs.cat_file(path) == lowest.encode()
     assert fs.info(path)["size"] == len(lowest)
+    assert fs.find(remote_dir) == [path]
     assert fs.find(remote_dir, detail=True)[path]["size"] == len(lowest)
 
 
@@ -1022,8 +1027,18 @@ def lose_answers(observe_http):
 
 def items_below(fs, path):
     """Every file and folder below a path, twice if Drive has it twice."""
-    found = fs.find(path, withdirs=True)
-    return sorted(name.removeprefix(path).strip("/") for name in found)[1:]
+    prefix = path.rstrip("/") + "/"
+    found = []
+    pending = [path]
+    visited = {path.rstrip("/")}
+    while pending:
+        for entry in fs.ls(pending.pop(), detail=True):
+            name = entry["name"].rstrip("/")
+            found.append(name.removeprefix(prefix))
+            if entry["type"] == "directory" and name not in visited:
+                visited.add(name)
+                pending.append(name)
+    return sorted(found)
 
 
 def move_to_another_folder(fs, path):
