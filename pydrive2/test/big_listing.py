@@ -148,16 +148,30 @@ def _wait_until_listed(auth, folder_id, timeout=600):
     deadline = time.monotonic() + timeout
     while True:
         fs = GDriveFileSystem(folder_id, auth, skip_instance_cache=True)
-        counts = (
-            len(fs.find(f"{folder_id}/flat")),
-            len(fs.find(f"{folder_id}/tree")),
-        )
-        if counts == (FLAT_FILES, TREE_FOLDERS):
+        try:
+            flat_count = len(fs.ls(f"{folder_id}/flat"))
+        except FileNotFoundError:
+            flat_count = 0
+        try:
+            tree_dirs = fs.ls(f"{folder_id}/tree")
+        except FileNotFoundError:
+            tree_dirs = []
+        tree_files = sum(len(fs.ls(subdir)) for subdir in set(tree_dirs))
+        if (flat_count, len(tree_dirs), tree_files) == (
+            FLAT_FILES,
+            TREE_FOLDERS,
+            TREE_FOLDERS,
+        ):
             return
-        duplicated = counts[0] > FLAT_FILES or counts[1] > TREE_FOLDERS
+        duplicated = (
+            flat_count > FLAT_FILES
+            or len(tree_dirs) > TREE_FOLDERS
+            or tree_files > TREE_FOLDERS
+        )
         if duplicated or time.monotonic() > deadline:
             raise RuntimeError(
-                f"Listed {counts[0]} flat files and {counts[1]} tree files"
+                f"Listed {flat_count} flat files, "
+                f"{len(tree_dirs)} tree folders, and {tree_files} tree files"
             )
         time.sleep(15)
 

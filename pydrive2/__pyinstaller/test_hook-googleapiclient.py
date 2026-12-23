@@ -5,13 +5,26 @@ import pytest
 from PyInstaller import __main__ as pyi_main
 
 _APP_SOURCE = """
+from importlib.metadata import version
 from importlib.resources import files
+
+from google.oauth2.credentials import Credentials
+from googleapiclient.discovery import build
 
 import pydrive2.files
 
 
+assert version("google-api-python-client")
 documents = files("googleapiclient.discovery_cache.documents")
 assert documents.joinpath("drive.v3.json").is_file()
+service = build(
+    "drive",
+    "v3",
+    credentials=Credentials("test-token"),
+    cache_discovery=False,
+    static_discovery=True,
+)
+assert hasattr(service, "files")
 """
 
 
