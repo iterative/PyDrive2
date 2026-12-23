@@ -2445,6 +2445,10 @@ class GDriveFileSystem(AbstractFileSystem):
         return None
 
     def put_file(self, lpath, rpath, callback=None, **kwargs):
+        if self._intrans or not kwargs.get("autocommit", True):
+            raise NotImplementedError(
+                "Drive writes do not support transactions"
+            )
         if os.path.isdir(lpath):
             self.makedirs(rpath, exist_ok=True)
             return
@@ -3478,9 +3482,14 @@ class GDriveBufferedWriter(io.BufferedIOBase):
         else:
             self.discard()
 
-    def __del__(self):
-        if hasattr(self, "buffer"):
+    def _discard_unclosed(self):
+        if not self.closed:
             self.discard()
+            logger.warning("Discarded unclosed Drive writer for %s", self.path)
+
+    def __del__(self):
+        if hasattr(self, "_stream"):
+            self._discard_unclosed()
 
 
 class _GDriveTextWriter(io.TextIOWrapper):
@@ -3507,4 +3516,5 @@ class _GDriveTextWriter(io.TextIOWrapper):
     def __del__(self):
         # A failed TextIOWrapper constructor can leave buffer inaccessible.
         with suppress(ValueError):
-            self.discard()
+            if isinstance(self.buffer, GDriveBufferedWriter):
+                self.buffer._discard_unclosed()

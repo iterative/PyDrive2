@@ -468,11 +468,15 @@ The writer buffers up to ``fs.blocksize`` bytes in memory, then moves the
 file to temporary storage. ``flush()`` only flushes the local buffer.
 A successful exit or an explicit ``close()`` uploads the file and reports
 any upload error. Call ``discard()`` to cancel a pending write. An abandoned
-writer is discarded when garbage collected.
+writer is discarded with a warning when garbage collected.
 
 The top-level ``fsspec.open()`` wrapper closes the file even on an exception,
-so it can upload partial contents. Drive writes do not support fsspec
-transactions or ``autocommit=False``.
+so it can upload partial contents. If you call ``fsspec.open(...).open()``,
+keep the ``OpenFile`` returned by ``fsspec.open()`` and close it explicitly.
+Closing only the compressed stream can leave the Drive writer open.
+
+Drive writes do not support fsspec transactions or ``autocommit=False``.
+``put()`` and ``put_file()`` also refuse uploads inside a transaction.
 
 Filesystem instance offers a large number of methods for getting information
 about and manipulating files, refer to fsspec docs on

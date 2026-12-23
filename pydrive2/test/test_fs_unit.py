@@ -5250,7 +5250,9 @@ def test_writer_discards_on_context_error(recording_fs, mode, compression):
 
 @pytest.mark.parametrize("mode", ["wb", "wt"])
 @pytest.mark.parametrize("compression", [None, "gzip"])
-def test_abandoned_writer_discards_its_spool(recording_fs, mode, compression):
+def test_abandoned_writer_discards_its_spool(
+    recording_fs, mode, compression, caplog
+):
     fs, uploads = recording_fs
     writer = fs.open("root/file", mode, compression=compression)
     writer.write(b"partial" if mode == "wb" else "partial")
@@ -5259,6 +5261,10 @@ def test_abandoned_writer_discards_its_spool(recording_fs, mode, compression):
     gc.collect()
     assert spool.closed
     assert not uploads
+    assert (
+        caplog.messages.count("Discarded unclosed Drive writer for root/file")
+        == 1
+    )
 
 
 def test_discard_after_spilling_to_disk_prevents_upload(recording_fs):
@@ -5317,6 +5323,27 @@ def test_text_writer_keeps_encoding_newlines_and_compression(recording_fs):
     assert gzip.decompress(upload[1]).decode("utf-16-le") == "text\r\n"
 
 
+@pytest.mark.parametrize("mode", ["wb", "wt"])
+def test_compressor_close_failure_preserves_body_error(
+    recording_fs, monkeypatch, mode
+):
+    fs, uploads = recording_fs
+    writer = fs.open("root/file", mode, compression="gzip")
+    binary = writer if mode == "wb" else writer.buffer
+    close = binary._stream.close
+
+    def fail():
+        close()
+        raise OSError("compressor failed")
+
+    monkeypatch.setattr(binary._stream, "close", fail)
+    with pytest.raises(RuntimeError, match="original"), writer:
+        writer.write(b"partial" if mode == "wb" else "partial")
+        raise RuntimeError("original")
+    assert binary.buffer.closed
+    assert not uploads
+
+
 def test_compressor_close_failure_does_not_upload(recording_fs, monkeypatch):
     fs, uploads = recording_fs
 
@@ -5348,6 +5375,21 @@ def test_text_flush_failure_does_not_upload(recording_fs, monkeypatch):
     with pytest.raises(OSError, match="disk full"):
         writer.close()
     assert writer.closed
+    assert not uploads
+
+
+@pytest.mark.parametrize("method", ["put_file", "put"])
+def test_transaction_refuses_local_uploads(recording_fs, tmp_path, method):
+    fs, uploads = recording_fs
+    src = tmp_path / "src"
+    src.write_bytes(b"content")
+    with (
+        pytest.raises(NotImplementedError, match="transactions"),
+        fs.transaction,
+    ):
+        getattr(fs, method)(
+            str(src), "root/" if method == "put" else "root/file"
+        )
     assert not uploads
 
 
