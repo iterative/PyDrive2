@@ -5336,10 +5336,14 @@ def test_compressor_close_failure_preserves_body_error(
         close()
         raise OSError("compressor failed")
 
+    def write_partial():
+        with writer:
+            writer.write(b"partial" if mode == "wb" else "partial")
+            raise RuntimeError("original")
+
     monkeypatch.setattr(binary._stream, "close", fail)
-    with pytest.raises(RuntimeError, match="original"), writer:
-        writer.write(b"partial" if mode == "wb" else "partial")
-        raise RuntimeError("original")
+    with pytest.raises(RuntimeError, match="original"):
+        write_partial()
     assert binary.buffer.closed
     assert not uploads
 
