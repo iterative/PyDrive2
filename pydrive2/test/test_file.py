@@ -345,9 +345,19 @@ def test_upload_after_an_in_place_edit_of_parents_moves_the_file(
 def test_upload_after_an_in_place_edit_of_parents_of_a_listed_file_moves_it(
     service_auth, new_folder, uploaded_file
 ):
-    query = f"name = '{uploaded_file['name']}'"
-    listing = GoogleDrive(service_auth).ListFile({"q": query})
-    (listed,) = pydrive_retry(listing.GetList)
+    query = f"name = '{uploaded_file['name']}' and trashed = false"
+    drive = GoogleDrive(service_auth)
+
+    def find_uploaded():
+        # A newly uploaded file can take time to appear in name searches.
+        files = drive.ListFile({"q": query}).GetList()
+        if not files:
+            raise test_util.PyDriveRetriableError(
+                f"Drive has not indexed {uploaded_file['name']}"
+            )
+        return files
+
+    (listed,) = pydrive_retry(find_uploaded)
     listed["parents"][0] = new_folder["id"]
     pydrive_retry(listed.Upload)
 
@@ -898,7 +908,7 @@ def test_Gfile_Conversion_Add_Remove_BOM(uploaded_document):
     assert content_no_bom == buffer_no_bom
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def uploaded_sheet(new_file):
     file = new_file({"mimeType": "application/vnd.google-apps.spreadsheet"})
     file.SetContentString("a,b\n1,2\n")
@@ -999,22 +1009,16 @@ def test_content_file_by_id_of_a_google_doc_exports_pdf(
 def _parallel_uploader(
     service_auth, temp_file, new_file, num_of_uploads, num_of_workers
 ):
-    """
-    :returns: list[str] of file IDs
-    """
+    """Upload distinct payloads under one name and return them by file ID."""
     drive = GoogleDrive(service_auth)
-    first_file = temp_file("first_file", "some string")
-    second_file = temp_file("second_file", "another string")
-
-    # Create list of gdrive_files.
-    upload_files = []
     remote_name = test_util.CreateRandomFileName()
-    for i in range(num_of_uploads):
-        file_name = first_file if i % 2 == 0 else second_file
-        up_file = new_file()
-        up_file["name"] = remote_name
-        up_file.SetContentFile(file_name)
-        upload_files.append(up_file)
+    contents = [f"payload {i}" for i in range(num_of_uploads)]
+    upload_files = []
+    for content in contents:
+        file = new_file()
+        file["name"] = remote_name
+        file.SetContentFile(temp_file(content=content))
+        upload_files.append(file)
 
     # Ensure there are no files with the random file name.
     files = pydrive_retry(
@@ -1046,15 +1050,15 @@ def _parallel_uploader(
         assert sorted([file["id"] for file in files]) == sorted(file_ids)
 
     pydrive_retry(check_uploaded_files)
-    return file_ids
+    return dict(zip(file_ids, contents, strict=True))
 
 
-def _parallel_downloader(service_auth, temp_file, file_ids, num_of_workers):
+def _parallel_downloader(service_auth, temp_file, expected, num_of_workers):
     drive = GoogleDrive(service_auth)
 
     # Create list of gdrive_files.
     download_files = []
-    for file_id in file_ids:
+    for file_id in expected:
         file1 = drive.CreateFile({"id": file_id})
         file1["name"] = temp_file()
         download_files.append(file1)
@@ -1073,8 +1077,8 @@ def _parallel_downloader(service_auth, temp_file, file_ids, num_of_workers):
         for future in as_completed(futures):
             future.result()
 
-    # Ensure all files were downloaded.
     for file_obj in download_files:
+        assert Path(file_obj["name"]).read_text() == expected[file_obj["id"]]
         assert delete_file(file_obj["name"])
 
 
