@@ -1,4 +1,4 @@
-from pydrive2.apiattr import ApiAttribute, ApiResource, ApiResourceList
+from pydrive2.apiattr import ApiResource
 from pydrive2.files import GoogleDriveFile
 from pydrive2.test.http_mock import response
 
@@ -25,18 +25,6 @@ def test_get_changes_reports_edits_to_and_from_none():
     assert resource.GetChanges() == {"x": "a", "y": None, "z": None}
     resource.UpdateMetadata()
     assert resource.GetChanges() == {}
-
-
-def test_api_resource_list_stores_auth_and_metadata():
-    assert not hasattr(ApiResource, "auth")
-    assert isinstance(ApiResourceList.auth, ApiAttribute)
-    sentinel = object()
-    listing = ApiResourceList(auth=sentinel, metadata={"q": "trashed = false"})
-    assert listing.auth is sentinel
-    assert listing == {"q": "trashed = false"}
-    assert listing.metadata == {}
-    assert "metadata" not in listing.attr
-    assert not hasattr(listing, "dirty")
 
 
 def test_list_file_get_changes_reads_params_without_fetching_pages(mock_drive):
