@@ -225,20 +225,6 @@ def _validate_drive_name(
         )
 
 
-def _check_destination_contained(root: str, target: str, path: str) -> None:
-    root_key = os.path.normcase(root)
-    target_key = os.path.normcase(target)
-    try:
-        contained = os.path.commonpath([root_key, target_key]) == root_key
-    except ValueError:
-        contained = False
-    if not contained:
-        raise ValueError(
-            f"path {path!r} would be copied to {target!r}, which is "
-            f"outside the destination {root!r}"
-        )
-
-
 @dataclass(slots=True, repr=False)
 class _GetCall:
     """One get() call, which names local files after remote ones."""
@@ -260,9 +246,7 @@ class _GetCall:
 
     def check_directory(self, path: str) -> None:
         if self.destination_root is not None:
-            _check_destination_contained(
-                self.destination_root, os.path.realpath(path), path
-            )
+            check_contained(self.destination_root, [os.path.realpath(path)])
 
     def _folder_target(self, fs, path, target, ancestors, *, explicit):
         if target in ancestors:
@@ -1007,13 +991,11 @@ def _download_path(destination, *, root=None):
         raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
     parent, name = os.path.split(path)
     if name in ("", ".", ".."):
-        if root is not None:
-            _check_destination_contained(root, os.path.realpath(path), path)
         raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)
     parent = os.path.realpath(parent or ".")
     destination = os.path.join(parent, name)
     if root is not None:
-        _check_destination_contained(root, destination, path)
+        check_contained(root, [destination])
     ancestor = parent
     while True:
         try:
@@ -2310,6 +2292,9 @@ class GDriveFileSystem(AbstractFileSystem):
     def _validate_remote_path(
         self, path: str, *, allow_magic: bool = False
     ) -> None:
+        if allow_magic and has_magic(self.split_path(path)[0]):
+            # The expanded paths below are checked against the mount.
+            return
         root, base = self._split_mounted_path(path)
         base = base.rstrip("/")
         if not base:
@@ -2364,8 +2349,6 @@ class GDriveFileSystem(AbstractFileSystem):
         rpaths, listed = plan
         if not rpaths:
             return None
-        for src in rpaths:
-            self._validate_remote_path(src)
         lpaths = self._transfer_destinations(
             rpath, rpaths, lpath, dest_is_dir=dest_is_dir, anchor=listed.anchor
         )
@@ -2856,7 +2839,13 @@ class GDriveFileSystem(AbstractFileSystem):
             self._validate_remote_path(os.fspath(source), allow_magic=expand)
         call = _GetCall(
             recursive,
-            {self._canonical_path(p) for p in sources} if recursive else set(),
+            {
+                self._canonical_path(p)
+                for p in sources
+                if not (expand and has_magic(self.split_path(os.fspath(p))[0]))
+            }
+            if recursive
+            else set(),
             [] if on_error == "raise" else None,
         )
         self._get_with_call(
