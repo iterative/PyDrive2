@@ -126,6 +126,8 @@ item. This applies in both deletion modes.
   it. For an unknown path it copies without a destination lookup, which
   can leave two files with the same name. The copy has its own ID, so the
   old file's sharing and links do not carry over.
+  Onto a known folder it raises ``IsADirectoryError``. ``copy()`` places the
+  file inside the folder instead.
 - ``mv()`` looks the path up even if the target is unknown. It
   moves the source first, so a failed move leaves the target as it was. The
   moved file keeps its ID. When moving a file into a folder, the final
