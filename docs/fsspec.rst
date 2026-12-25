@@ -42,8 +42,8 @@ folder that the account can access:
     fs = fsspec.filesystem("gdrive", path="FOLDER_ID", **options)
     names = fs.ls("FOLDER_ID")
 
-Removing folders
-----------------
+Removing files and folders
+--------------------------
 
 Use ``fs.rmdir("FOLDER_ID/empty")`` to remove an empty folder. A nonempty
 folder raises ``OSError`` with ``errno.ENOTEMPTY``. If the name is
@@ -74,14 +74,13 @@ be removed.
 ``rm()`` treats every path as a glob pattern, including paths returned by
 ``find()``. For example, ``fs.rm("root/a[1]")`` matches ``root/a1``. Use
 ``fs.rm_file("root/a[1]")`` to remove a single file whose name contains
-a literal ``[``, ``*`` or ``?``.
+a literal ``[``, ``*`` or ``?``. A pattern that ends with ``/``, such as
+``root/dir/*/``, matches only folders.
 
-When expanding a glob or a list of names, ``rm()`` checks the parent paths
-against Drive and uses the IDs of files it can identify unambiguously
-during that call. If another client moves a selected file and creates a
-replacement at its old path, ``rm()`` removes the original file at its new
-location. The replacement stays in place. This also applies to permanent
-deletion with ``trash_only=False``.
+``rm()`` looks up the files on Drive during the call and then removes them
+by ID. If another client moves or renames a file in between, ``rm()`` can
+remove it at its new location, also with ``trash_only=False``. A new file
+at the old path stays in place.
 
 With ``recursive=True`` and a finite ``maxdepth``, the starting folder is
 at depth zero. PyDrive2 removes files through the requested depth, then
@@ -246,6 +245,10 @@ client moves, trashes, or deletes a folder, call
 ``fs.invalidate_cache("root/empty")`` before looking up its old path again.
 The next lookup checks Drive for all folders with that name, including any
 same-name folder that still exists.
+
+``rm()``, ``rm_file()`` and ``rmdir()`` look up every folder in a named path
+on Drive again before they remove anything, with one request for each. They
+need no ``invalidate_cache()`` first.
 
 For a known named folder, ``info()`` and ``isdir()`` can answer from the
 cached ID without contacting Drive.
