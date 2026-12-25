@@ -4,6 +4,8 @@ from .apiattr import ApiAttributeMixin
 from .auth import LoadAuth
 from .files import ApiRequestError, GoogleDriveFile, GoogleDriveFileList
 
+__all__ = ["GoogleDrive"]
+
 
 class GoogleDrive(ApiAttributeMixin):
     """Main Google Drive class."""

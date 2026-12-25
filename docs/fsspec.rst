@@ -204,8 +204,9 @@ This applies to files discovered in the folder. Explicitly requested files,
 quota or sign-in failures, and local write errors still raise.
 
 If two items get the same local name, such as a Doc named ``summary`` and
-a file named ``summary.docx``, ``get()`` keeps the first and skips the
-other with a warning.
+a file or folder named ``summary.docx``, ``get()`` keeps the first and
+skips the other with a warning. One warning covers everything that would
+be saved below a skipped folder.
 
 Forms, Sites, Maps and other Google types have no export. A recursive
 ``get()`` skips them and logs a warning. Reading one by its path raises
