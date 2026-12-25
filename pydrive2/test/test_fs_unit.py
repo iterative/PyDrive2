@@ -2349,6 +2349,16 @@ def test_removal_checks_configured_mount_before_a_sibling(
     assert all("name='mount'" in query(req)["q"][0] for req in requests)
 
 
+def test_rm_of_a_sibling_checks_that_a_file_mount_exists(mock_drive):
+    drive, requests = mock_drive(
+        listing(dict(NOTE, name="data.csv", id="A")),
+        listing(dict(NOTE, name="other", id="B")),
+        response({}),
+    )
+    filesystem(drive, "root/data.csv").rm("root/other")
+    assert sent(requests)[-1] == ("PATCH", "B")
+
+
 def test_rmdir_by_id_lists_app_data_children_in_their_own_space(mock_drive):
     drive, requests = mock_drive(
         response(

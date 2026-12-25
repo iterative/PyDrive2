@@ -3180,8 +3180,16 @@ class GDriveFileSystem(AbstractFileSystem):
 
     def _removal_resolver(self, base):
         resolver = _PathResolver(self, fresh=True)
-        if self.base and not f"{base}/".startswith(f"{self.base}/"):
-            resolver.directory(self.base)
+        if (
+            self.base
+            and not f"{base}/".startswith(f"{self.base}/")
+            and not resolver.resolve(self.base)
+        ):
+            raise FileNotFoundError(
+                errno.ENOENT,
+                os.strerror(errno.ENOENT),
+                posixpath.join(self.root, self.base),
+            )
         return resolver
 
     def _lookup_removal_target(self, path, *, recursive=False):
