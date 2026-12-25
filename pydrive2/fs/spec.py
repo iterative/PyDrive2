@@ -2542,14 +2542,28 @@ class GDriveFileSystem(AbstractFileSystem):
         with self._writing_to(parent_id, base):
             replaced = None
             match = _PathMatch([])
-            observed = self._dirs.known_files.removal_state
-            if self._dirs.known_files.get(parents, name) is not None:
+            with self._dirs.lock:
+                observed = self._dirs.known_files.removal_state
+                folder = self._dirs.first_child_folder(parents, name)
+                needs_lookup = self._dirs.known_files.get(
+                    parents, name
+                ) is not None or (
+                    folder is not None
+                    and not self._dirs.has_directory(
+                        base, self.base, folders_only=False
+                    )
+                )
+            if needs_lookup:
                 # Look again, so only a file still at the path is removed.
                 match, observed = self._lookup_replacement(base)
-                if not match.folders:
-                    replaced = min(
-                        match.files, key=attrgetter("id"), default=None
-                    )
+                folder = min(match.folders, default=None)
+                replaced = min(match.files, key=attrgetter("id"), default=None)
+            if folder is not None and (
+                replaced is None or folder < replaced.id
+            ):
+                raise IsADirectoryError(
+                    errno.EISDIR, os.strerror(errno.EISDIR), path2
+                )
             if replaced is not None:
                 if replaced.id == source_id:
                     return
