@@ -1911,9 +1911,20 @@ def test_mv_of_a_folder_after_a_file_at_the_target_raises_and_changes_nothing(
 ):
     file = {"id": "A", "name": "dest", "mimeType": "text/plain"}
     drive, requests = mock_drive(listing(file), listing(folder("dir", "D")))
-    with pytest.raises(NotADirectoryError):
+    with pytest.raises(NotADirectoryError) as error:
         filesystem(drive).mv("root/dir", "root/dest")
+    assert error.value.errno == errno.ENOTDIR
+    assert error.value.filename == "root/dest"
     assert [r[1] for r in requests] == ["GET", "GET"]
+
+
+def test_mv_reports_the_file_blocking_the_destination_parent(mock_drive):
+    block = listing(dict(TEXT_FILE, id="B", name="block"))
+    drive, _ = mock_drive(block, listing(NOTE), block)
+    with pytest.raises(NotADirectoryError) as error:
+        filesystem(drive).mv("root/note", "root/block/out")
+    assert error.value.errno == errno.ENOTDIR
+    assert error.value.filename == "root/block"
 
 
 def test_mv_of_a_file_onto_its_own_path_changes_nothing(mock_drive):
@@ -2461,6 +2472,7 @@ def test_rmdir_checks_emptiness_again_after_transient_failure(
     with pytest.raises(OSError) as error:
         filesystem(drive, trash_only=False).rmdir("root/dir")
     assert error.value.errno == errno.ENOTEMPTY
+    assert error.value.filename == "root/dir"
     assert [r[1] for r in requests] == ["GET", "GET", "DELETE", "GET"]
 
 
@@ -4062,6 +4074,8 @@ def test_shared_drive_delete_permission_error(
     fs = filesystem(drive, "shared", trash_only=trash_only)
     with pytest.raises(PermissionError) as caught:
         fs.rm_file("shared/dir")
+    assert caught.value.errno == errno.EACCES
+    assert caught.value.filename == "shared/dir"
     message = str(caught.value)
     if trash_only:
         assert "move the file into Trash" in message
@@ -4086,7 +4100,9 @@ def test_copy_creates_missing_directories_and_copies_on_drive(mock_drive):
         response({"id": "nested"}),
         response({"id": "copy"}),
     )
-    filesystem(drive).cp_file("root/payload", "root/new/nested/copy")
+    filesystem(drive).cp_file(
+        path1="root/payload", path2="root/new/nested/copy"
+    )
     (
         source_lookup,
         new_lookup,
@@ -5536,8 +5552,10 @@ def test_makedirs_creates_empty_drive_folders(mock_drive):
     fs.makedirs("shared/parent/leaf", exist_ok=True)
     with pytest.raises(FileExistsError):
         fs.makedirs("shared/parent/leaf")
-    with pytest.raises(FileExistsError):
+    with pytest.raises(FileExistsError) as error:
         fs.mkdir("shared/parent/leaf")
+    assert error.value.errno == errno.EEXIST
+    assert error.value.filename == "shared/parent/leaf"
     assert len(requests) == cold_requests
     assert [json.loads(req[2]) for req in requests if req[1] == "POST"] == [
         {
@@ -5553,6 +5571,19 @@ def test_makedirs_creates_empty_drive_folders(mock_drive):
             "mimeType": FOLDER_MIME_TYPE,
         },
     ]
+
+
+@pytest.mark.parametrize(
+    "path,replies",
+    [("root", []), ("root/dir", [listing(folder("dir", "D"))])],
+)
+def test_mkdir_reports_the_existing_path(mock_drive, path, replies):
+    drive, _ = mock_drive(*replies)
+    with pytest.raises(FileExistsError) as error:
+        filesystem(drive).mkdir(path)
+    assert error.value.errno == errno.EEXIST
+    assert error.value.strerror == os.strerror(errno.EEXIST)
+    assert error.value.filename == path
 
 
 def test_mkdir_without_missing_parents(mock_drive):
@@ -5742,6 +5773,20 @@ def test_bounded_rm_propagates_folder_listing_errors(mock_drive, reply, error):
     assert all(method == "GET" for _, method, *_ in requests)
 
 
+def test_bounded_rm_propagates_enotempty_from_the_delete_request(mock_drive):
+    def fail_delete(request):
+        if request[1] == "PATCH":
+            raise OSError(errno.ENOTEMPTY, "delete failed")
+
+    metadata = response({"mimeType": FOLDER_MIME_TYPE, "parents": ["root"]})
+    drive, _ = mock_drive(
+        metadata, listing(), metadata, listing(), on_request=fail_delete
+    )
+    fs = filesystem(drive, "FolderID")
+    with pytest.raises(OSError, match="delete failed"):
+        fs.rm("FolderID", recursive=True, maxdepth=1)
+
+
 def test_rm_of_a_folder_this_account_cannot_trash_lists_nothing(mock_drive):
     drive, requests = mock_drive(
         listing(folder("dir", "D")),
@@ -5894,16 +5939,18 @@ def test_makedirs_after_trashing_and_restoring_the_mount(mock_drive):
 
 
 @pytest.mark.parametrize(
-    "failure, error",
+    "failure, error, code",
     [
-        (response({"mimeType": "text/plain"}), FileExistsError),
-        (error_response(404, "notFound"), FileNotFoundError),
+        (response({"mimeType": "text/plain"}), FileExistsError, errno.EEXIST),
+        (error_response(404, "notFound"), FileNotFoundError, errno.ENOENT),
     ],
 )
-def test_makedirs_rejects_invalid_mount_id(mock_drive, failure, error):
+def test_makedirs_rejects_invalid_mount_id(mock_drive, failure, error, code):
     drive, _ = mock_drive(failure)
-    with pytest.raises(error):
+    with pytest.raises(error) as caught:
         filesystem(drive, "FolderID").makedirs("FolderID", exist_ok=True)
+    assert caught.value.errno == code
+    assert caught.value.filename == "FolderID"
 
 
 @pytest.mark.parametrize(
@@ -6240,11 +6287,22 @@ def test_ls_of_a_trashed_file_id_invalidates_it_for_the_next_download(
     ]
 
 
-def test_ls_of_a_missing_bare_id_asks_drive_once(mock_drive):
+@pytest.mark.parametrize("path", ["MissingID", "MissingID/sub"])
+def test_ls_of_a_missing_bare_id_asks_drive_once(mock_drive, path):
     drive, requests = mock_drive(error_response(404, "notFound"))
-    with pytest.raises(PermissionError):
-        filesystem(drive, "MissingID").ls("MissingID")
+    with pytest.raises(PermissionError) as error:
+        filesystem(drive, "MissingID").ls(path)
+    assert error.value.errno == errno.EACCES
+    assert error.value.filename == "MissingID"
     assert len(requests) == 1
+
+
+def test_ls_reports_the_missing_mount_as_the_filename(mock_drive):
+    drive, _ = mock_drive(listing())
+    with pytest.raises(FileNotFoundError) as error:
+        filesystem(drive, "root/missing").ls("root/missing")
+    assert error.value.errno == errno.ENOENT
+    assert error.value.filename == "root/missing"
 
 
 def note_of(content):
@@ -7955,11 +8013,8 @@ def test_transfer_destinations_match_installed_fsspec(
         "get_file" if operation == "get" else "cp_file",
         lambda a, b, **kwargs: pairs.append((a, b)),
     )
-    fsspec_source = (
-        os.fspath(source) if isinstance(source, os.PathLike) else source
-    )
     getattr(AbstractFileSystem, operation)(
-        fs, fsspec_source, target, recursive=recursive, maxdepth=depth
+        fs, os.fspath(source), target, recursive=recursive, maxdepth=depth
     )
     expected = pairs.copy()
     pairs.clear()
@@ -8427,19 +8482,14 @@ def test_missing_intermediate_shortcut_keeps_the_explicit_file(
     assert urlsplit(requests[-1][0]).path.endswith("/files/0")
 
 
-def test_recursive_pathlike_source_matches_str_local_placement(
+def test_recursive_get_of_a_pathlike_file_into_a_directory_keeps_its_name(
     mock_drive, tmp_path
 ):
-    drive, _ = mock_drive(listing(NOTE), DOWNLOAD, listing(NOTE), DOWNLOAD)
-    fs = filesystem(drive)
-    out_file = tmp_path / "out"
-    fs.get(PurePosixPath("root/note"), str(out_file), recursive=True)
-    assert out_file.read_bytes() == DOWNLOAD[1]
-
-    out_dir = tmp_path / "existing"
-    out_dir.mkdir()
-    fs.get(PurePosixPath("root/note"), str(out_dir), recursive=True)
-    assert (out_dir / "note").read_bytes() == DOWNLOAD[1]
+    drive, _ = mock_drive(listing(NOTE), DOWNLOAD)
+    filesystem(drive).get(
+        PurePosixPath("root/note"), str(tmp_path), recursive=True
+    )
+    assert (tmp_path / "note").read_bytes() == DOWNLOAD[1]
 
 
 @pytest.mark.parametrize("name", ["", "directory", "new/", "new/.", "new/.."])
@@ -8614,105 +8664,102 @@ def test_rm_refreshes_a_glob_expanded_mount_before_deleting_children(
 
 
 @pytest.mark.parametrize(
-    ("source", "recursive", "expected_size"),
-    [("root/source", True, 3), ("root/source/*.txt", False, 2)],
+    ("source", "destination"),
+    [("root/gone", "root/new"), (["root/gone"], ["root/new"])],
+    ids=["path", "pairs"],
 )
-def test_copy_fastpath_updates_callback(
-    mock_drive, source, recursive, expected_size
+def test_copy_of_a_missing_file_raises_by_default(
+    mock_drive, source, destination
 ):
-    second = dict(TEXT_FILE, name="b.txt", id="B")
-    responses = [
-        listing(folder("source", "S")),
-        listing(TEXT_FILE, second),
-        listing(folder("dest", "D")),
-        *(
-            [
-                listing(),
-                response({"id": "dest-source", "mimeType": FOLDER_MIME_TYPE}),
-            ]
-            if recursive
-            else []
-        ),
-        response({"id": "copy-1"}),
-        response({"id": "copy-2"}),
-    ]
-    drive, requests = mock_drive(*responses)
-    updates = []
-    progress = Callback(
-        hooks={"record": lambda size, value: updates.append((size, value))}
-    )
-    filesystem(drive).copy(
-        source, "root/dest", recursive=recursive, callback=progress
-    )
-    assert (progress.size, progress.value) == (expected_size, expected_size)
-    assert updates == [
-        (expected_size, value) for value in range(expected_size + 1)
-    ]
-    copies = [
-        urlsplit(uri).path
-        for uri, method, *_ in requests
-        if method == "POST" and urlsplit(uri).path.endswith("/copy")
-    ]
-    assert copies == ["/drive/v3/files/A/copy", "/drive/v3/files/B/copy"]
+    drive, _ = mock_drive(*[listing()] * 3)
+    with pytest.raises(FileNotFoundError):
+        filesystem(drive).copy(source, destination)
 
 
 @pytest.mark.parametrize(
-    ("source", "destination", "replies", "expected_size", "expected_copies"),
+    ("source", "destination", "type_reply", "expected"),
     [
         (
-            ["root/a.txt"],
-            ["root/b.txt"],
-            [listing(TEXT_FILE), response({"id": "copy-1"})],
-            1,
-            ["/drive/v3/files/A/copy"],
+            "root",
+            "root/out/",
+            response(folder("My Drive", "root")),
+            "root/out/src/note",
+        ),
+        ("root/src", ["root/new"], None, "root/new"),
+        ("root/s*", "root/out/", listing(NOTE), "root/out/note"),
+    ],
+    ids=["root", "destination-list", "glob"],
+)
+def test_bounded_recursive_copy_of_one_nested_file_copies_only_the_file(
+    mock_drive, mocker, source, destination, type_reply, expected
+):
+    drive, _ = mock_drive(
+        listing(folder("src", "S")),
+        listing(dict(NOTE, parents=["S"])),
+        type_reply,
+    )
+    fs = filesystem(drive)
+    copy = mocker.patch.object(fs, "cp_file")
+    fs.copy(source, destination, recursive=True, maxdepth=2)
+    assert [call.args for call in copy.call_args_list] == [
+        ("root/src/note", expected)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("source", "destination", "recursive", "replies", "count"),
+    [
+        (
+            "root/dir",
+            "root/out/",
+            True,
+            [
+                listing(folder("dir", "D")),
+                listing(TEXT_FILE, dict(TEXT_FILE, name="b.txt", id="B")),
+            ],
+            3,
         ),
         (
-            ["root/a.txt", "root/b.txt"],
-            ["root/c.txt", "root/d.txt"],
+            "root/dir/*",
+            "root/out/",
+            False,
             [
-                listing(TEXT_FILE),
-                response({"id": "copy-1"}),
-                listing(dict(TEXT_FILE, name="b.txt", id="B")),
-                response({"id": "copy-2"}),
+                listing(folder("dir", "D")),
+                listing(TEXT_FILE, dict(TEXT_FILE, name="b.txt", id="B")),
             ],
             2,
-            ["/drive/v3/files/A/copy", "/drive/v3/files/B/copy"],
         ),
-        (
-            "root/a.txt",
-            "root/b.txt",
-            [
-                listing(TEXT_FILE),
-                listing(),
-                listing(TEXT_FILE),
-                response({"id": "copy-1"}),
-            ],
-            1,
-            ["/drive/v3/files/A/copy"],
-        ),
-        ([], [], [], 0, []),
+        ("root/a.txt", "root/out/", False, [listing(TEXT_FILE)], 1),
+        (["root/a", "root/b"], ["root/c", "root/d"], False, [], 2),
+        ([], [], False, [], 0),
     ],
-    ids=["one-pair-list", "multi-pair-list", "literal-file", "empty-list"],
+    ids=["recursive", "glob", "one-file", "pairs", "no-pairs"],
 )
-def test_copy_fallback_updates_callback(
-    mock_drive, source, destination, replies, expected_size, expected_copies
+def test_copy_reports_each_path_to_the_callback(
+    mock_drive, mocker, source, destination, recursive, replies, count
 ):
-    drive, requests = mock_drive(*replies)
+    drive, _ = mock_drive(*replies)
+    fs = filesystem(drive)
+    mocker.patch.object(fs, "cp_file")
     updates = []
-    progress = Callback(
-        hooks={"record": lambda size, value: updates.append((size, value))}
-    )
-    filesystem(drive).copy(source, destination, callback=progress)
-    assert (progress.size, progress.value) == (expected_size, expected_size)
-    assert updates == [
-        (expected_size, value) for value in range(expected_size + 1)
-    ]
-    copies = [
-        urlsplit(uri).path
-        for uri, method, *_ in requests
-        if method == "POST" and urlsplit(uri).path.endswith("/copy")
-    ]
-    assert copies == expected_copies
+    progress = Callback(hooks={"record": lambda *step: updates.append(step)})
+    fs.copy(source, destination, recursive=recursive, callback=progress)
+    assert updates == [(count, done) for done in range(count + 1)]
+
+
+def test_copy_without_progress_accepts_a_mixin_without_callback(mock_drive):
+    class OtherFS(AbstractFileSystem):
+        def copy(
+            self, path1, path2, recursive=False, maxdepth=None, on_error=None
+        ):
+            return path1, path2
+
+    class CombinedFS(GDriveFileSystem, OtherFS):
+        pass
+
+    drive, _ = mock_drive()
+    fs = CombinedFS("root", google_auth=drive.auth, skip_instance_cache=True)
+    assert fs.copy("root/a", "root/b") == ("root/a", "root/b")
 
 
 def test_copy_fallback_forwards_callback_to_mro_mixin(mock_drive):
