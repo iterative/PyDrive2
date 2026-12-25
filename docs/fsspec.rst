@@ -278,7 +278,12 @@ Failed requests
 
 The filesystem repeats a request that Drive answers with a server error or
 a rate limit. Every request is also repeated, up to three times, after a
-timeout or a lost connection. A download, or a read from a file opened with
+timeout or a lost connection. For uploads sent in chunks, the client
+resumes at the offset Drive confirms. The retry budget resets each time
+Drive confirms more bytes. If a session expires, the upload can restart
+from the beginning up to three times when it has a fixed file ID.
+
+A download, or a read from a file opened with
 ``open()``, resumes at the first byte it has not returned yet. If the file
 now has another size, or Drive starts a Google Workspace export over, the
 read raises ``OSError`` with ``errno.EIO``. Catch ``OSError`` for transport

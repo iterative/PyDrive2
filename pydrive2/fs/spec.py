@@ -73,7 +73,9 @@ _LIST_FIELDS = (
 _WORKSPACE_TYPE_PREFIX = "application/vnd.google-apps."
 _NAME_FIELDS = "nextPageToken,incompleteSearch,files(id,name,parents,mimeType)"
 _MAX_QUERY_TERMS = 50
+_DRIVE_RETRIES = 15
 _CONNECTION_RETRIES = 3
+_SESSION_RESTARTS = 3
 # One request for IDs covers this many new files and folders.
 _NEW_ID_BATCH = 100
 # Writes replace only these latest files, about 350 bytes each.
@@ -895,6 +897,7 @@ def _gdrive_retry(
     connection_failures=False,
     server_errors=True,
     delete_conflict_retries=0,
+    upload=None,
 ):
     def should_retry(exc):
         if not isinstance(exc, ApiRequestError):
@@ -911,9 +914,10 @@ def _gdrive_retry(
     @wraps(func)
     def retrying(*args, **kwargs):
         # 16 tries, start at 0.5s, multiply by golden ratio, cap at 20s
-        drive_retries = 15
+        drive_retries = _DRIVE_RETRIES
         connection_retries = _CONNECTION_RETRIES if connection_failures else 0
         conflict_retries = delete_conflict_retries
+        progress = 0
         retries = 0
         while True:
             try:
@@ -932,10 +936,25 @@ def _gdrive_retry(
                         "Retrying permanent delete after Drive conflict"
                     )
                     continue
+                if (
+                    upload is not None
+                    and upload.request.resumable_progress > progress
+                ):
+                    progress = upload.request.resumable_progress
+                    drive_retries = _DRIVE_RETRIES
+                    connection_retries = _CONNECTION_RETRIES
+                    retries = 0
                 if connection_retries and _is_connection_failure(exc):
                     connection_retries -= 1
                 elif drive_retries and should_retry(exc):
                     drive_retries -= 1
+                elif upload is not None and upload.restart_if_expired(exc):
+                    logger.debug("Restarting expired upload session")
+                elif upload is not None and (
+                    _is_connection_failure(exc) or should_retry(exc)
+                ):
+                    # Exhaustion must not trigger a whole-file retry.
+                    raise _NotRetried from exc
                 else:
                     raise
                 logger.debug(f"Retrying GDrive API call, error: {exc}.")
@@ -948,6 +967,47 @@ def _gdrive_retry(
 def _gdrive_retry_repeatable(func):
     """Retry timeouts and lost connections for operations safe to repeat."""
     return _gdrive_retry(func, connection_failures=True)
+
+
+class _Upload:
+    """Track one upload across session restarts."""
+
+    def __init__(self, request, file_id):
+        self.initial = request
+        self.request = copy.copy(request)
+        # A fresh session could create a duplicate without a fixed file ID.
+        self.can_restart = bool(file_id)
+        self.restarts = 0
+
+    def restart_if_expired(self, exc):
+        if self.request.resumable_uri is None or not isinstance(
+            exc, ApiRequestError
+        ):
+            return False
+        code = exc.error.get("code")
+        # After a full-range 308 the client may send an empty final chunk.
+        if code not in (404, 410) and not (
+            code == 400
+            and self.request.resumable_progress
+            == self.request.resumable.size()
+        ):
+            return False
+        if not self.can_restart or self.restarts >= _SESSION_RESTARTS:
+            # A session 404 does not mean the destination was deleted.
+            raise _NotRetried from exc
+        self.restarts += 1
+        self.request = copy.copy(self.initial)
+        return True
+
+
+def _resume_upload(execute, request, file_id):
+    # Reusing the request makes the Google client check Drive’s offset.
+    upload = _Upload(request, file_id)
+    return _gdrive_retry(
+        lambda: execute(upload.request),
+        connection_failures=True,
+        upload=upload,
+    )()
 
 
 def _made_by_an_earlier_attempt(exc):
@@ -2588,7 +2648,7 @@ class GDriveFileSystem(AbstractFileSystem):
         def send():
             item = self.client.CreateFile(metadata)
             item.content = stream
-            item.Upload()
+            item._Upload(None, None, retry=_resume_upload)
             return item
 
         try:
@@ -2637,7 +2697,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 {"name": name, "parents": [parent_id]}
             )
             item.content = stream
-            item._Upload(None, None, new_id)
+            item._Upload(None, None, new_id, retry=_resume_upload)
             return item
 
         return self._gdrive_create(send)
