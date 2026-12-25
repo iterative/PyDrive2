@@ -100,6 +100,8 @@ Filesystem paths and listings
 - Use ``fs.find(path, detail=True)`` to request metadata. The second
   positional argument now sets ``maxdepth``, so ``fs.find(path, True)``
   raises ``TypeError``.
+- A glob ending in a slash, such as ``root/dir/*/``, now selects only
+  folders in ``get()``, ``copy()`` and ``rm()``. It used to select files too.
 - For a trashed file or folder ID, ``exists()`` returns ``False`` and
   ``info()`` raises ``FileNotFoundError``. Drive may still allow a file to
   be read by ID.
