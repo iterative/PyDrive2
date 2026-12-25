@@ -7764,6 +7764,399 @@ def test_get_skips_a_doc_export_when_a_binary_already_has_the_local_name(
     )
 
 
+def _patch_case_insensitive_lstat(monkeypatch):
+    real_lstat = os.lstat
+
+    def case_insensitive_lstat(path, *args, **kwargs):
+        try:
+            return real_lstat(path, *args, **kwargs)
+        except FileNotFoundError:
+            parent, name = os.path.split(os.fspath(path))
+            if parent and os.path.isdir(parent):
+                for entry in os.listdir(parent):
+                    if entry.casefold() == name.casefold():
+                        return real_lstat(
+                            os.path.join(parent, entry), *args, **kwargs
+                        )
+            raise
+
+    monkeypatch.setattr(os.path, "normcase", lambda p: p)
+    monkeypatch.setattr(os, "lstat", case_insensitive_lstat)
+
+
+def test_recursive_get_skips_folder_and_descendants_colliding_with_doc_export(
+    mock_drive, tmp_path, caplog
+):
+    report = dict(GOOGLE_DOC, name="report", parents=["root"])
+    colliding = dict(folder("report.docx", "D"), parents=["root"])
+    nested = dict(folder("nested", "N"), parents=["D"])
+    child = dict(TEXT_FILE, id="C", name="child.txt", parents=["D"])
+    leaf = dict(TEXT_FILE, id="L", name="leaf.txt", parents=["N"])
+    drive, requests = mock_drive(
+        listing(
+            report,
+            colliding,
+            dict(TEXT_FILE, name="summary", parents=["root"]),
+        ),
+        listing(child, nested),
+        listing(leaf),
+        ({"status": "200"}, b"PK"),
+        DOWNLOAD,
+    )
+    out = tmp_path / "out"
+    filesystem(drive).get("root", str(out), recursive=True)
+
+    saved = out / "report.docx"
+    assert saved.read_bytes() == b"PK"
+    assert (out / "summary").read_bytes() == DOWNLOAD[1]
+    assert [urlsplit(r[0]).path for r in requests[3:]] == [
+        "/drive/v3/files/doc-ID/export",
+        "/drive/v3/files/A",
+    ]
+    (warning,) = caplog.messages
+    assert warning.replace("\\", "/") == (
+        f"Skipping root/report.docx: another item was saved as {saved.as_posix()}"
+        ", so nothing is saved below it"
+    )
+
+
+def test_get_skips_doc_export_colliding_with_explicit_folder(
+    mock_drive, tmp_path, caplog
+):
+    report = dict(GOOGLE_DOC, name="report")
+    colliding = folder("report.docx", "D")
+    drive, requests = mock_drive(listing(colliding), listing(report))
+    out = tmp_path / "out"
+    saved = out / "report.docx"
+    filesystem(drive).get(
+        ["root/report.docx", "root/report"],
+        [str(saved), str(out / "report")],
+    )
+
+    assert saved.is_dir()
+    assert len(requests) == 2
+    (warning,) = caplog.messages
+    assert warning.replace("\\", "/") == (
+        f"Skipping root/report: another item was saved as {saved.as_posix()}"
+    )
+
+
+@pytest.mark.parametrize("mode", ["inode", "normcase"])
+@pytest.mark.parametrize("folder_first", [False, True])
+def test_recursive_get_keeps_first_case_insensitive_name(
+    mock_drive, tmp_path, caplog, monkeypatch, mode, folder_first
+):
+    if mode == "inode":
+        _patch_case_insensitive_lstat(monkeypatch)
+    else:
+        monkeypatch.setattr(os.path, "normcase", str.lower)
+    directory, filename = (
+        ("Note", "note") if folder_first else ("note", "Note")
+    )
+    parent = dict(folder(directory, "D"), parents=["root"])
+    child = dict(TEXT_FILE, id="C", name="child.txt", parents=["D"])
+    file = dict(NOTE, name=filename, parents=["root"])
+    drive, requests = mock_drive(
+        listing(parent, file), listing(child), DOWNLOAD
+    )
+    out = tmp_path / "out"
+    filesystem(drive).get("root", str(out), recursive=True)
+
+    saved = out / "Note"
+    if folder_first:
+        saved /= "child.txt"
+    assert saved.read_bytes() == DOWNLOAD[1]
+    assert len(requests) == 3
+    (warning,) = caplog.messages
+    assert "Skipping root/note:" in warning
+
+
+@pytest.mark.parametrize(
+    ("doc_name", "windows_ci"),
+    [("report", False), ("Report", True)],
+    ids=["exact", "windows-case-insensitive"],
+)
+def test_get_explicit_descendant_under_colliding_file_skips_cleanly(
+    mock_drive, tmp_path, caplog, monkeypatch, doc_name, windows_ci
+):
+    if windows_ci:
+        _patch_windows_not_a_directory(monkeypatch)
+        _patch_case_insensitive_lstat(monkeypatch)
+    report = dict(GOOGLE_DOC, name=doc_name)
+    colliding = folder("report.docx", "D")
+    child = dict(TEXT_FILE, id="C", name="child.txt")
+    drive, requests = mock_drive(
+        listing(report),
+        ({"status": "200"}, b"PK"),
+        listing(colliding),
+        listing(child),
+    )
+    out = tmp_path / "out"
+    child_dest = out / "report.docx" / "child.txt"
+    filesystem(drive).get(
+        [f"root/{doc_name}", "root/report.docx/child.txt"],
+        [str(out / doc_name), str(child_dest)],
+    )
+
+    assert (out / f"{doc_name}.docx").read_bytes() == b"PK"
+    assert len(requests) == 4
+    (warning,) = caplog.messages
+    assert warning.replace("\\", "/") == (
+        "Skipping root/report.docx/child.txt: "
+        f"another item was saved as {child_dest.parent.resolve().as_posix()}"
+        ", so nothing is saved below it"
+    )
+
+
+def _patch_windows_not_a_directory(monkeypatch):
+    real = os.lstat
+
+    def wrapped(path, *args, **kwargs):
+        try:
+            return real(path, *args, **kwargs)
+        except NotADirectoryError:
+            raise FileNotFoundError(
+                errno.ENOENT, os.strerror(errno.ENOENT), path
+            ) from None
+
+    monkeypatch.setattr(os, "lstat", wrapped)
+
+
+@pytest.mark.parametrize("windows_lstat", [False, True])
+@pytest.mark.parametrize("relative", ["child.txt", "sub/child.txt"])
+def test_get_raises_not_a_directory_before_download_for_preexisting_file(
+    mock_drive, tmp_path, monkeypatch, windows_lstat, relative
+):
+    if windows_lstat:
+        _patch_windows_not_a_directory(monkeypatch)
+    existing = tmp_path / "blocker"
+    existing.write_bytes(b"preexisting")
+    drive, requests = mock_drive(
+        listing(NOTE),
+        DOWNLOAD,
+        listing(folder("dir", "D")),
+        listing(dict(TEXT_FILE, id="C", name="child.txt")),
+    )
+    with pytest.raises(NotADirectoryError):
+        filesystem(drive).get(
+            ["root/note", "root/dir/child.txt"],
+            [str(tmp_path / "note"), str(existing / relative)],
+        )
+    assert len(requests) == 4
+    assert existing.read_bytes() == b"preexisting"
+
+    direct_drive, direct_requests = mock_drive(listing(NOTE))
+    with pytest.raises(NotADirectoryError):
+        filesystem(direct_drive).get_file(
+            "root/note", str(existing / relative)
+        )
+    assert len(direct_requests) == 1
+
+
+def test_get_file_uses_resolved_parent_for_a_new_directory(
+    mock_drive, tmp_path
+):
+    link = tmp_path / "link"
+    target = tmp_path / "real" / "nested"
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError as error:
+        pytest.skip(f"symlinks unavailable: {error}")
+    drive, _ = mock_drive(listing(NOTE), DOWNLOAD)
+    filesystem(drive).get_file("root/note", str(link / "note"))
+    assert (target / "note").read_bytes() == DOWNLOAD[1]
+
+
+def test_bounded_get_warns_once_for_a_blocked_parent(
+    mock_drive, tmp_path, caplog
+):
+    report = dict(GOOGLE_DOC, name="report", parents=["root"])
+    parent = dict(folder("report.docx", "D"), parents=["root"])
+    drive, requests = mock_drive(
+        listing(report, parent),
+        listing(
+            *(
+                dict(TEXT_FILE, id=i, name=i, parents=["D"])
+                for i in ("one", "two")
+            )
+        ),
+        ({"status": "200"}, b"PK"),
+    )
+    out = tmp_path / "out"
+    filesystem(drive).get("root/", str(out), recursive=True, maxdepth=2)
+    assert len(requests) == 3
+    (warning,) = caplog.messages
+    assert warning.endswith(
+        f"{(out / 'report.docx').resolve()}, so nothing is saved below it"
+    )
+
+
+def test_get_validates_symlink_ancestors_before_download(
+    mock_drive, tmp_path, monkeypatch
+):
+    _patch_windows_not_a_directory(monkeypatch)
+    blocker = tmp_path / "blocker"
+    blocker.write_bytes(b"preexisting")
+    link_file = tmp_path / "link_file"
+    try:
+        link_file.symlink_to(blocker)
+    except OSError as error:
+        pytest.skip(f"symlinks unavailable: {error}")
+    drive, requests = mock_drive(listing(NOTE))
+    with pytest.raises(NotADirectoryError):
+        filesystem(drive).get_file("root/note", str(link_file / "child.txt"))
+    assert len(requests) == 1
+    assert blocker.read_bytes() == b"preexisting"
+
+
+def test_recursive_get_into_symlinked_directory_downloads_all_files(
+    mock_drive, tmp_path, caplog
+):
+    real_out = tmp_path / "real_out"
+    link_out = tmp_path / "link_out"
+    try:
+        link_out.symlink_to(real_out, target_is_directory=True)
+    except OSError as error:
+        pytest.skip(f"symlinks unavailable: {error}")
+
+    first = dict(TEXT_FILE, id="A", name="a.txt", parents=["root"])
+    second = dict(TEXT_FILE, id="B", name="b.txt", parents=["root"])
+    sub = dict(folder("sub", "S"), parents=["root"])
+    nested = dict(TEXT_FILE, id="C", name="c.txt", parents=["S"])
+    drive, _ = mock_drive(
+        listing(first, second, sub),
+        listing(nested),
+        DOWNLOAD,
+        DOWNLOAD,
+        DOWNLOAD,
+    )
+    filesystem(drive).get("root/", str(link_out), recursive=True)
+
+    assert (real_out / "a.txt").read_bytes() == DOWNLOAD[1]
+    assert (real_out / "b.txt").read_bytes() == DOWNLOAD[1]
+    assert (real_out / "sub" / "c.txt").read_bytes() == DOWNLOAD[1]
+    assert caplog.messages == []
+
+
+@pytest.mark.parametrize("home_path", [False, True])
+def test_get_skips_file_colliding_with_implicitly_created_parent_dir(
+    mock_drive, tmp_path, caplog, monkeypatch, home_path
+):
+    _patch_case_insensitive_lstat(monkeypatch)
+    colliding = dict(folder("Report.docx", "D"), parents=["root"])
+    child = dict(TEXT_FILE, id="C", name="child.txt", parents=["D"])
+    report = dict(GOOGLE_DOC, name="report", parents=["root"])
+    out = tmp_path / "out"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    target = "~/out" if home_path else str(out)
+    for source in ("root", "root/"):
+        caplog.clear()
+        drive, requests = mock_drive(
+            listing(colliding, report),
+            listing(child),
+            DOWNLOAD,
+        )
+        filesystem(drive).get(source, target, recursive=True, maxdepth=2)
+        assert (out / "Report.docx" / "child.txt").read_bytes() == DOWNLOAD[1]
+        assert len(requests) == 3
+        (warning,) = caplog.messages
+        expected = (out / "report.docx").as_posix()
+        assert warning.replace("\\", "/") == (
+            f"Skipping root/report: another item was saved as {expected}"
+        )
+
+
+def test_get_repeated_list_keeps_the_first_downloaded_child(
+    mock_drive, tmp_path, caplog
+):
+    for _ in range(2):
+        caplog.clear()
+        explicit_out = tmp_path / "explicit"
+        drive, requests = mock_drive(
+            listing(folder("report.docx", "D")),
+            listing(dict(TEXT_FILE, id="C", name="child.txt")),
+            DOWNLOAD,
+            listing(dict(GOOGLE_DOC, name="report")),
+        )
+        filesystem(drive).get(
+            ["root/report.docx/child.txt", "root/report"],
+            [
+                str(explicit_out / "report.docx" / "child.txt"),
+                str(explicit_out / "report"),
+            ],
+        )
+        assert (
+            explicit_out / "report.docx" / "child.txt"
+        ).read_bytes() == DOWNLOAD[1]
+        assert len(requests) == 4
+        (warning,) = caplog.messages
+        expected = (explicit_out / "report.docx").as_posix()
+        assert warning.replace("\\", "/") == (
+            f"Skipping root/report: another item was saved as {expected}"
+        )
+
+
+def test_get_flattened_list_downloads_child_when_folder_name_collides(
+    mock_drive, tmp_path, caplog
+):
+    report = dict(GOOGLE_DOC, name="report")
+    colliding = folder("report.docx", "D")
+    child = dict(TEXT_FILE, id="C", name="child.txt", parents=["D"])
+    drive, _ = mock_drive(
+        listing(report),
+        listing(colliding),
+        listing(child),
+        listing(report),
+        ({"status": "200"}, b"PK"),
+        listing(child),
+        DOWNLOAD,
+    )
+    out = tmp_path / "out"
+    filesystem(drive).get(
+        ["root/report", "root/report.docx"], str(out), recursive=True
+    )
+
+    assert (out / "report.docx").read_bytes() == b"PK"
+    assert (out / "child.txt").read_bytes() == DOWNLOAD[1]
+    (warning,) = caplog.messages
+    expected = (out / "report.docx").as_posix()
+    assert warning.replace("\\", "/") == (
+        f"Skipping root/report.docx: another item was saved as {expected}"
+        ", so nothing is saved below it"
+    )
+
+
+def test_get_rejects_an_unrelated_existing_directory(mock_drive, tmp_path):
+    other = dict(TEXT_FILE, id="O", name="other")
+    drive, requests = mock_drive(listing(NOTE), DOWNLOAD, listing(other))
+    taken = tmp_path / "taken"
+    taken.mkdir()
+    with pytest.raises(IsADirectoryError):
+        filesystem(drive).get(
+            ["root/note", "root/other"],
+            [str(tmp_path / "note"), str(taken)],
+        )
+    assert len(requests) == 3
+    assert (tmp_path / "note").read_bytes() == DOWNLOAD[1]
+
+
+def test_get_skips_a_directory_beneath_a_saved_file(
+    mock_drive, tmp_path, caplog
+):
+    drive, requests = mock_drive(
+        listing(NOTE), DOWNLOAD, listing(folder("sub", "S"))
+    )
+    out = tmp_path / "out"
+    filesystem(drive).get(
+        ["root/note", "root/sub"], [str(out), str(out / "sub")]
+    )
+    assert out.read_bytes() == DOWNLOAD[1]
+    assert len(requests) == 3
+    assert len(caplog.messages) == 1
+    assert "nothing is saved below it" in caplog.messages[0]
+
+
 def test_recursive_get_after_a_dangling_shortcut_saves_a_file_of_its_name(
     mock_drive, tmp_path
 ):

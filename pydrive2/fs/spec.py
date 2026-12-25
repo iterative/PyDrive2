@@ -209,8 +209,8 @@ class _GetCall:
     recursive: bool
     explicit_sources: set[str]
     refused_exports: list[str] | None
-    written: set[str] = field(default_factory=set)
-    file_ids: set[tuple[int, int]] = field(default_factory=set)
+    saved: set[str | tuple[int, int]] = field(default_factory=set)
+    blockers: set[str] = field(default_factory=set)
     # Aliases belong to this download. Never publish them in the directory
     # cache used to resolve uploads, moves and deletes.
     linked_dirs: dict[str, dict[str, _LinkedDirectory]] = field(
@@ -465,6 +465,28 @@ class _GetCall:
                             self.linked_files[path] = item
                     rows.append(item)
                 yield parent, rows, complete
+
+    def is_blocked(self, rpath, directory):
+        path = _blocking_file(directory, self.saved)
+        if path is None:
+            return False
+        key = os.path.normcase(path)
+        if key not in self.blockers:
+            self.blockers.add(key)
+            logger.warning(
+                "Skipping %s: another item was saved as %s, "
+                "so nothing is saved below it",
+                rpath,
+                path,
+            )
+        return True
+
+    def record(self, path):
+        # A previously existing parent is also taken once we save a child.
+        for entry in _local_parents(path):
+            if os.path.normcase(entry) in self.saved:
+                break
+            self.saved.update(_local_keys(entry))
 
 
 class _RecursiveDownload(AbstractFileSystem):
@@ -754,6 +776,16 @@ def _ancestors(path):
         yield path
 
 
+def _local_parents(path):
+    """Yield the resolved path itself, then its parents."""
+    while True:
+        yield path
+        parent = os.path.dirname(path)
+        if parent == path:
+            return
+        path = parent
+
+
 def _batches(items, size):
     iterator = iter(items)
     while batch := list(islice(iterator, size)):
@@ -943,6 +975,38 @@ def _destination_mode(path):
     return mode
 
 
+def _local_keys(path):
+    """Check both the name and inode on case-insensitive volumes."""
+    keys: set[str | tuple[int, int]] = {os.path.normcase(path)}
+    with suppress(FileNotFoundError, NotADirectoryError):
+        info = os.lstat(path)
+        if info.st_ino:
+            keys.add((info.st_dev, info.st_ino))
+    return keys
+
+
+def _blocking_file(directory, saved=frozenset()):
+    """Find a file saved by this download where a directory is needed."""
+    for path in _local_parents(directory):
+        try:
+            info = os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            # Windows can report a non-directory ancestor as missing.
+            if os.path.normcase(path) in saved:
+                return path
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            break
+        if os.path.normcase(path) in saved or (
+            info.st_ino and (info.st_dev, info.st_ino) in saved
+        ):
+            return path
+        raise NotADirectoryError(
+            errno.ENOTDIR, os.strerror(errno.ENOTDIR), path
+        )
+    return None
+
+
 def _download_path(destination):
     path = os.fsdecode(destination)
     if not path:
@@ -951,9 +1015,7 @@ def _download_path(destination):
     if name in ("", ".", ".."):
         raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)
     parent = os.path.realpath(parent or ".")
-    destination = os.path.join(parent, name)
-    _destination_mode(destination)
-    return destination
+    return os.path.join(parent, name)
 
 
 @contextmanager
@@ -2889,6 +2951,15 @@ class GDriveFileSystem(AbstractFileSystem):
                 rpath, os.fspath(lpath), callback, block_size, call
             )
 
+    @staticmethod
+    def _make_local_dir(rpath, lpath, call):
+        directory = os.path.realpath(lpath)
+        if call and call.is_blocked(rpath, directory):
+            return
+        os.makedirs(directory, exist_ok=True)
+        if call:
+            call.record(directory)
+
     def _get_readable_file(self, rpath, lpath, callback, block_size, call):
         if call:
             rpath = self._canonical_path(rpath)
@@ -2899,7 +2970,7 @@ class GDriveFileSystem(AbstractFileSystem):
         )
         try:
             if call and (rpath in call.real_dirs or rpath in call.linked_dirs):
-                os.makedirs(lpath, exist_ok=True)
+                self._make_local_dir(rpath, lpath, call)
                 return
             item = call.linked_files.get(rpath) if call else None
             download = self._readable(rpath, listed=item)
@@ -2909,7 +2980,7 @@ class GDriveFileSystem(AbstractFileSystem):
             logger.warning("Skipping %s: %s", rpath, exc)
             return
         except IsADirectoryError:
-            os.makedirs(lpath, exist_ok=True)
+            self._make_local_dir(rpath, lpath, call)
             return
         if call is not None:
             remote_name = posixpath.basename(rpath.rstrip("/"))
@@ -2919,23 +2990,18 @@ class GDriveFileSystem(AbstractFileSystem):
                 download.extension
             ):
                 lpath += download.extension
-            # A Doc named "a" and a file named "a.docx" share a local name.
-            local_key = os.path.normcase(os.path.abspath(lpath))
-            # The volume may ignore case even when normcase preserves it.
-            collision = local_key in call.written
-            if not collision and call.file_ids:
-                with suppress(FileNotFoundError):
-                    existing = os.lstat(lpath)
-                    collision = (
-                        existing.st_dev,
-                        existing.st_ino,
-                    ) in call.file_ids
-            if collision:
-                logger.warning(
-                    "Skipping %s: another item was saved as %s", rpath, lpath
-                )
-                return
         destination = _download_path(lpath)
+        parent = os.path.dirname(destination)
+        if call is None:
+            _blocking_file(parent)
+        elif call.is_blocked(rpath, parent):
+            return
+        elif not call.saved.isdisjoint(_local_keys(destination)):
+            logger.warning(
+                "Skipping %s: another item was saved as %s", rpath, lpath
+            )
+            return
+        _destination_mode(destination)
         checked = download.checksum is not None
         with (
             self._download_errors(download, discovered),
@@ -2958,10 +3024,7 @@ class GDriveFileSystem(AbstractFileSystem):
                     rpath,
                 )
         if call is not None:
-            call.written.add(local_key)
-            saved = os.lstat(lpath)
-            if saved.st_ino:
-                call.file_ids.add((saved.st_dev, saved.st_ino))
+            call.record(destination)
 
     @staticmethod
     def _write_download(stream, lpath, callback, hash_content):
