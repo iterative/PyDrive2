@@ -1244,14 +1244,20 @@ class GDriveFileSystem(AbstractFileSystem):
     def _get_kwargs_from_urls(cls, path):
         # A filesystem caches names relative to a single Drive root.
         root, _, _ = cls._strip_protocol(path).partition("/")
-        return {} if root in {"", "root"} else {"path": root}
+        return {} if root == "root" else {"path": root}
 
-    def split_path(self, path):
-        path = self._strip_protocol(path)
+    @classmethod
+    def _strip_protocol(cls, path):
+        path = super()._strip_protocol(path)
+        if isinstance(path, list):
+            return path  # fsspec already applied this method to each item.
         if "//" in path:
             path = re.sub(r"/{2,}", "/", path)
-        root, _, base = path.partition("/")
-        return root or "root", base
+        return f"root{path}" if not path or path.startswith("/") else path
+
+    def split_path(self, path):
+        root, _, base = self._strip_protocol(path).partition("/")
+        return root, base
 
     def _split_mounted_path(self, path):
         root, base = self.split_path(path)
@@ -1987,11 +1993,50 @@ class GDriveFileSystem(AbstractFileSystem):
             method, "__func__", None
         ) is getattr(GDriveFileSystem, name)
 
+    def expand_path(
+        self,
+        path,
+        recursive=False,
+        maxdepth=None,
+        assume_literal=False,
+        **kwargs,
+    ):
+        if maxdepth is not None and maxdepth < 1:
+            raise ValueError("maxdepth must be at least 1")
+        paths = [path] if isinstance(path, (str, os.PathLike)) else list(path)
+        out = set()
+        for item in paths:
+            raw = os.fspath(item)
+            depth = maxdepth
+            if not assume_literal and has_magic(raw):
+                # fsspec would strip the slash that limits a glob to folders.
+                found = self.glob(raw, maxdepth=maxdepth, **kwargs)
+                out.update(found)
+                if maxdepth == 1:
+                    continue
+                if maxdepth is not None:
+                    depth -= 1
+            else:
+                found = [raw]
+            try:
+                out.update(
+                    super().expand_path(
+                        found, recursive, depth, assume_literal=True, **kwargs
+                    )
+                )
+            except FileNotFoundError as exc:
+                # fsspec sets no errno when an operand matched nothing.
+                if exc.errno:
+                    raise
+        if not out:
+            raise FileNotFoundError(paths)
+        return sorted(out)
+
     def glob(self, path, maxdepth=None, **kwargs):
+        path = os.fspath(path)
         if (
             not kwargs.get("detail")
-            and isinstance(path, str)
-            and has_magic(self._strip_protocol(path))
+            and has_magic(path)
             and self._uses_default("find")
         ):
             # fsspec's path-only glob asks find(detail=True) to identify dirs.
@@ -2234,11 +2279,6 @@ class GDriveFileSystem(AbstractFileSystem):
         )
         if not single_listing and (download or not recursive):
             return None
-        target = (
-            posixpath.join(*self._split_mounted_path(raw)).rstrip("/")
-            if single_listing and recursive
-            else raw
-        )
         listed = _ListedItems(
             download=download,
             recursive=bool(recursive),
@@ -2247,7 +2287,7 @@ class GDriveFileSystem(AbstractFileSystem):
         token = _TRANSFER_LISTING.set((self, listed))
         try:
             paths = self.expand_path(
-                target, recursive=recursive, maxdepth=maxdepth, **kwargs
+                raw, recursive=recursive, maxdepth=maxdepth, **kwargs
             )
         finally:
             _TRANSFER_LISTING.reset(token)
@@ -3214,14 +3254,8 @@ class GDriveFileSystem(AbstractFileSystem):
             ):
                 checked_root = True
         bounded = maxdepth is not None
-        expanded = self.expand_path(
+        items = self.expand_path(
             operands, recursive=recursive and bounded, maxdepth=maxdepth
-        )
-        items = sorted(
-            {
-                posixpath.join(*self._split_mounted_path(item)).rstrip("/")
-                for item in expanded
-            }
         )
         if not checked_root and items and items[0] == self.root:
             self._refuse_drive_root(self.root, fresh=not recursive or bounded)
