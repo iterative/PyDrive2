@@ -235,6 +235,10 @@ client moves, trashes, or deletes a folder, call
 The next lookup checks Drive for all folders with that name, including any
 same-name folder that still exists.
 
+``rm()``, ``rm_file()`` and ``rmdir()`` look up every folder in a named path
+on Drive again before they remove anything, with one request for each. They
+need no ``invalidate_cache()`` first.
+
 For a known named folder, ``info()`` and ``isdir()`` can answer from the
 cached ID without contacting Drive.
 

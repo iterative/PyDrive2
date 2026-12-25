@@ -285,26 +285,6 @@ class DirectoryCache:
                 self._listed_parents.pop(parent, None)
                 self._drop_subtrees(self._remove_name(parent, name))
 
-    def reconcile_folders(self, path, listing):
-        """Discard a cached folder and its children if its name changed IDs."""
-        with self.lock:
-            cached, name = self._parents_of_path(path)
-            targets = set(cached).union(listing.folders)
-            self._invalidate_pending_reads(targets, name)
-            stale = [
-                parent
-                for parent in targets
-                if (ids := self.children.get(parent, {}).get(name))
-                and set(ids)
-                != set(listing.folders.get(parent, {}).get(name, ()))
-            ]
-            if not stale:
-                return
-            self.generation += 1
-            for parent in stale:
-                self._listed_parents.pop(parent, None)
-                self._drop_subtrees(self._remove_name(parent, name))
-
     def refresh(self, path):
         """Force re-resolution of path and its ancestors without dropping siblings."""
         with self.lock:
@@ -320,7 +300,7 @@ class DirectoryCache:
             if old := self.parents.get(item_id):
                 self._unlink(old.parent, old.name, (item_id,))
             self._drop_subtrees([item_id])
-            self.known_files.forget_unplaced(path)
+            self.known_files.forget_path(path, *self._parents_of_path(path))
             self._recheck_path(path)
 
     def _recheck_name(self, parent, name):
@@ -712,7 +692,8 @@ class KnownFiles:
                 and known is not None
                 and known.id != file_id
             ):
-                # A later lookup learned a different file or requested a recheck.
+                # A different cached ID may belong to a file renamed away.
+                self._files[key] = known._replace(id=None)
                 current = False
             else:
                 self._forget(key)

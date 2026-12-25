@@ -12,14 +12,9 @@ import pytest
 from google.oauth2.credentials import Credentials
 
 from pydrive2.auth import AuthError
-from pydrive2.files import ApiRequestError
-from pydrive2.fs import GDriveFileSystem
-from pydrive2.fs.spec import (
-    FOLDER_MIME_TYPE,
-    GDriveAuthError,
-    _client_auth,
-    _ensure_private_dir,
-)
+from pydrive2.files import FOLDER_MIME_TYPE, ApiRequestError
+from pydrive2.fs import GDriveAuthError, GDriveFileSystem
+from pydrive2.fs.spec import _client_auth, _ensure_private_dir
 from pydrive2.test.http_mock import error_response, query, response
 
 
@@ -450,3 +445,12 @@ def test_filesystem_login_failure_can_be_caught_as_an_auth_error(tmp_path):
             client_json_file_path=str(tmp_path / "missing.json"),
         )
     assert isinstance(error.value, GDriveAuthError)
+
+
+def test_public_api_exports():
+    from pydrive2 import auth, files, fs
+
+    assert fs.GDriveAuthError is fs.spec.GDriveAuthError
+    assert "GDriveAuthError" in fs.__all__
+    assert "InvalidCredentialsError" in auth.__all__
+    assert "GoogleDriveFile" in files.__all__
