@@ -275,10 +275,8 @@ Failed requests
 
 The filesystem repeats a request that Drive answers with a server error or
 a rate limit. Every request is also repeated, up to three times, after a
-timeout or a lost connection. For uploads sent in chunks, the client
-resumes at the offset Drive confirms. The retry budget resets each time
-Drive confirms more bytes. If a session expires, the upload can restart
-from the beginning up to three times when it has a fixed file ID.
+timeout or a lost connection. For uploads sent in chunks, the retry
+budget resets each time Drive confirms more bytes.
 
 A download, or a read from a file opened with
 ``open()``, resumes at the first byte it has not returned yet. If the file
@@ -314,22 +312,32 @@ immediately on the same Drive ID, up to twice. If all three attempts
 return that conflict, the caller receives the third error. Moving a file
 to the trash returns the first conflict.
 
-A write may have reached Drive before the connection failed, so the
-filesystem makes it safe to send again:
+A new upload lets Drive assign the file ID. If a small upload times out,
+loses its connection, or gets a server error, Drive may have already saved
+the file. Before trying again, the filesystem looks in the same folder
+for a file with the exact name, size and MD5 checksum. A match counts as
+success. Another client may have uploaded that file. The next write to the
+path can then replace its content. If no match is visible, the filesystem
+creates a file again, which can leave a duplicate. A rate limit alone
+needs no lookup.
 
-- A new folder, an upload or a copy is sent with a file ID that Drive
-  generated beforehand. Drive refuses a second file with that ID, and the
-  filesystem then uses the one the first attempt made.
-- A move, a rename or a move to the trash has the same result when Drive
-  receives it twice.
-- A removal that finds the file already gone on a repeat is done.
+During a resumable upload the filesystem continues from the offset Drive
+confirms. If the session expires, it checks for a completed new file in
+the same way before restarting. An upload can restart up to three times.
+Replacements always retry against the known file ID while it exists.
 
-Drive creates a Google Docs file only with an ID of its own. A copy of one
-is not repeated after a connection failure or a server error, because Drive
-may have made the copy.
+Repeating a folder creation or a server-side copy after a lost response can
+leave duplicates. After an uncertain copy, the next write checks the name
+again so it updates the same file that reads select.
+
+A move, a rename or a move to the trash has the same
+result when Drive receives it twice. A removal that finds the file already
+gone on a repeat is done.
 
 The HTTP library can itself send a request again when a connection closes
-before any answer arrives. A permanent removal that worked can then end in
+before any answer arrives. If it repeats a small file creation, the
+filesystem has no chance to check for a completed upload first. This can
+leave two files. A permanent removal that worked can then end in
 ``FileNotFoundError``.
 
 Authentication
