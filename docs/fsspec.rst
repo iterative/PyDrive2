@@ -95,6 +95,32 @@ files shared by link.
 Writing files
 -------------
 
+For writes, use the filesystem's ``open()`` method so that an exception
+in the ``with`` block discards the unfinished file.
+
+.. code-block:: python
+
+    with fs.open("FOLDER_ID/report.csv", "wt", encoding="utf-8") as report:
+        report.write("name,total\n")
+
+The writer buffers up to ``fs.blocksize`` bytes in memory, then moves the
+file to temporary storage. ``flush()`` only flushes the local buffer.
+A successful exit or an explicit ``close()`` uploads the file and reports
+any upload error. Call ``discard()`` to cancel a pending write. An unclosed
+writer uploads nothing and logs a warning when garbage collected.
+
+A wrapper that closes the writer during exception handling can still upload
+partial data. This includes ``fsspec.open()``, an outer ``io.TextIOWrapper``
+and ``pyarrow.parquet.ParquetWriter(path, schema, filesystem=fs)``.
+
+If you use ``fsspec.open(...).open()``, keep the ``OpenFile`` and close it
+explicitly. Closing only the compressed stream can leave the Drive writer
+open and discard the file. This also applies to compression supplied by
+a caching filesystem such as ``blockcache``.
+
+Drive writes in an fsspec transaction or with ``autocommit=False`` raise
+``NotImplementedError``. This includes ``put()`` and ``put_file()``.
+
 A write replaces the content of a file at that path that the filesystem
 knows, and keeps the file, with its ID, type and sharing. The filesystem
 knows the latest 10,000 files it wrote or copied, or found by their path,
@@ -151,11 +177,16 @@ or remove it. After a move, the source is already at the destination.
 Listings
 --------
 
-The filesystem extra requires fsspec 2026.9.0 or newer. Use
-``find(path, detail=True)`` to request metadata. The second positional
-argument specifies traversal depth. Directory names returned by ``ls()``
-and ``info()`` end in a slash. ``find(withdirs=True)`` returns directory
-paths without a trailing slash, like fsspec's other traversal methods.
+The filesystem extra requires fsspec 2026.9.0 or newer. By default,
+``ls()``, ``find()`` and ``glob()`` return paths. Pass ``detail=True`` to
+include file size and checksum when available. For example,
+``fs.glob("root/*.csv", detail=True)`` maps matching paths to their
+metadata, as ``find()`` does. Detailed ``ls()`` returns a list of entries.
+The second positional argument to ``find()`` specifies traversal depth.
+
+Directory names returned by ``ls()`` and ``info()`` end in a slash.
+``find(withdirs=True)`` returns directory paths without a trailing slash,
+like fsspec's other traversal methods.
 When several Drive items share a path, detailed ``find()`` reports the
 matching file with the lowest Drive ID. With ``withdirs=True``, folders
 also participate in that choice, as they do in ``info()``. The search
@@ -435,9 +466,13 @@ Using filesystem
 
 ``mkdir(path, create_parents=False)`` requires an existing parent.
 ``makedirs(path, exist_ok=True)`` creates missing parents and accepts an
-existing directory. The filesystem caches directory IDs to speed up
-repeated lookups. After an external move or deletion, use
-``fs.invalidate_cache(path)`` for the affected path or
+existing directory. Both reuse cached metadata for the mounted folder
+when creating subfolders. Calling ``fs.makedirs("FOLDER_ID", exist_ok=True)``
+on the mount itself checks it directly with Drive.
+
+If another client moves, trashes, or deletes a folder, call
+``fs.invalidate_cache(path)`` before writing there again. Use
+``fs.invalidate_cache("FOLDER_ID")`` for the mount itself or
 ``fs.invalidate_cache()`` to clear the whole cache.
 
 When listing a single Drive folder, ``ls()`` returns entries in page order.
@@ -455,28 +490,6 @@ filesystem opened at a file ID, a negative ``end`` downloads from
 ``start`` to the end of the file. A read with ``compression`` downloads
 blocks from the beginning of the file. Drive exports a Google Workspace
 file whole.
-
-For writes, use the filesystem's ``open()`` method so that an exception
-in the ``with`` block discards the unfinished file.
-
-.. code-block:: python
-
-    with fs.open("FOLDER_ID/report.csv", "wt", encoding="utf-8") as report:
-        report.write("name,total\n")
-
-The writer buffers up to ``fs.blocksize`` bytes in memory, then moves the
-file to temporary storage. ``flush()`` only flushes the local buffer.
-A successful exit or an explicit ``close()`` uploads the file and reports
-any upload error. Call ``discard()`` to cancel a pending write. An abandoned
-writer is discarded with a warning when garbage collected.
-
-The top-level ``fsspec.open()`` wrapper closes the file even on an exception,
-so it can upload partial contents. If you call ``fsspec.open(...).open()``,
-keep the ``OpenFile`` returned by ``fsspec.open()`` and close it explicitly.
-Closing only the compressed stream can leave the Drive writer open.
-
-Drive writes do not support fsspec transactions or ``autocommit=False``.
-``put()`` and ``put_file()`` also refuse uploads inside a transaction.
 
 Filesystem instance offers a large number of methods for getting information
 about and manipulating files, refer to fsspec docs on

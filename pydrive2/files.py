@@ -27,6 +27,19 @@ from .auth import LoadAuth
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+__all__ = [
+    "DEFAULT_FILE_FIELDS",
+    "FOLDER_MIME_TYPE",
+    "MIME_TYPE_TO_BOM",
+    "SHORTCUT_MIME_TYPE",
+    "ApiRequestError",
+    "FileNotDownloadableError",
+    "FileNotUploadedError",
+    "GoogleDriveFile",
+    "GoogleDriveFileList",
+    "MediaIoReadable",
+]
+
 FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
 SHORTCUT_MIME_TYPE = "application/vnd.google-apps.shortcut"
 DEFAULT_FILE_FIELDS = (
@@ -35,7 +48,11 @@ DEFAULT_FILE_FIELDS = (
 )
 
 # File-level refusals keep Drive's message. Format refusals name the requested type.
-_EXPORT_FILE_REFUSALS = {"cannotExportFile", "fileNotExportable"}
+_EXPORT_FILE_REFUSALS = {
+    "cannotExportFile",
+    "exportSizeLimitExceeded",
+    "fileNotExportable",
+}
 _EXPORT_FORMAT_REFUSALS = _EXPORT_FILE_REFUSALS | {
     "conversionUnsupported",
     "exportFormatNotFound",
@@ -43,7 +60,7 @@ _EXPORT_FORMAT_REFUSALS = _EXPORT_FILE_REFUSALS | {
 _EXPORT_REFUSALS = _EXPORT_FORMAT_REFUSALS | {"badRequest"}
 _NO_CONTENT_TYPES = frozenset({FOLDER_MIME_TYPE, SHORTCUT_MIME_TYPE})
 
-WORKSPACE_EXPORT_TYPES = frozenset(
+_WORKSPACE_EXPORT_TYPES = frozenset(
     {
         "application/vnd.google-apps.document",
         "application/vnd.google-apps.spreadsheet",
@@ -51,6 +68,7 @@ WORKSPACE_EXPORT_TYPES = frozenset(
         "application/vnd.google-apps.drawing",
     }
 )
+_ROOT_ALIASES = frozenset({"root", "appDataFolder"})
 
 # Drive v3 ignores fields it does not know, so these would be dropped silently.
 _V2_FILE_FIELDS = {
@@ -130,6 +148,18 @@ def _read_from_start(stream, size):
     return bytes(data)
 
 
+def _content_bytes(stream):
+    """Read a seekable binary stream without moving its position."""
+    if isinstance(stream, io.BytesIO):
+        return stream.getvalue()
+    position = stream.tell()
+    stream.seek(0)
+    try:
+        return stream.read()
+    finally:
+        stream.seek(position)
+
+
 # Usage: MIME_TYPE_TO_BOM['<Google Drive mime type>']['<download mimetype>'].
 MIME_TYPE_TO_BOM = {
     "application/vnd.google-apps.document": {"text/plain": "\ufeff".encode()}
@@ -184,7 +214,7 @@ class FileNotUploadedError(RuntimeError):
     """Error trying to access metadata of file that is not uploaded."""
 
 
-class ApiRequestError(IOError):
+class ApiRequestError(OSError):
     def __init__(self, http_error):
         assert isinstance(http_error, errors.HttpError)
         try:
@@ -225,9 +255,10 @@ class _FileMetadataPages(ApiResourceList):
 
     @LoadAuth
     def _GetList(self):
-        params = dict(
-            self, supportsAllDrives=True, includeItemsFromAllDrives=True
-        )
+        params = dict(self)
+        for key in ("supportsAllDrives", "includeItemsFromAllDrives"):
+            if params.get(key) is None:
+                params[key] = True
         fields = params.get("fields") or f"files({DEFAULT_FILE_FIELDS})"
         # Keep the cursor even when the caller selects only file fields.
         params["fields"] = _ensure_field(fields, "nextPageToken")
@@ -238,7 +269,7 @@ class _FileMetadataPages(ApiResourceList):
                 .execute(http=self.http)
             )
         except errors.HttpError as error:
-            raise ApiRequestError(error)
+            raise ApiRequestError(error) from error
 
         return self.metadata.get("files", [])
 
@@ -256,7 +287,7 @@ class GoogleDriveFileList(_FileMetadataPages):
         ]
 
 
-class IoBuffer:
+class _IoBuffer:
     """Lightweight retention of one chunk."""
 
     def __init__(self):
@@ -282,12 +313,13 @@ class MediaIoReadable:
         """File-like wrapper around MediaIoBaseDownload.
 
         :param pre_buffer: Whether to read one chunk into an internal buffer
-        immediately in order to raise any potential errors.
-        :param remove_prefix: Bytes prefix to remove from internal pre_buffer.
+            immediately in order to raise any potential errors.
+        :param remove_prefix: Bytes prefix to remove from the start of the
+            stream.
         :raises: ApiRequestError
         """
         self.done = False
-        self._fd = IoBuffer()
+        self._fd = _IoBuffer()
         self.downloader = MediaIoBaseDownload(
             self._fd, request, chunksize=chunksize
         )
@@ -350,14 +382,28 @@ def _http_error(response, uri):
     return errors.HttpError(resp, content, uri=uri)
 
 
+def _is_identity_encoding(response):
+    """Whether the response body is sent without content decoding."""
+    encoding = (
+        (response.headers.get("content-encoding") or "").strip(" \t").lower()
+    )
+    return encoding in ("", "identity")
+
+
 def _range_answer(response):
-    """The first byte and the total size in a 206 answer, else None."""
-    if response.status_code != 206:
+    """The first byte, last byte, and total size in a 206 answer, else None."""
+    if response.status_code != 206 or not _is_identity_encoding(response):
         return None
     match = re.fullmatch(
-        r"bytes (\d+)-\d+/(\d+)", response.headers.get("content-range", "")
+        r"bytes ([0-9]+)-([0-9]+)/([0-9]+)",
+        (response.headers.get("content-range") or "").strip(" \t"),
     )
-    return (int(match[1]), int(match[2])) if match else None
+    if not match:
+        return None
+    start, end, total = int(match[1]), int(match[2]), int(match[3])
+    if not (start <= end < total):
+        return None
+    return (start, end, total)
 
 
 class _MediaStream:
@@ -381,7 +427,8 @@ class _MediaStream:
         self._chunksize = chunksize
         self._timeout = timeout
         self._response = None
-        self.size = None
+        self._response_end: int | None = None
+        self.size: int | None = None
         self.progress = 0
         self.done = False
         self._pieces: Iterator[bytes] | None = self._open()
@@ -398,59 +445,90 @@ class _MediaStream:
             timeout=self._timeout,
             verify=self._session.verify,
         )
-        if self.progress:
-            if response.status_code not in (200, 206, 404, 410, 416):
+        try:
+            self._response = response
+            expected = (
+                (200, 206, 404, 410, 416) if self.progress else (200, 206)
+            )
+            if response.status_code not in expected:
                 raise ApiRequestError(_http_error(response, self._uri))
-            answer = _range_answer(response)
-            if (
-                answer is None
-                or answer[0] != self.progress
-                or (self.size is not None and answer[1] != self.size)
-            ):
-                response.close()
-                raise OSError(
-                    errno.EIO,
-                    "Drive cannot continue this download from byte "
-                    f"{self.progress}; it changed or must start over",
-                )
-            self.size = answer[1]
-        else:
-            if response.status_code not in (200, 206):
-                raise ApiRequestError(_http_error(response, self._uri))
-            length = response.headers.get("content-length")
-            self.size = int(length) if length else None
-        self._response = response
-        return response.iter_content(self._chunksize)
+            size: int | None
+            response_end: int | None
+            if self.progress or response.status_code == 206:
+                answer = _range_answer(response)
+                if (
+                    answer is None
+                    or answer[0] != self.progress
+                    or (
+                        self.progress
+                        and self.size is not None
+                        and answer[2] != self.size
+                    )
+                ):
+                    message = (
+                        "Drive cannot continue this download from byte "
+                        f"{self.progress}; it changed or must start over"
+                        if self.progress
+                        else "Drive returned an unexpected partial response "
+                        "for the start of this download"
+                    )
+                    raise OSError(errno.EIO, message)
+                _, end, size = answer
+                response_end = end + 1
+            elif _is_identity_encoding(response):
+                length = response.headers.get("content-length")
+                if length and not re.fullmatch(r"[0-9]+", length.strip(" \t")):
+                    raise ValueError(f"Invalid Content-Length: {length!r}")
+                size = response_end = int(length) if length else None
+            else:
+                size = response_end = None
+            pieces = response.iter_content(self._chunksize)
+            self.size = size
+            self._response_end = response_end
+            return pieces
+        except BaseException:
+            self.close()
+            raise
 
     def read(self):
         """Return the next piece of up to chunksize bytes, or None at the end."""
         if self.done:
             return None
-        if self._pieces is None:
-            self._pieces = self._open()
         try:
+            if self._pieces is None:
+                self._pieces = self._open()
             piece = next(self._pieces, None)
-            if piece is None and self.progress < (self.size or 0):
-                raise ConnectionError(
-                    f"The download ended after {self.progress} of "
-                    f"{self.size} bytes"
+            if piece is None:
+                if self.progress < (self.size or 0):
+                    raise ConnectionError(
+                        f"The download ended after {self.progress} of "
+                        f"{self.size} bytes"
+                    )
+                self.done = True
+                self.close()
+                return None
+            next_progress = self.progress + len(piece)
+            if (
+                self._response_end is not None
+                and next_progress > self._response_end
+            ):
+                raise OSError(
+                    errno.EIO,
+                    "Drive sent more bytes than declared for this download "
+                    f"({next_progress} > {self._response_end})",
                 )
-        except Exception:
-            # A broken response cannot go on, so the next read opens another.
+            self.progress = next_progress
+            return piece
+        except BaseException:
             self.close()
             raise
-        if piece is None:
-            self.close()
-            self.done = True
-            return None
-        self.progress += len(piece)
-        return piece
 
     def close(self):
         """Release the connection."""
-        if self._response is not None:
-            self._response.close()
-        self._response = self._pieces = None
+        response = self._response
+        self._response = self._pieces = self._response_end = None
+        if response is not None:
+            response.close()
 
 
 class _FileState:
@@ -460,6 +538,8 @@ class _FileState:
         "auth",
         "content",
         "content_changed",
+        "export_mimetype",
+        "has_bom",
         "metadata",
         "owns_content",
         "uploaded",
@@ -473,7 +553,7 @@ class _FileState:
 class _SharedAttribute(ApiAttribute):
     """An API attribute kept in the state a file's shallow copies share."""
 
-    def __get__(self, obj, type=None):
+    def __get__(self, obj, objtype=None):
         return self if obj is None else getattr(obj._state, self.name, None)
 
     def __set__(self, obj, value):
@@ -492,17 +572,13 @@ class GoogleDriveFile(ApiResource):
     """
 
     # Listings keep many of these, so they have slots instead of dictionaries.
-    __slots__ = (
-        "__weakref__",
-        "_export_mimetype",
-        "_state",
-        "has_bom",
-        "http",
-    )
+    __slots__ = ("__weakref__", "_state", "http")
 
     auth = _SharedAttribute("auth")
     metadata = _SharedAttribute("metadata")
     uploaded = _SharedAttribute("uploaded")
+    has_bom = _SharedAttribute("has_bom")
+    _export_mimetype = _SharedAttribute("export_mimetype")
     _content = _SharedAttribute("content")
     _owns_content = _SharedAttribute("owns_content")
     _content_changed = _SharedAttribute("content_changed")
@@ -575,6 +651,8 @@ class GoogleDriveFile(ApiResource):
             self._owns_content = False
         self._content = stream
         self._content_changed = stream is not None
+        self._export_mimetype = None
+        self.has_bom = True
 
     def SetContentString(self, content, encoding="utf-8"):
         """Set content of this file to be a string.
@@ -588,8 +666,6 @@ class GoogleDriveFile(ApiResource):
         :param content: content of the file in string.
         :type content: str
         """
-        self._export_mimetype = None
-        self.has_bom = True
         self.content = io.BytesIO(content.encode(encoding))
         if self.get("mimeType") is None and self.get("id") is None:
             self["mimeType"] = "text/plain"
@@ -619,6 +695,9 @@ class GoogleDriveFile(ApiResource):
     ):
         """Get content of this file as a string.
 
+        Pending edits are read locally. If the stream is closed, a pending
+        edit raises ValueError and an uploaded file is fetched from Drive.
+
         :param mimetype: The mimetype of the content string.
         :type mimetype: str
 
@@ -631,12 +710,14 @@ class GoogleDriveFile(ApiResource):
         :returns: File content decoded with the requested encoding.
         :raises: ApiRequestError, FileNotUploadedError, FileNotDownloadableError
         """
-        stale = not self._content_changed and (
-            self.has_bom == remove_bom or self._export_mimetype != mimetype
-        )
-        if not isinstance(self.content, io.BytesIO) or stale:
+        if not self._content_changed and (
+            not isinstance(self.content, io.BytesIO)
+            or self.content.closed
+            or self.has_bom == remove_bom
+            or self._export_mimetype != mimetype
+        ):
             self.FetchContent(mimetype, remove_bom)
-        return self.content.getvalue().decode(encoding)
+        return _content_bytes(self.content).decode(encoding)
 
     def GetContentFile(
         self,
@@ -659,7 +740,7 @@ class GoogleDriveFile(ApiResource):
         :param remove_bom: Whether to remove the byte order marking.
         :type remove_bom: bool
         :param callback: passed two arguments: (total transferred, file size).
-        :type param: callable
+        :type callback: callable
         :param chunksize: chunksize in bytes (standard 100 MB(1024*1024*100))
         :type chunksize: int
         :param acknowledge_abuse: Acknowledging the risk and download file
@@ -682,6 +763,7 @@ class GoogleDriveFile(ApiResource):
                 if callback:
                     callback(stream.progress, stream.size)
 
+    @LoadAuth
     def GetContentIOBuffer(
         self,
         mimetype=None,
@@ -710,29 +792,13 @@ class GoogleDriveFile(ApiResource):
         :raises: ApiRequestError, FileNotUploadedError, FileNotDownloadableError
         """
 
-        return self._OpenBuffer(
-            mimetype,
-            acknowledge_abuse,
-            remove_bom=remove_bom,
-            encoding=encoding,
-            chunksize=chunksize,
-        )
-
-    @LoadAuth
-    def _OpenBuffer(
-        self,
-        mimetype=None,
-        acknowledge_abuse=False,
-        *,
-        remove_bom=False,
-        **reader_options,
-    ):
         def open_stream(request, content_type):
             prefix = self._GetBOM(content_type) if remove_bom else b""
             return MediaIoReadable(
                 self._WrapRequest(request),
+                encoding=encoding,
                 remove_prefix=prefix,
-                **reader_options,
+                chunksize=chunksize,
             )
 
         file_id = self._FileId()
@@ -743,7 +809,7 @@ class GoogleDriveFile(ApiResource):
             raise FileNotDownloadableError(
                 "Folders and shortcuts have no content"
             )
-        if source_type not in WORKSPACE_EXPORT_TYPES:
+        if source_type not in _WORKSPACE_EXPORT_TYPES:
             request = files.get_media(
                 fileId=file_id,
                 acknowledgeAbuse=acknowledge_abuse,
@@ -752,10 +818,8 @@ class GoogleDriveFile(ApiResource):
             try:
                 return open_stream(request, mimetype or source_type)
             except ApiRequestError as error:
-                if (
-                    error.error.get("code") != 403
-                    or error.GetField("reason") != "fileNotDownloadable"
-                    or _is_binary_mime_type(source_type)
+                if not error._is_media_refusal() or _is_binary_mime_type(
+                    source_type
                 ):
                     raise
                 download_error = error
@@ -779,7 +843,7 @@ class GoogleDriveFile(ApiResource):
             if download_error is not None and _is_binary_mime_type(
                 source_type
             ):
-                raise download_error
+                raise download_error from download_error.__cause__
             if reason in _EXPORT_FILE_REFUSALS:
                 raise FileNotDownloadableError(str(error)) from error
             message = f"Drive cannot export this file as {export_type}."
@@ -874,13 +938,15 @@ class GoogleDriveFile(ApiResource):
         metadata = self._Execute(request)
         # Edits made before this read are still waiting for an upload.
         pending = self.GetChanges()
-        # The ID is not one of them: Drive found the file under it.
+        # The ID and resource key are not edits: Drive found the file under them.
         pending.pop("id", None)
+        resource_key = pending.pop("resourceKey", None)
         self.uploaded = True
         # What Drive is known to hold: earlier answers, then this one.
-        self.metadata = _saved_copy(
-            {**self.metadata, "id": file_id, **metadata}
-        )
+        baseline = {**self.metadata, "id": file_id}
+        if resource_key is not None:
+            baseline["resourceKey"] = resource_key
+        self.metadata = _saved_copy({**baseline, **metadata})
         self.update(metadata)
         self.update(pending)
         self["id"] = self.metadata["id"]
@@ -914,6 +980,7 @@ class GoogleDriveFile(ApiResource):
         params = dict(param or {}, supportsAllDrives=True)
         params["fields"] = params.get("fields") or DEFAULT_FILE_FIELDS
         body = self.GetChanges()
+        body.pop("resourceKey", None)
         if len(body.get("parents", [])) > 1:
             raise ValueError("A Drive v3 file can have only one parent")
         file_id = self._FileId() if self.uploaded else self.get("id")
@@ -964,14 +1031,16 @@ class GoogleDriveFile(ApiResource):
     def _MoveParents(self, parents, params):
         """Translate a changed parent list into Drive v3 update parameters."""
         previous = self.metadata.get("parents")
-        if previous is None:
+        if previous is None or any(
+            parent in _ROOT_ALIASES for parent in previous
+        ):
             request = self.auth.service.files().get(
                 fileId=self._FileId(), fields="parents", supportsAllDrives=True
             )
             previous = self._Execute(request).get("parents", [])
         if (
             parents
-            and parents[0] in {"root", "appDataFolder"}
+            and parents[0] in _ROOT_ALIASES
             and parents[0] not in previous
         ):
             root = self.auth.service.files().get(
@@ -1116,7 +1185,9 @@ class GoogleDriveFile(ApiResource):
     @LoadAuth
     def GetRevisions(self):
         """Return all revisions visible to the authenticated user."""
-        return self._ListChildren(self.auth.service.revisions(), "revisions")
+        return self._ListChildren(
+            self.auth.service.revisions(), "revisions", pageSize=1000
+        )
 
     def _ListChildren(self, resource, key, **params):
         params.update(fileId=self._FileId(), fields=f"nextPageToken,{key}(*)")
@@ -1162,8 +1233,7 @@ class GoogleDriveFile(ApiResource):
         """
         if self.http:
             request.http = self.http
-        request = self._AddResourceKeyHeaders(request)
-        return request
+        return self._AddResourceKeyHeaders(request)
 
     def _AddResourceKeyHeaders(self, request):
         """Add resourceKey headers to request if file is secured with resourceKey and
@@ -1197,3 +1267,4 @@ class GoogleDriveFile(ApiResource):
         for bom in MIME_TYPE_TO_BOM.values():
             if mimetype in bom:
                 return bom[mimetype]
+        return b""
