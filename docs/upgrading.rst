@@ -6,9 +6,9 @@ and uses Google Drive API v3. Drive file and folder IDs remain valid.
 The optional filesystem backend requires fsspec 2026.9.0 or newer.
 
 Review any dependency pins carried over from 1.x. If you use
-``oauth2client``, ``pyOpenSSL``, ``appdirs``, ``funcy`` or ``tqdm``, add them
-to your own dependencies. PyDrive2 no longer installs them. The wheel
-also omits ``pydrive2.test``.
+``pyOpenSSL``, ``appdirs``, ``funcy`` or ``tqdm``, add them to your own
+dependencies. PyDrive2 no longer installs them. The wheel also omits
+``pydrive2.test``.
 
 If you use ``gdrive-fsspec``, installing PyDrive2 changes which backend
 handles ``gdrive://`` URLs. See :doc:`fsspec` to select a backend explicitly.
@@ -30,6 +30,19 @@ forward the callback port or sign in locally and transfer the saved credentials.
 After sign-in, ``gauth.credentials`` is a google-auth credentials object.
 If you read the access token directly, change
 ``gauth.credentials.access_token`` to ``gauth.credentials.token``.
+
+PyDrive2 no longer accepts ``oauth2client`` credentials. If you assign
+``gauth.credentials`` yourself, use the corresponding google-auth call.
+
+- For a service account, replace
+  ``ServiceAccountCredentials.from_json_keyfile_name(path, scopes)`` with
+  ``google.oauth2.service_account.Credentials.from_service_account_file(path, scopes=scopes)``.
+- For application default credentials, replace
+  ``GoogleCredentials.get_application_default()`` with
+  ``google.auth.default(scopes=scopes)[0]``.
+
+To request offline access, set ``get_refresh_token`` to ``True``
+instead of modifying ``gauth.flow.params``.
 
 For a custom web login, keep the same ``GoogleAuth`` instance from
 ``GetAuthUrl()`` through ``Auth(code)``. Its ``InstalledAppFlow`` holds the
@@ -78,8 +91,6 @@ Drive requests and token refreshes now time out after 60 seconds without
 progress. Pass ``GoogleAuth(http_timeout=None)`` to keep waiting without
 a limit. This setting does not cover browser sign-in.
 
-.. _filesystem-directory-lookups:
-
 Filesystem paths and listings
 -----------------------------
 
@@ -107,8 +118,9 @@ Both raise ``FileExistsError`` if the folder already exists. Use
 ``fs.makedirs(path, exist_ok=True)`` when repeating a setup step.
 
 Use ``rmdir()`` to remove an empty folder. It raises ``OSError`` with
-``errno.ENOTEMPTY`` if the folder contains items. Non-recursive ``rm()``
-and ``rm_file()`` also require folders to be empty.
+``errno.ENOTEMPTY`` if the folder contains items. ``rm(path)`` and
+``rm_file(path)`` now do the same. In 1.x they removed a folder with
+everything in it. Use ``rm(path, recursive=True)`` for that.
 
 Unbounded recursive removal checks the entire subtree before removing
 a folder. Insufficient permissions to list or remove its contents raise
@@ -123,17 +135,13 @@ Writing, copying and moving files
 ``pipe_file()``, ``put_file()`` and ``open(path, "wb")`` now update a file
 the filesystem has written, copied or looked up by path. An unknown path
 still creates a file and can produce a duplicate. To replace a file from
-another process, call ``fs.exists(path)`` before writing.
+another process, call ``fs.exists(path, refresh=True)`` before writing.
 
-``flush()`` now flushes only the local buffer. Use a
-``with fs.open(path, "wb") as writer:`` block. A successful exit uploads
-the file. An exception leaving the block discards the unfinished write. Handle
-upload errors around the whole block. Calling ``close()`` explicitly
-also uploads the file.
-
-Use ``fs.open()`` to avoid uploading partial data. The top-level
-``fsspec.open()`` wrapper calls ``close()`` even on failure. Drive writes
-do not support fsspec transactions or ``autocommit=False``.
+``flush()`` no longer uploads the file. Use a ``with fs.open(path, "wb")``
+block or call ``close()`` explicitly to upload. Leaving the block with an
+exception discards the unfinished write. The top-level ``fsspec.open()``
+wrapper can still upload partial data on failure. Drive writes do not
+support transactions or ``autocommit=False``. See :doc:`fsspec`.
 
 Call ``fs.cp_file(src, dst)`` to work with both versions. For keyword
 calls, change ``lpath`` and ``rpath`` to ``path1`` and ``path2``.
@@ -150,8 +158,8 @@ Downloads and request handling
 
 If you intercept ``GoogleDrive.ListFile()`` calls, observe the httplib2
 transport instead. Filesystem listings and path lookups now request Drive
-metadata directly. Streaming downloads use Requests and its proxy settings.
-See :doc:`oauth` for CA bundle selection.
+metadata directly. Reads through ``fs.open()`` and ``fs.get_file()`` use
+Requests and its proxy settings. See :doc:`oauth` for CA bundle selection.
 
 Filesystem downloads (``fs.get()`` and ``fs.get_file()``) replace each local
 file only after its transfer and any available integrity checks succeed.
@@ -246,6 +254,9 @@ accounts with a storage limit.
 ``googleapiclient.errors.HttpError`` in ``ApiRequestError``. The latter
 two follow all pages and return an empty list when there are no results.
 
+``gauth.service`` is now a Drive v3 client. If you call it directly, change
+the methods too, for example ``files().insert()`` to ``files().create()``.
+
 See :doc:`filemanagement` for a Workspace import example and Google's
 `Drive v2 to v3 reference`_ for the full API mapping.
 
@@ -286,8 +297,6 @@ used it can fetch the metadata at the start of the method:
 - Replace ``pydrive2.files.IoBuffer`` with
   :meth:`~pydrive2.files.GoogleDriveFile.GetContentIOBuffer` for chunked
   reads.
-- If you used ``pydrive2.settings.SafeLoader``, import ``SafeLoader`` from
-  ``yaml``.
 - Remove imports of ``pydrive2.auth.CheckAuth``,
   ``pydrive2.auth.CheckServiceAuth``, ``pydrive2.files.BLOCK_SIZE`` and
   ``pydrive2.fs.spec.COMMON_SETTINGS``. PyDrive2 also removed

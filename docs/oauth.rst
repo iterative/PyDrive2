@@ -71,8 +71,9 @@ progress. A transfer that keeps making progress can take longer. Set
 ``http_timeout=None`` to wait indefinitely. ``GDriveFileSystem`` accepts
 the same option when it signs in itself.
 
-A stalled Drive API call can raise ``TimeoutError``. Streaming downloads
-use Requests and can raise ``requests.exceptions.Timeout`` or another
+A stalled Drive API call can raise ``TimeoutError``. Reads through
+``fs.open()`` and ``fs.get_file()`` use Requests and can raise
+``requests.exceptions.Timeout`` or another
 ``OSError`` subclass. Network errors during token refresh can also raise
 ``google.auth.exceptions.TransportError``.
 

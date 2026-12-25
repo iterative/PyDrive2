@@ -42,10 +42,6 @@ folder that the account can access:
     fs = fsspec.filesystem("gdrive", path="FOLDER_ID", **options)
     names = fs.ls("FOLDER_ID")
 
-``ls()`` lists one directory or returns a single entry for a file.
-``find()`` searches recursively. Set ``maxdepth=1`` for immediate children
-or ``withdirs=True`` to include directories.
-
 Removing folders
 ----------------
 
@@ -116,12 +112,18 @@ PyDrive2 updates a known file by ID without checking its path first. If
 another client moves, renames or trashes it, the original file may receive
 the new content before PyDrive2 detects the change. PyDrive2 then looks for
 another target at the path and creates a file only if none is found.
+If only the parent folder moves or changes name, PyDrive2 may continue
+writing to the file in that folder without noticing the change.
 
 If another client may have changed the file or moved a parent folder,
 call ``fs.exists(path, refresh=True)`` before writing. This checks the path
 against Drive and remembers the current file. Calling
 ``fs.invalidate_cache(path)`` alone forgets the target and can lead to a
-duplicate. Writes to one path take turns within a filesystem instance.
+duplicate. Neither call checks the mounted folder itself. If another client
+may have trashed or deleted it, check ``fs.exists("FOLDER_ID", refresh=True)``
+first and stop if it returns ``False``.
+
+Writes to one path take turns within a filesystem instance.
 Coordinate writers across instances or processes to avoid races.
 
 ``cp_file()`` and ``mv()`` can replace an existing regular file. The old
@@ -161,25 +163,27 @@ or remove it. After a move, the source is already at the destination.
 Listings
 --------
 
+``ls()`` lists one directory or returns a single entry for a file.
+``find()`` lists files recursively. Pass ``maxdepth=1``, its second
+positional argument, to stop at the immediate children and
+``withdirs=True`` to include directories.
+
 The filesystem extra requires fsspec 2026.9.0 or newer. By default,
 ``ls()``, ``find()`` and ``glob()`` return paths. Pass ``detail=True`` to
 include file size and checksum when available. For example,
 ``fs.glob("root/*.csv", detail=True)`` maps matching paths to their
 metadata, as ``find()`` does. Detailed ``ls()`` returns a list of entries.
-The second positional argument to ``find()`` specifies traversal depth.
 
 Directory names returned by ``ls()`` and ``info()`` end in a slash.
 ``find(withdirs=True)`` returns directory paths without a trailing slash,
 like fsspec's other traversal methods.
-When several Drive items share a path, detailed ``find()`` reports the
-matching file with the lowest Drive ID. With ``withdirs=True``, folders
+When several Drive items share a path, ``ls()`` returns an entry for each.
+``find()`` returns the path once, for the matching file with the lowest
+Drive ID. With ``withdirs=True``, folders
 also participate in that choice, as they do in ``info()``. The search
 visits every matching folder. If a file and a folder both match the
 starting path, the default ``withdirs=False`` lists only files inside
 the folder.
-
-Each path appears once in ``find()``. A listing from ``ls()`` can contain
-several entries with the same name.
 
 .. _fsspec-google-files:
 
@@ -249,7 +253,8 @@ Named directory lookups reuse cached Drive IDs. Listing a parent refreshes
 the folders seen under that parent. If a listing discovers a folder under
 a new name, its cached children follow the folder's Drive ID.
 
-For a known folder, ``info()`` and ``isdir()`` can answer from the cache.
+For a known folder, ``exists()``, ``info()`` and ``isdir()`` can answer
+from the cache.
 To check the current path and its parent folders, pass ``refresh=True``
 to ``exists()``, ``info()`` or ``ls()``. For example, after someone replaces
 ``root/data``, use ``fs.ls("root/data/reports", refresh=True)`` to list
@@ -470,12 +475,6 @@ Using filesystem
 existing directory. Both reuse cached metadata for the mounted folder
 when creating subfolders. Calling ``fs.makedirs("FOLDER_ID", exist_ok=True)``
 on the mount itself checks it directly with Drive.
-
-If another client moves, trashes or replaces a folder, call
-``fs.exists(path, refresh=True)`` with the full file path before writing.
-This checks the current folders and remembers the file to replace.
-Use ``fs.invalidate_cache("FOLDER_ID")`` to forget cached entries for the
-mount or ``fs.invalidate_cache()`` to clear the whole cache.
 
 When listing a single Drive folder, ``ls()`` returns entries in page order.
 A file renamed during pagination can appear under both names.
