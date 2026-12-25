@@ -1,9 +1,5 @@
 import copy
-
-import yaml
-from yaml import YAMLError, load
-
-SafeLoader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+from os import PathLike
 
 SETTINGS_FILE = "settings.yaml"
 SETTINGS_STRUCT = {
@@ -11,34 +7,31 @@ SETTINGS_STRUCT = {
         "type": str,
         "required": True,
         "default": "file",
-        "dependency": [
-            {"value": "file", "attribute": ["client_config_file"]},
-            {"value": "settings", "attribute": ["client_config"]},
-            {"value": "service", "attribute": ["service_config"]},
-        ],
+        "requires": {
+            "file": ("client_config_file",),
+            "settings": ("client_config",),
+            "service": ("service_config",),
+        },
     },
     "save_credentials": {
         "type": bool,
         "required": True,
         "default": False,
-        "dependency": [
-            {"value": True, "attribute": ["save_credentials_backend"]}
-        ],
+        "requires": {True: ("save_credentials_backend",), False: ()},
     },
-    "get_refresh_token": {"type": bool, "required": False, "default": False},
+    "get_refresh_token": {"type": bool, "required": False},
     "client_config_file": {
-        "type": str,
+        "type": str | PathLike,
         "required": False,
         "default": "client_secrets.json",
     },
     "save_credentials_backend": {
         "type": str,
         "required": False,
-        "dependency": [
-            {"value": "file", "attribute": ["save_credentials_file"]},
-            {"value": "dictionary", "attribute": ["save_credentials_dict"]},
-            {"value": "dictionary", "attribute": ["save_credentials_key"]},
-        ],
+        "requires": {
+            "file": ("save_credentials_file",),
+            "dictionary": ("save_credentials_dict", "save_credentials_key"),
+        },
     },
     "client_config": {
         "type": dict,
@@ -54,7 +47,7 @@ SETTINGS_STRUCT = {
             "token_uri": {
                 "type": str,
                 "required": True,
-                "default": "https://accounts.google.com/o/oauth2/token",
+                "default": "https://oauth2.googleapis.com/token",
             },
             "redirect_uri": {
                 "type": str,
@@ -73,8 +66,14 @@ SETTINGS_STRUCT = {
                 "default": None,
             },
             "client_service_email": {"type": str, "required": False},
-            "client_pkcs12_file_path": {"type": str, "required": False},
-            "client_json_file_path": {"type": str, "required": False},
+            "client_pkcs12_file_path": {
+                "type": str | PathLike,
+                "required": False,
+            },
+            "client_json_file_path": {
+                "type": str | PathLike,
+                "required": False,
+            },
             "client_json_dict": {
                 "type": dict,
                 "required": False,
@@ -89,17 +88,30 @@ SETTINGS_STRUCT = {
         "struct": str,
         "default": ["https://www.googleapis.com/auth/drive"],
     },
-    "save_credentials_file": {"type": str, "required": False},
+    "save_credentials_file": {
+        "type": str | PathLike,
+        "required": False,
+        "non_empty": True,
+    },
     "save_credentials_dict": {"type": dict, "required": False, "struct": {}},
     "save_credentials_key": {"type": str, "required": False},
 }
 
+__all__ = [
+    "SETTINGS_FILE",
+    "SETTINGS_STRUCT",
+    "InvalidConfigError",
+    "LoadSettingsFile",
+    "SettingsError",
+    "ValidateSettings",
+]
 
-class SettingsError(IOError):
+
+class SettingsError(OSError):
     """Error while loading/saving settings"""
 
 
-class InvalidConfigError(IOError):
+class InvalidConfigError(OSError):
     """Error trying to read client configuration."""
 
 
@@ -110,19 +122,28 @@ def LoadSettingsFile(filename=SETTINGS_FILE):
     :type filename: str.
     :raises: SettingsError
     """
+    problem = None
     try:
         with open(filename, "rb") as stream:
-            data = load(stream, Loader=SafeLoader)
+            import yaml
+
+            loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+            try:
+                data = yaml.load(stream, Loader=loader)
+            except (yaml.YAMLError, ValueError) as exc:
+                # The parser's own message can quote the file, which may hold secrets.
+                problem = type(exc).__name__
+                mark = getattr(exc, "problem_mark", None)
+                if mark is not None:
+                    problem += (
+                        f" at line {mark.line + 1}, column {mark.column + 1}"
+                    )
     except OSError as exc:
         raise SettingsError(
             f"Cannot read settings file {filename}: {exc.strerror or exc}"
         ) from exc
-    except (YAMLError, ValueError) as exc:
-        # The parser's own message can quote the file, which may hold secrets.
-        problem = type(exc).__name__
-        mark = getattr(exc, "problem_mark", None)
-        if mark is not None:
-            problem += f" at line {mark.line + 1}, column {mark.column + 1}"
+    if problem is not None:
+        # Raising here keeps the parser exception out of the error chain.
         raise SettingsError(
             f"Cannot read settings file {filename}: invalid YAML ({problem})"
         ) from None
@@ -134,70 +155,53 @@ def LoadSettingsFile(filename=SETTINGS_FILE):
 
 
 def ValidateSettings(data):
-    """Validates if current settings is valid.
+    """Validate settings in place and fill defaults for the selected backends.
 
     :param data: dictionary containing all settings.
     :type data: dict.
     :raises: InvalidConfigError
     """
+    if not isinstance(data, dict):
+        raise InvalidConfigError("Settings must be a mapping")
     _ValidateSettingsStruct(data, SETTINGS_STRUCT)
 
 
-def _ValidateSettingsStruct(data, struct):
-    """Validates if provided data fits provided structure.
+def _ValidateSettingsStruct(data, struct, *, active=True):
+    """Check supplied values in all sections, requiring keys only in active ones."""
+    validated = set()
 
-    :param data: dictionary containing settings.
-    :type data: dict.
-    :param struct: dictionary containing structure information of settings.
-    :type struct: dict.
-    :raises: InvalidConfigError
-    """
-    # Validate required elements of the setting.
-    for key in struct:
-        if struct[key]["required"]:
-            _ValidateSettingsElement(data, struct, key)
-
-
-def _ValidateSettingsElement(data, struct, key):
-    """Validates if provided element of settings data fits provided structure.
-
-    :param data: dictionary containing settings.
-    :type data: dict.
-    :param struct: dictionary containing structure information of settings.
-    :type struct: dict.
-    :param key: key of the settings element to validate.
-    :type key: str.
-    :raises: InvalidConfigError
-    """
-    # Check if data exists. If not, check if default value exists.
-    value = data.get(key)
-    data_type = struct[key]["type"]
-    if value is None:
-        try:
-            default = struct[key]["default"]
-        except KeyError:
+    def validate(key, *, required):
+        if key in validated:
+            return
+        rule = struct[key]
+        value = data.get(key)
+        if value is None:
+            if not required:
+                return
+            if "default" not in rule:
+                raise InvalidConfigError(f"Missing required setting {key}")
+            value = data[key] = copy.deepcopy(rule["default"])
+        elif not isinstance(value, rule["type"]):
             raise InvalidConfigError(
-                f"Missing required setting {key}"
-            ) from None
-        else:
-            data[key] = copy.deepcopy(default)
-    # If data exists, Check type of the data
-    elif not isinstance(value, data_type):
-        raise InvalidConfigError(f"Setting {key} should be type {data_type}")
-    # If type of this data is dict, check if structure of the data is valid.
-    if data_type is dict:
-        _ValidateSettingsStruct(data[key], struct[key]["struct"])
-    # If type of this data is list, check if all values in the list is valid.
-    elif data_type is list:
-        for element in data[key]:
-            if not isinstance(element, struct[key]["struct"]):
-                raise InvalidConfigError(
-                    f"Setting {key} should be list of {struct[key]['struct']}"
-                )
-    # Check dependency of this attribute.
-    dependencies = struct[key].get("dependency")
-    if dependencies:
-        for dependency in dependencies:
-            if value == dependency["value"]:
-                for reqkey in dependency["attribute"]:
-                    _ValidateSettingsElement(data, struct, reqkey)
+                f"Setting {key} should be type {rule['type']}"
+            )
+
+        validated.add(key)
+        if rule.get("non_empty") and not value:
+            raise InvalidConfigError(f"Setting {key} cannot be empty")
+        if rule["type"] is dict:
+            _ValidateSettingsStruct(value, rule["struct"], active=required)
+        elif rule["type"] is list and not all(
+            isinstance(item, rule["struct"]) for item in value
+        ):
+            raise InvalidConfigError(
+                f"Setting {key} should be list of {rule['struct']}"
+            )
+        if "requires" in rule:
+            if value not in rule["requires"]:
+                raise InvalidConfigError(f"Unknown {key}: {value!r}")
+            for child in rule["requires"][value]:
+                validate(child, required=True)
+
+    for key, rule in struct.items():
+        validate(key, required=active and rule["required"])
