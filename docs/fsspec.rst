@@ -151,11 +151,16 @@ or remove it. After a move, the source is already at the destination.
 Listings
 --------
 
-The filesystem extra requires fsspec 2026.9.0 or newer. Use
-``find(path, detail=True)`` to request metadata. The second positional
-argument specifies traversal depth. Directory names returned by ``ls()``
-and ``info()`` end in a slash. ``find(withdirs=True)`` returns directory
-paths without a trailing slash, like fsspec's other traversal methods.
+The filesystem extra requires fsspec 2026.9.0 or newer. By default,
+``ls()``, ``find()`` and ``glob()`` return paths. Pass ``detail=True`` to
+include file size and checksum when available. For example,
+``fs.glob("root/*.csv", detail=True)`` maps matching paths to their
+metadata, as ``find()`` does. Detailed ``ls()`` returns a list of entries.
+The second positional argument to ``find()`` specifies traversal depth.
+
+Directory names returned by ``ls()`` and ``info()`` end in a slash.
+``find(withdirs=True)`` returns directory paths without a trailing slash,
+like fsspec's other traversal methods.
 When several Drive items share a path, detailed ``find()`` reports the
 matching file with the lowest Drive ID. With ``withdirs=True``, folders
 also participate in that choice, as they do in ``info()``. The search
@@ -298,6 +303,11 @@ destination is a symlink, the downloaded file replaces the link and its
 target stays untouched. Other hard links keep the previous contents.
 Directories and special files cannot be replaced by a downloaded file.
 
+If a subfolder of the destination is a symlink that leads outside it,
+``get()`` raises ``ValueError`` instead of saving files there. It also
+refuses Drive names, such as ``..``, that cannot be a local file name.
+The destination itself may be a symlink to a directory.
+
 Drive can return HTTP 409 with reason ``conflict`` when a file is
 permanently deleted just after a write. The filesystem retries the delete
 immediately on the same Drive ID, up to twice. If all three attempts
@@ -435,9 +445,13 @@ Using filesystem
 
 ``mkdir(path, create_parents=False)`` requires an existing parent.
 ``makedirs(path, exist_ok=True)`` creates missing parents and accepts an
-existing directory. The filesystem caches directory IDs to speed up
-repeated lookups. After an external move or deletion, use
-``fs.invalidate_cache(path)`` for the affected path or
+existing directory. Both reuse cached metadata for the mounted folder
+when creating subfolders. Calling ``fs.makedirs("FOLDER_ID", exist_ok=True)``
+on the mount itself checks it directly with Drive.
+
+If another client moves, trashes, or deletes a folder, call
+``fs.invalidate_cache(path)`` before writing there again. Use
+``fs.invalidate_cache("FOLDER_ID")`` for the mount itself or
 ``fs.invalidate_cache()`` to clear the whole cache.
 
 When listing a single Drive folder, ``ls()`` returns entries in page order.

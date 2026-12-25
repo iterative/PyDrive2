@@ -13,7 +13,10 @@ from pydrive2.test.http_mock import error_response, query, response
 from pydrive2.test.test_util import (
     delete_run_folder,
     new_app_data_test_name,
+    new_run_folder_metadata,
+    pydrive_retry,
     remove_old_app_data_items,
+    remove_old_run_folders,
 )
 
 
@@ -101,6 +104,38 @@ def test_app_data_cleanup_reports_failed_deletions(mock_drive):
     with pytest.raises(ApiRequestError) as error:
         remove_old_app_data_items(drive)
     assert error.value.error["code"] == 400
+
+
+def test_run_folder_cleanup_requires_generated_name_and_marker(mock_drive):
+    run = new_run_folder_metadata()
+    folders = [
+        dict(run, id="stale"),
+        dict(run, id="unmarked", properties={}),
+        dict(run, id="unrelated", name="pydrive2-test-notes"),
+        dict(run, id="copy", name="backup-" + run["name"]),
+    ]
+    drive, requests = mock_drive(response({"files": folders}), response({}))
+    remove_old_run_folders(drive)
+
+    listing, delete = requests
+    assert "properties" in query(listing)["fields"][0]
+    assert delete[1] == "DELETE"
+    assert urlsplit(delete[0]).path == "/drive/v3/files/stale"
+
+
+@pytest.mark.parametrize(
+    "reason", ["rateLimitExceeded", "userRateLimitExceeded"]
+)
+def test_retry_403_only_for_rate_limits(mock_drive, mocker, reason):
+    sleep = mocker.patch("time.sleep")
+    drive, _ = mock_drive(
+        error_response(403, reason),
+        error_response(403, "insufficientFilePermissions"),
+    )
+    with pytest.raises(ApiRequestError) as error:
+        pydrive_retry(drive.GetAbout)
+    assert error.value.GetField("reason") == "insufficientFilePermissions"
+    sleep.assert_called_once()
 
 
 def test_list_retains_next_page_token(mock_drive):

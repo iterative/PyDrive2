@@ -137,7 +137,9 @@ The :doc:`fsspec filesystem <fsspec>` exports Docs, Sheets, Slides and
 Drawings as ``.docx``, ``.xlsx``, ``.pptx`` and ``.svg``, as Drive's web
 app and rclone do. PyDrive2 1.x exported them as plain text, which Drive
 offers only for Docs and Slides. ``get()`` adds the extension to local
-names that it takes from Drive. A recursive ``get()`` follows shortcuts
+names that it takes from Drive. It raises ``ValueError`` instead of saving files through a symlinked
+subfolder that leads outside the destination.
+A recursive ``get()`` follows shortcuts
 to files and folders. It skips Forms and shortcuts back to an ancestor
 with a warning. If Drive
 refuses an export, a recursive download copies the remaining files before

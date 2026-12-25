@@ -17,6 +17,7 @@ import tempfile
 import time
 import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -32,12 +33,13 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from fsspec.callbacks import Callback
+from fsspec.implementations.dirfs import DirFileSystem
 from fsspec.spec import AbstractFileSystem
-from google.auth.exceptions import RefreshError as GoogleRefreshError
 from google.auth.exceptions import TransportError
 from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials
 from httplib2 import Response, ServerNotFoundError
+from requests import Response as RequestsResponse
 from requests import get as request_get
 from requests.exceptions import ChunkedEncodingError, ReadTimeout
 from requests.exceptions import ConnectionError as RequestsConnectionError
@@ -50,7 +52,7 @@ from pydrive2.files import (
     FileNotDownloadableError,
 )
 from pydrive2.fs import GDriveFileSystem
-from pydrive2.fs.spec import FOLDER_MIME_TYPE
+from pydrive2.fs.spec import _NAME_FIELDS, FOLDER_MIME_TYPE
 from pydrive2.fs.utils import IterStream
 from pydrive2.test.http_mock import error_response, query, response
 
@@ -399,7 +401,7 @@ def test_detailed_find_selects_the_lowest_file_id_across_pages(mock_drive):
     )
     fs = filesystem(drive)
     assert fs.find("root", maxdepth=1, detail=True)["root/x"]["size"] == 5
-    assert fs.find("root", maxdepth=1) == ["root/x"] * 3
+    assert fs.find("root", maxdepth=1) == ["root/x"]
     assert len(requests) == 3
 
 
@@ -422,6 +424,108 @@ def test_detailed_find_and_info_agree_at_the_start(mock_drive, folder_id):
     assert found["root/x"] == dict(fs.info("root/x"), name="root/x")
     (lookup,) = requests[before:]
     assert "name='x'" in query(lookup)["q"][0]
+
+
+@pytest.mark.parametrize("withdirs", [False, True])
+@pytest.mark.parametrize("mixed_dir_id", ["M0", "M2"])
+def test_find_deduplicates_names_to_match_detailed_keys(
+    mock_drive, withdirs, mixed_dir_id
+):
+    file_a = {
+        "name": "dup.txt",
+        "id": "A",
+        "mimeType": "text/plain",
+        "parents": ["root"],
+        "size": "5",
+    }
+    file_b = dict(file_a, id="B", size="7")
+    dir_1 = dict(folder("dir", "D1"), parents=["root"])
+    dir_2 = dict(folder("dir", "D2"), parents=["root"])
+    nested_1 = dict(file_a, name="same.txt", id="N1", parents=["D1"])
+    nested_2 = dict(file_a, name="same.txt", id="N2", parents=["D2"])
+    sub_1 = dict(folder("sub", "S1"), parents=["D1"])
+    sub_2 = dict(folder("sub", "S2"), parents=["D2"])
+    mixed_file = dict(file_a, name="mixed", id="M1", parents=["root"])
+    mixed_dir = dict(folder("mixed", mixed_dir_id), parents=["root"])
+    inside = dict(file_a, name="inside.txt", id="I1", parents=[mixed_dir_id])
+    slash_file = dict(file_a, name="dir/same.txt", id="SL", parents=["root"])
+
+    root_items = [
+        file_a,
+        file_b,
+        dir_1,
+        dir_2,
+        mixed_file,
+        mixed_dir,
+        slash_file,
+    ]
+    level_1 = [nested_1, nested_2, sub_1, sub_2, inside]
+    cold_pages = [listing(*root_items), listing(*level_1), listing()]
+    warm_pages = [listing(*root_items, *level_1)]
+
+    drive, _ = mock_drive(*cold_pages, *warm_pages)
+    fs = filesystem(drive)
+    paths = fs.find("root", withdirs=withdirs, detail=False)
+    detailed = fs.find("root", withdirs=withdirs, detail=True)
+    expected = (
+        [
+            "root",
+            "root/dir",
+            "root/dir/same.txt",
+            "root/dir/sub",
+            "root/dup.txt",
+            "root/mixed",
+            "root/mixed/inside.txt",
+        ]
+        if withdirs
+        else [
+            "root/dir/same.txt",
+            "root/dup.txt",
+            "root/mixed",
+            "root/mixed/inside.txt",
+        ]
+    )
+    assert paths == expected
+    assert paths == list(detailed)
+
+
+@pytest.mark.parametrize("trash_only", [True, False], ids=["trash", "delete"])
+def test_bounded_rm_removes_all_same_name_siblings_despite_find_deduplication(
+    mock_drive, trash_only
+):
+    first = {
+        "name": "dup.txt",
+        "id": "A",
+        "mimeType": "text/plain",
+        "parents": ["D"],
+        "size": "5",
+    }
+    second = dict(first, id="B", size="7")
+    mutation = (
+        response({"id": "ok", "trashed": True}) if trash_only else response({})
+    )
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        listing(first, second),
+        listing(first, second),  # _rm_bounded resolves both IDs for dup.txt
+        mutation,  # remove B
+        mutation,  # remove A
+        listing(),  # verify D is now empty
+        mutation,  # remove D
+    )
+    fs = filesystem(drive, trash_only=trash_only)
+    fs.rm("root/dir", recursive=True, maxdepth=1)
+    expected_method = "PATCH" if trash_only else "DELETE"
+    removed = [
+        (method, urlsplit(uri).path)
+        for uri, method, *_ in requests
+        if method != "GET"
+    ]
+    assert removed == [
+        (expected_method, "/drive/v3/files/B"),
+        (expected_method, "/drive/v3/files/A"),
+        (expected_method, "/drive/v3/files/D"),
+    ]
 
 
 @pytest.fixture
@@ -1626,7 +1730,7 @@ def test_move_rechecks_the_physical_destination_when_its_path_was_uncached(
     move_t = [
         hidden_parent,
         hidden_parent,
-        response({"parents": ["root"]}),
+        response({"parents": ["canonical-root"]}),
         response(t),
     ]
     move_x = [
@@ -1671,7 +1775,7 @@ def test_invalidate_after_move_to_a_folder_with_hidden_parent(mock_drive):
         parents,
         listing(target),
         listing(target),
-        response({"parents": ["root"]}),
+        response({"parents": ["canonical-root"]}),
         response(moved),
         parents,
         listing(dict(target, parents=["P"])),
@@ -1730,12 +1834,12 @@ def test_find_keeps_folders_warm_after_observing_both_sides_of_a_move(
 def test_move_into_a_folder_that_shares_its_name_with_a_file(mock_drive):
     dest = folder("dest", "Z")
     file = {"id": "A", "name": "dest", "mimeType": "text/plain"}
-    source = dict(file, id="source", name="source", parents=["root"])
+    source = dict(file, id="source", name="source", parents=["canonical-root"])
     drive, requests = mock_drive(
         listing(file, dest),
         listing(source),
         listing(),
-        response({"parents": ["root"]}),
+        response({"parents": ["canonical-root"]}),
         response(source),
     )
     fs = filesystem(drive)
@@ -1807,9 +1911,20 @@ def test_mv_of_a_folder_after_a_file_at_the_target_raises_and_changes_nothing(
 ):
     file = {"id": "A", "name": "dest", "mimeType": "text/plain"}
     drive, requests = mock_drive(listing(file), listing(folder("dir", "D")))
-    with pytest.raises(NotADirectoryError):
+    with pytest.raises(NotADirectoryError) as error:
         filesystem(drive).mv("root/dir", "root/dest")
+    assert error.value.errno == errno.ENOTDIR
+    assert error.value.filename == "root/dest"
     assert [r[1] for r in requests] == ["GET", "GET"]
+
+
+def test_mv_reports_the_file_blocking_the_destination_parent(mock_drive):
+    block = listing(dict(TEXT_FILE, id="B", name="block"))
+    drive, _ = mock_drive(block, listing(NOTE), block)
+    with pytest.raises(NotADirectoryError) as error:
+        filesystem(drive).mv("root/note", "root/block/out")
+    assert error.value.errno == errno.ENOTDIR
+    assert error.value.filename == "root/block"
 
 
 def test_mv_of_a_file_onto_its_own_path_changes_nothing(mock_drive):
@@ -1834,6 +1949,28 @@ def test_cp_file_of_a_file_onto_its_own_path_changes_nothing(
     drive, requests = mock_drive(listing(file))
     filesystem(drive).cp_file("root/file", "root/file")
     assert [r[1] for r in requests] == ["GET"]
+
+
+def test_cp_file_of_a_file_onto_another_path_to_the_same_file_changes_nothing(
+    mock_drive,
+):
+    file = {
+        "id": "A",
+        "name": "file",
+        "mimeType": "text/plain",
+        "parents": ["L", "R"],
+    }
+    drive, requests = mock_drive(
+        listing(folder("right", "R")),
+        listing(file),
+        listing(folder("left", "L")),
+        listing(file),
+        listing(file),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/right/file")
+    fs.cp_file("root/left/file", "root/right/file")
+    assert [r[1] for r in requests] == ["GET"] * 5
 
 
 @pytest.mark.parametrize("alias", ["root", "appDataFolder"])
@@ -1951,7 +2088,7 @@ def test_move_refreshes_cached_destination_after_source_eviction(mock_drive):
         listing(old),
         listing(folder("child", "old-child")),
         listing(moved),
-        response({"parents": ["root"]}),
+        response({"parents": ["canonical-root"]}),
         response(moved),
         listing(old, moved),
         listing(folder("child", "old-child"), folder("child", "new-child")),
@@ -2323,8 +2460,9 @@ def test_rmdir_accepts_service_account_scopes_for_the_target_space(
     ("code", "reason"), [(503, "backendError"), (409, "conflict")]
 )
 def test_rmdir_checks_emptiness_again_after_transient_failure(
-    mock_drive, code, reason
+    mock_drive, mocker, code, reason
 ):
+    mocker.patch("time.sleep")
     drive, requests = mock_drive(
         listing(folder("dir", "D")),
         listing(),
@@ -2334,6 +2472,7 @@ def test_rmdir_checks_emptiness_again_after_transient_failure(
     with pytest.raises(OSError) as error:
         filesystem(drive, trash_only=False).rmdir("root/dir")
     assert error.value.errno == errno.ENOTEMPTY
+    assert error.value.filename == "root/dir"
     assert [r[1] for r in requests] == ["GET", "GET", "DELETE", "GET"]
 
 
@@ -3560,7 +3699,7 @@ def test_listing_started_before_move_cannot_hide_the_arriving_folder(
 
     drive, requests = mock_drive(
         listing(dest, moved),
-        response({"parents": ["root"]}),
+        response({"parents": ["canonical-root"]}),
         response(moved),
         listing(other),
         listing(other, moved),
@@ -3911,16 +4050,42 @@ def test_file_mutation_reuses_cached_parent(mock_drive, operation):
 
 
 @pytest.mark.parametrize("trash_only", [False, True])
-def test_shared_drive_delete_permission_error(mock_drive, trash_only):
+@pytest.mark.parametrize(
+    "error_detail",
+    [
+        {"reason": "insufficientFilePermissions"},
+        {"reason": "forbidden", "location": "file.permissions"},
+    ],
+    ids=["reason", "location"],
+)
+def test_shared_drive_delete_permission_error(
+    mock_drive, trash_only, error_detail
+):
+    denied = (
+        {"status": "403"},
+        json.dumps({"error": {"code": 403, "errors": [error_detail]}}),
+    )
     drive, requests = mock_drive(
         response({"driveId": "shared"}),
         listing(folder("dir", "folder-id")),
         listing(),  # The folder is empty.
-        error_response(403, "insufficientFilePermissions"),
+        denied,
     )
     fs = filesystem(drive, "shared", trash_only=trash_only)
-    with pytest.raises(PermissionError, match="Manager"):
+    with pytest.raises(PermissionError) as caught:
         fs.rm_file("shared/dir")
+    assert caught.value.errno == errno.EACCES
+    assert caught.value.filename == "shared/dir"
+    message = str(caught.value)
+    if trash_only:
+        assert "move the file into Trash" in message
+        assert "Manager or Content Manager" in message
+        assert requests[-1][1] == "PATCH"
+    else:
+        assert "permanently delete the file" in message
+        assert "Manager" in message
+        assert "Content Manager" not in message
+        assert requests[-1][1] == "DELETE"
     assert fs.exists("shared/dir")
     assert len(requests) == 4
 
@@ -3935,7 +4100,9 @@ def test_copy_creates_missing_directories_and_copies_on_drive(mock_drive):
         response({"id": "nested"}),
         response({"id": "copy"}),
     )
-    filesystem(drive).cp_file("root/payload", "root/new/nested/copy")
+    filesystem(drive).cp_file(
+        path1="root/payload", path2="root/new/nested/copy"
+    )
     (
         source_lookup,
         new_lookup,
@@ -3973,7 +4140,8 @@ def test_copy_creates_missing_directories_and_copies_on_drive(mock_drive):
         (429, "rateLimitExceeded"),
     ],
 )
-def test_copy_retries_only_copy_request(mock_drive, code, reason):
+def test_copy_retries_only_copy_request(mock_drive, mocker, code, reason):
+    mocker.patch("time.sleep")
     source = {"name": "payload", "id": "source", "mimeType": "text/plain"}
     drive, requests = mock_drive(
         response({"files": [source]}),
@@ -4558,6 +4726,55 @@ def test_transfer_glob_requests_integrity_fields_only_for_downloads(
     assert "size" in fields and "md5Checksum" in fields
 
 
+@pytest.mark.parametrize("detail", [False, True])
+def test_glob_matches_ls_and_find_file_metadata(mock_drive, detail):
+    file = TEXT_FILE
+    if detail:
+        file = dict(
+            file, size="4", md5Checksum=hashlib.md5(b"data").hexdigest()
+        )
+    candidates = listing(file)
+    drive, requests = mock_drive(candidates, candidates, candidates)
+    fs = filesystem(drive)
+
+    result = fs.glob("root/*.txt", detail=detail)
+    assert list(result) == ["root/a.txt"]
+    assert result == fs.find("root", detail=detail)
+    entries = list(result.values()) if detail else result
+    assert entries == fs.ls("root", detail=detail)
+
+    glob, find, ls = requests
+    fields = query(glob)["fields"]
+    assert fields == query(find)["fields"] == query(ls)["fields"]
+    for field in ("size", "md5Checksum", "shortcutDetails"):
+        assert (field in fields[0]) == detail
+
+
+def test_glob_directory_pattern_and_literal_path(mock_drive):
+    drive, requests = mock_drive(
+        listing(TEXT_FILE, folder("sub", "S")), listing(TEXT_FILE)
+    )
+    fs = filesystem(drive)
+
+    assert fs.glob("root/*/") == ["root/sub"]
+    assert query(requests[0])["fields"] == [_NAME_FIELDS]
+    assert fs.glob("root/a.txt") == ["root/a.txt"]
+
+
+def test_rm_glob_requests_name_fields_only(mock_drive, mocker):
+    drive, requests = mock_drive(
+        listing(dict(TEXT_FILE, name="other.csv", id="B"), TEXT_FILE)
+    )
+    fs = filesystem(drive)
+    remove = mocker.patch.object(fs, "rm_file")
+
+    fs.rm("root/*.txt")
+
+    remove.assert_called_once_with("root/a.txt")
+    (glob_list,) = requests
+    assert query(glob_list)["fields"] == [_NAME_FIELDS]
+
+
 @pytest.mark.parametrize("folder_id", ["0", "Z"])
 def test_copy_of_a_glob_checks_the_type_of_the_lowest_same_name_id(
     mock_drive, folder_id
@@ -4595,7 +4812,8 @@ def test_get_after_a_subclass_changes_glob_downloads_only_its_matches(
     assert len(requests) == 2
 
 
-def test_transfer_glob_preserves_metadata_for_an_overridden_find(mock_drive):
+@pytest.mark.parametrize("operation", ["glob", "copy"])
+def test_glob_preserves_metadata_for_an_overridden_find(mock_drive, operation):
     class NonemptyFileSystem(GDriveFileSystem):
         def find(self, *args, detail=False, **kwargs):
             paths = super().find(*args, detail=detail, **kwargs)
@@ -4605,18 +4823,23 @@ def test_transfer_glob_preserves_metadata_for_an_overridden_find(mock_drive):
                 }
             return paths
 
-    drive, requests = mock_drive(
+    responses = [
         listing(
             dict(TEXT_FILE, size="4"),
             dict(TEXT_FILE, id="B", name="empty", size="0"),
-        ),
-        response({"id": "copy"}),
-    )
+        )
+    ]
+    if operation == "copy":
+        responses.append(response({"id": "copy"}))
+    drive, requests = mock_drive(*responses)
     fs = NonemptyFileSystem(
         "root", google_auth=drive.auth, skip_instance_cache=True
     )
-    fs.copy("root/*", ["root/out"])
-    assert urlsplit(requests[-1][0]).path == "/drive/v3/files/A/copy"
+    if operation == "glob":
+        assert fs.glob("root/*") == ["root/a.txt"]
+    else:
+        fs.copy("root/*", ["root/out"])
+        assert urlsplit(requests[-1][0]).path == "/drive/v3/files/A/copy"
     assert "size" in query(requests[0])["fields"][0]
 
 
@@ -5088,7 +5311,8 @@ def test_partial_reads_and_peek_across_chunks():
     assert stream.peek(4) == b""
 
 
-def test_peek_preserves_buffer_if_next_chunk_fails():
+@pytest.mark.parametrize("method", ["peek", "readline"])
+def test_partial_data_survives_a_failed_chunk(method):
     first = bytearray(b"ab")
     last = bytearray(b"cd")
 
@@ -5099,7 +5323,7 @@ def test_peek_preserves_buffer_if_next_chunk_fails():
 
     with IterStream(chunks()) as stream:
         with pytest.raises(OSError) as error:
-            stream.peek(5)
+            getattr(stream, method)(5)
         # The caller can reuse both source buffers while the traceback is alive.
         first.clear()
         last.clear()
@@ -5124,6 +5348,99 @@ def test_readinto_releases_destination_on_download_error():
         # Keep the download traceback alive while the caller resizes its buffer.
         dest.clear()
         assert str(error.value) == "download failed"
+
+
+def test_binary_lines_cross_chunks_without_reading_ahead():
+    def chunks():
+        yield b"hel"
+        yield b""
+        yield b"lo\n\nwo"
+        assert first_line_read
+        yield b"rld"
+        yield b"\n"
+        yield b"last"
+
+    first_line_read = False
+    with IterStream(chunks()) as stream:
+        assert stream.readline() == b"hello\n"
+        first_line_read = True
+        assert list(stream) == [b"\n", b"world\n", b"last"]
+        assert stream.readline() == b""
+
+
+def test_readline_limits_and_mixed_reads():
+    with IterStream([b"ab", b"cd\nef\ngh", b"ij"]) as stream:
+        assert stream.readline(3) == b"abc"
+        assert stream.peek(2) == b"d\n"
+        assert stream.readline(1) == b"d"
+        assert stream.readline(5) == b"\n"
+        assert stream.read1(n=1) == b"e"
+        assert stream.readline(2) == b"f\n"
+        assert stream.readline(None) == b"ghij"
+        assert stream.readline(-5) == b""
+
+
+@pytest.mark.parametrize("method", ["read", "read1", "readline", "peek"])
+def test_bad_or_zero_size_does_not_fetch_a_chunk(method):
+    pulled = []
+
+    def chunks():
+        pulled.append(True)
+        yield b"abc\ndef"
+
+    with IterStream(chunks()) as stream:
+        read = getattr(stream, method)
+        with pytest.raises(TypeError):
+            read(1.5)
+        assert read(0) == b""
+        assert not pulled
+        assert stream.read1(n=1) == b"a"
+        with pytest.raises(TypeError):
+            read(1.5)
+        assert stream.read() == b"bc\ndef"
+
+    with pytest.raises(ValueError, match="closed"):
+        read(0)
+
+
+def test_read_and_read1_accept_none():
+    with IterStream([b"abc", b"def", b"ghi"]) as stream:
+        assert stream.read1(n=0) == b""
+        assert stream.read1(n=1) == b"a"
+        assert stream.read1(n=None) == b"bc"
+        assert stream.read1(None) == b"def"
+        assert stream.read(None) == b"ghi"
+        assert stream.read(None) == stream.read1(None) == b""
+
+    with pytest.raises(ValueError, match="closed"):
+        stream.read(None)
+    with pytest.raises(ValueError, match="closed"):
+        stream.read1(n=1)
+
+
+def test_peek_without_a_limit_returns_only_the_current_chunk():
+    with IterStream([b"abc", b"def"]) as stream:
+        assert stream.peek() == b"abc"
+        assert stream.read1(1) == b"a"
+        assert stream.peek(0) == b""
+        assert stream.peek() == stream.peek(-1) == stream.peek(-10) == b"bc"
+        assert stream.read() == b"bcdef"
+        assert stream.peek() == b""
+
+
+def test_close_marks_stream_closed_when_on_close_fails(mocker):
+    on_close = mocker.Mock(side_effect=OSError("close failed"))
+    stream = IterStream([b"abcdef"], on_close=on_close)
+    assert stream.read1(2) == b"ab"
+    assert bytes(stream.leftover) == b"cdef"
+    with pytest.raises(OSError, match="close failed"):
+        stream.close()
+    assert stream.closed
+    assert not stream.leftover
+    stream.close()
+    on_close.assert_called_once_with()
+    with pytest.raises(ValueError, match="closed"):
+        stream.read()
 
 
 def test_read_after_open_with_a_block_size_returns_one_block_of_one_response(
@@ -5237,8 +5554,10 @@ def test_makedirs_creates_empty_drive_folders(mock_drive):
     fs.makedirs("shared/parent/leaf", exist_ok=True)
     with pytest.raises(FileExistsError):
         fs.makedirs("shared/parent/leaf")
-    with pytest.raises(FileExistsError):
+    with pytest.raises(FileExistsError) as error:
         fs.mkdir("shared/parent/leaf")
+    assert error.value.errno == errno.EEXIST
+    assert error.value.filename == "shared/parent/leaf"
     assert len(requests) == cold_requests
     assert [json.loads(req[2]) for req in requests if req[1] == "POST"] == [
         {
@@ -5254,6 +5573,19 @@ def test_makedirs_creates_empty_drive_folders(mock_drive):
             "mimeType": FOLDER_MIME_TYPE,
         },
     ]
+
+
+@pytest.mark.parametrize(
+    "path,replies",
+    [("root", []), ("root/dir", [listing(folder("dir", "D"))])],
+)
+def test_mkdir_reports_the_existing_path(mock_drive, path, replies):
+    drive, _ = mock_drive(*replies)
+    with pytest.raises(FileExistsError) as error:
+        filesystem(drive).mkdir(path)
+    assert error.value.errno == errno.EEXIST
+    assert error.value.strerror == os.strerror(errno.EEXIST)
+    assert error.value.filename == path
 
 
 def test_mkdir_without_missing_parents(mock_drive):
@@ -5443,6 +5775,20 @@ def test_bounded_rm_propagates_folder_listing_errors(mock_drive, reply, error):
     assert all(method == "GET" for _, method, *_ in requests)
 
 
+def test_bounded_rm_propagates_enotempty_from_the_delete_request(mock_drive):
+    def fail_delete(request):
+        if request[1] == "PATCH":
+            raise OSError(errno.ENOTEMPTY, "delete failed")
+
+    metadata = response({"mimeType": FOLDER_MIME_TYPE, "parents": ["root"]})
+    drive, _ = mock_drive(
+        metadata, listing(), metadata, listing(), on_request=fail_delete
+    )
+    fs = filesystem(drive, "FolderID")
+    with pytest.raises(OSError, match="delete failed"):
+        fs.rm("FolderID", recursive=True, maxdepth=1)
+
+
 def test_rm_of_a_folder_this_account_cannot_trash_lists_nothing(mock_drive):
     drive, requests = mock_drive(
         listing(folder("dir", "D")),
@@ -5595,16 +5941,18 @@ def test_makedirs_after_trashing_and_restoring_the_mount(mock_drive):
 
 
 @pytest.mark.parametrize(
-    "failure, error",
+    "failure, error, code",
     [
-        (response({"mimeType": "text/plain"}), FileExistsError),
-        (error_response(404, "notFound"), FileNotFoundError),
+        (response({"mimeType": "text/plain"}), FileExistsError, errno.EEXIST),
+        (error_response(404, "notFound"), FileNotFoundError, errno.ENOENT),
     ],
 )
-def test_makedirs_rejects_invalid_mount_id(mock_drive, failure, error):
+def test_makedirs_rejects_invalid_mount_id(mock_drive, failure, error, code):
     drive, _ = mock_drive(failure)
-    with pytest.raises(error):
+    with pytest.raises(error) as caught:
         filesystem(drive, "FolderID").makedirs("FolderID", exist_ok=True)
+    assert caught.value.errno == code
+    assert caught.value.filename == "FolderID"
 
 
 @pytest.mark.parametrize(
@@ -5625,13 +5973,35 @@ def test_makedirs_rejects_invalid_parent_id_before_creation(
     assert [request[1] for request in requests] == ["GET"]
 
 
-def test_makedirs_checks_a_previously_valid_mount_before_creating(mock_drive):
+def test_mkdir_reuses_mount_metadata_for_sibling_directories(mock_drive):
+    drive, requests = mock_drive(
+        response({"driveId": "shared", "mimeType": FOLDER_MIME_TYPE}),
+        listing(),
+        listing(),
+        response({"id": "A"}),
+        listing(),
+        response({"id": "B"}),
+    )
+    fs = filesystem(drive, "FolderID")
+    # DVC lists the mount, then creates each missing prefix in turn.
+    assert fs.ls("FolderID") == []
+    assert sent(requests) == [("GET", "FolderID"), ("GET", "files")]
+    requests.clear()
+
+    fs.makedirs("FolderID/ab", exist_ok=True)
+    fs.mkdir("FolderID/cd")
+    assert sent(requests) == [("GET", "files"), ("POST", "files")] * 2
+
+
+@pytest.mark.parametrize("path", [None, "FolderID"])
+def test_makedirs_rechecks_the_mount_after_invalidation(mock_drive, path):
     root = {"mimeType": FOLDER_MIME_TYPE}
     drive, requests = mock_drive(
         response(root), response(dict(root, trashed=True))
     )
     fs = filesystem(drive, "FolderID")
     fs.makedirs("FolderID", exist_ok=True)
+    fs.invalidate_cache(path)
     with pytest.raises(FileNotFoundError):
         fs.makedirs("FolderID/sub")
     assert [request[1] for request in requests] == ["GET", "GET"]
@@ -5706,6 +6076,172 @@ NOTE = {
 }
 
 
+@pytest.mark.parametrize("acknowledge_abuse", [False, True])
+@pytest.mark.parametrize("operation", ["open", "get_file", "cat_file_range"])
+def test_filesystem_reads_pass_acknowledge_abuse(
+    mock_drive, tmp_path, acknowledge_abuse, operation
+):
+    body = (
+        ({"status": "206", "content-range": "bytes 1-2/4"}, b"at")
+        if operation == "cat_file_range"
+        else DOWNLOAD
+    )
+    drive, requests = mock_drive(listing(NOTE), body)
+    fs = filesystem(drive, acknowledge_abuse=acknowledge_abuse)
+    if operation == "open":
+        with fs.open("root/note", "rb") as stream:
+            assert stream.read() == DOWNLOAD[1]
+    elif operation == "get_file":
+        dest = tmp_path / "note"
+        fs.get_file("root/note", dest)
+        assert dest.read_bytes() == DOWNLOAD[1]
+    else:
+        assert fs.cat_file("root/note", start=1, end=3) == b"at"
+        assert requests[-1][3]["Range"] == "bytes=1-2"
+    assert query(requests[-1])["acknowledgeAbuse"] == [
+        "true" if acknowledge_abuse else "false"
+    ]
+
+
+def test_mkdir_propagates_conflict_without_retrying(mock_drive, mocker):
+    sleep = mocker.patch("time.sleep")
+    drive, requests = mock_drive(listing(), error_response(409, "conflict"))
+    with pytest.raises(ApiRequestError) as caught:
+        filesystem(drive).mkdir("root/dir")
+    assert caught.value.GetField("reason") == "conflict"
+    assert [r[1] for r in requests] == ["GET", "POST"]
+    sleep.assert_not_called()
+
+
+def _app_data_root(mount):
+    if mount == "appDataFolder":
+        return []
+    return [
+        response({"mimeType": FOLDER_MIME_TYPE, "spaces": ["appDataFolder"]})
+    ]
+
+
+def _assert_app_data_listings(requests, expected_count):
+    listings = [
+        query(r)
+        for r in requests
+        if r[1] == "GET" and urlsplit(r[0]).path.endswith("/files")
+    ]
+    assert len(listings) == expected_count
+    for params in listings:
+        assert params["spaces"] == ["appDataFolder"]
+        assert params["corpora"] == ["user"]
+        assert "driveId" not in params
+
+
+@pytest.mark.parametrize("mount", ["appDataFolder", "AppSubID"])
+def test_app_data_folder_write_updates_the_returned_id(mock_drive, mount):
+    parent_id = "canonical-app-data" if mount == "appDataFolder" else mount
+    uploaded = {
+        "id": "uploaded-id",
+        "name": "state.json",
+        "mimeType": "application/json",
+        "parents": [parent_id],
+    }
+    drive, requests = mock_drive(
+        *_app_data_root(mount),
+        response(uploaded),
+        response(uploaded),
+    )
+    fs = filesystem(drive, mount)
+    fs.pipe_file(f"{mount}/state.json", b'{"v": 1}')
+    fs.pipe_file(f"{mount}/state.json", b'{"v": 2}')
+
+    assert [r[1] for r in requests] == (
+        ["POST", "PATCH"]
+        if mount == "appDataFolder"
+        else ["GET", "POST", "PATCH"]
+    )
+    create, update = requests[-2:]
+    assert f'"parents": ["{mount}"]'.encode() in create[2]
+    assert urlsplit(update[0]).path == "/upload/drive/v3/files/uploaded-id"
+
+
+@pytest.mark.parametrize("mount", ["appDataFolder", "AppSubID"])
+def test_app_data_folder_ls_and_cp_file(mock_drive, mount):
+    source = dict(NOTE, name="src.txt", parents=[mount])
+    drive, requests = mock_drive(
+        *_app_data_root(mount),
+        listing(source),
+        listing(source),
+        response({"id": "uploaded-id", "mimeType": "text/plain"}),
+    )
+    fs = filesystem(drive, mount)
+    assert fs.ls(mount) == [f"{mount}/src.txt"]
+    fs.cp_file(f"{mount}/src.txt", f"{mount}/dst.txt")
+
+    _assert_app_data_listings(requests, 2)
+    copy = requests[-1]
+    assert copy[1] == "POST"
+    assert urlsplit(copy[0]).path == "/drive/v3/files/A/copy"
+    metadata = json.loads(copy[2])
+    assert metadata["name"] == "dst.txt"
+    assert metadata["parents"] == [mount]
+
+
+@pytest.mark.parametrize("mount", ["appDataFolder", "AppSubID"])
+def test_app_data_folder_mv_and_rm_file(mock_drive, mount):
+    old = {
+        "id": "F1",
+        "name": "old.txt",
+        "mimeType": "text/plain",
+        "parents": [mount],
+    }
+    renamed = dict(old, name="new.txt")
+    empty = dict(folder("empty", "E1"), parents=[mount])
+    creds = Credentials(
+        "test-token",
+        granted_scopes=["https://www.googleapis.com/auth/drive.appdata"],
+    )
+    drive, requests = mock_drive(
+        *_app_data_root(mount),
+        listing(),
+        listing(old),
+        response(renamed),
+        listing(renamed),
+        response({"trashed": True}),
+        listing(empty),
+        listing(),
+        response({"trashed": True}),
+        credentials=creds,
+    )
+    fs = filesystem(drive, mount)
+    fs.mv(f"{mount}/old.txt", f"{mount}/new.txt")
+    fs.rm_file(f"{mount}/new.txt")
+    fs.rm_file(f"{mount}/empty")
+
+    _assert_app_data_listings(requests, 5)
+    patches = [
+        (urlsplit(r[0]).path, json.loads(r[2]))
+        for r in requests
+        if r[1] == "PATCH"
+    ]
+    assert patches == [
+        ("/drive/v3/files/F1", {"name": "new.txt"}),
+        ("/drive/v3/files/F1", {"trashed": True}),
+        ("/drive/v3/files/E1", {"trashed": True}),
+    ]
+
+
+@pytest.mark.parametrize("mount", ["appDataFolder", "AppSubID"])
+def test_app_data_folder_rm_empty_folder_requires_appdata_scope(
+    mock_drive, mount
+):
+    empty = dict(folder("empty", "E1"), parents=[mount])
+    drive, requests = mock_drive(
+        *_app_data_root(mount), listing(empty), listing()
+    )
+    fs = filesystem(drive, mount)
+    with pytest.raises(PermissionError, match="OAuth scopes"):
+        fs.rm_file(f"{mount}/empty")
+    assert all(r[1] == "GET" for r in requests)
+
+
 def test_mv_accepts_recursive_as_its_third_positional_argument(mock_drive):
     drive, requests = mock_drive(listing(), listing(NOTE), response(NOTE))
     filesystem(drive).mv("root/note", "root/renamed", True)
@@ -5753,11 +6289,22 @@ def test_ls_of_a_trashed_file_id_invalidates_it_for_the_next_download(
     ]
 
 
-def test_ls_of_a_missing_bare_id_asks_drive_once(mock_drive):
+@pytest.mark.parametrize("path", ["MissingID", "MissingID/sub"])
+def test_ls_of_a_missing_bare_id_asks_drive_once(mock_drive, path):
     drive, requests = mock_drive(error_response(404, "notFound"))
-    with pytest.raises(PermissionError):
-        filesystem(drive, "MissingID").ls("MissingID")
+    with pytest.raises(PermissionError) as error:
+        filesystem(drive, "MissingID").ls(path)
+    assert error.value.errno == errno.EACCES
+    assert error.value.filename == "MissingID"
     assert len(requests) == 1
+
+
+def test_ls_reports_the_missing_mount_as_the_filename(mock_drive):
+    drive, _ = mock_drive(listing())
+    with pytest.raises(FileNotFoundError) as error:
+        filesystem(drive, "root/missing").ls("root/missing")
+    assert error.value.errno == errno.ENOENT
+    assert error.value.filename == "root/missing"
 
 
 def note_of(content):
@@ -5827,12 +6374,15 @@ def ca_environment(monkeypatch):
     return monkeypatch
 
 
+@contextmanager
 def pydrive2_session(drive):
-    """Answer downloads in the session PyDrive2 builds, not the fixture's."""
+    """Use the fixture responses for both downloads and token refreshes."""
     adapter = drive.auth.thread_local.session.get_adapter("https://")
     del drive.auth.thread_local.session
-    drive.auth._download_session().mount("https://", adapter)
-    return adapter
+    with drive.auth._download_session() as session:
+        session.mount("https://", adapter)
+        session._refresh_session.mount("https://", adapter)
+        yield adapter
 
 
 @pytest.mark.parametrize(
@@ -5854,8 +6404,8 @@ def test_get_file_after_setting_ca_bundles_checks_both_libraries_with_the_first(
         ca_environment.setenv(name, str(tmp_path / f"{name}.pem"))
     first = str(tmp_path / f"{names[0]}.pem")
     drive, _ = mock_drive(note_of(b"data"), DOWNLOAD)
-    adapter = pydrive2_session(drive)
-    filesystem(drive).get_file("root/note", tmp_path / "note")
+    with pydrive2_session(drive) as adapter:
+        filesystem(drive).get_file("root/note", tmp_path / "note")
     assert drive.auth.Get_Http_Object().http.ca_certs == first
     assert adapter.verified == [first]
 
@@ -5865,8 +6415,8 @@ def test_get_file_after_setting_a_ca_directory_checks_only_requests_with_it(
 ):
     ca_environment.setenv("REQUESTS_CA_BUNDLE", str(tmp_path))
     drive, _ = mock_drive(note_of(b"data"), DOWNLOAD)
-    adapter = pydrive2_session(drive)
-    filesystem(drive).get_file("root/note", tmp_path / "note")
+    with pydrive2_session(drive) as adapter:
+        filesystem(drive).get_file("root/note", tmp_path / "note")
     assert drive.auth.Get_Http_Object().http.ca_certs is None
     assert adapter.verified == [str(tmp_path)]
 
@@ -5947,27 +6497,79 @@ def test_download_session_refresh_uses_http_timeout_and_wraps_errors(
     mocker, timeout
 ):
     auth = GoogleAuth(settings_file=None, http_timeout=timeout)
-    auth.credentials = Credentials("token")
-    session = auth._download_session()
-
-    def refresh(request, method, url, headers):
-        request(url="https://example.invalid/token", method="POST")
-
-    mocker.patch.object(
-        auth.credentials, "before_request", side_effect=refresh
+    auth.credentials = Credentials(
+        None,
+        refresh_token="refresh",
+        token_uri="https://example.invalid/token",
+        client_id="client",
+        client_secret="secret",
     )
-    send = mocker.patch(
-        "requests.Session.request",
-        side_effect=GoogleRefreshError(
-            "raw token response",
-            {"error": "invalid_grant", "access_token": "secret"},
-        ),
+    bad_grant = RequestsResponse()
+    bad_grant.status_code = 400
+    bad_grant.headers["content-type"] = "application/json"
+    bad_grant.raw = io.BytesIO(
+        b'{"error":"invalid_grant","access_token":"secret"}'
     )
-    with pytest.raises(RefreshError, match="invalid_grant") as caught:
-        session.get("https://example.invalid/file", timeout=timeout)
-    assert "secret" not in str(caught.value)
-    assert send.call_args.kwargs["timeout"] == timeout
-    session.close()
+    with auth._download_session() as session:
+        send = mocker.patch.object(
+            session._refresh_session, "request", return_value=bad_grant
+        )
+        mocker.patch.object(
+            session,
+            "send",
+            side_effect=AssertionError("Unexpected download request"),
+        )
+        with pytest.raises(RefreshError, match="invalid_grant") as caught:
+            session.get("https://example.invalid/file", timeout=timeout)
+        assert "secret" not in str(caught.value)
+        send.assert_called_once()
+        method, url = send.call_args.args[:2]
+        assert (method, url) == ("POST", "https://example.invalid/token")
+        assert send.call_args.kwargs["timeout"] == timeout
+
+
+def test_streaming_download_refreshes_and_retries_on_401(mock_drive):
+    credentials = Credentials(
+        "stale",
+        refresh_token="refresh",
+        token_uri="https://example.invalid/token",
+        client_id="client",
+        client_secret="secret",
+    )
+    drive, requests = mock_drive(
+        error_response(401, "authError"),
+        response({"access_token": "fresh", "expires_in": 3600}),
+        DOWNLOAD,
+        credentials=credentials,
+    )
+    fs = filesystem(drive, "note-id")
+    with pydrive2_session(drive), fs.open("note-id", block_size=2) as stream:
+        assert stream.read() == DOWNLOAD[1]
+
+    first, refresh, retry = requests
+    assert first[:2] == retry[:2]
+    assert first[1] == "GET"
+    assert urlsplit(first[0]).path == "/drive/v3/files/note-id"
+    assert refresh[:2] == (credentials.token_uri, "POST")
+    assert first[3]["Authorization"] == "Bearer stale"
+    assert retry[3]["Authorization"] == "Bearer fresh"
+
+
+def test_mock_drive_blocks_real_requests(mock_drive):
+    drive, _ = mock_drive()
+    auth = drive.auth
+    assert auth.http.http is auth.thread_local.http
+    url = "https://example.invalid/file"
+    with pytest.raises(AssertionError, match="Unexpected real network"):
+        auth.Get_Http_Object().request(url)
+    with pytest.raises(AssertionError, match="Unexpected real network"):
+        auth._download_session().get("http://example.invalid/file")
+    del auth.thread_local.session
+    with (
+        auth._download_session() as session,
+        pytest.raises(AssertionError, match="Unexpected real network"),
+    ):
+        session.get(url)
 
 
 def test_download_session_after_setting_a_ca_bundle_keeps_refresh_retries(
@@ -5977,8 +6579,9 @@ def test_download_session_after_setting_a_ca_bundle_keeps_refresh_retries(
     ca_environment.setenv("REQUESTS_CA_BUNDLE", str(tmp_path / "bundle.pem"))
     auth = GoogleAuth(settings_file=None)
     auth.credentials = Credentials("token")
-    refresh = auth._download_session()._auth_request.func.session
-    assert refresh.get_adapter("https://").max_retries.total == 3
+    with auth._download_session() as session:
+        refresh = session._auth_request.func.session
+        assert refresh.get_adapter("https://").max_retries.total == 3
 
 
 def test_token_refresh_after_setting_both_ca_bundles_checks_with_the_first(
@@ -5996,8 +6599,12 @@ def test_token_refresh_after_setting_both_ca_bundles_checks_with_the_first(
         client_id="client",
         client_secret="secret",
     )
-    session = auth._download_session()
-    assert session.get(f"{url}/file", verify=pem).content == b"data"
+    with auth._download_session() as session:
+        assert session.verify == pem
+        assert (
+            session.get(f"{url}/file", verify=session.verify).content
+            == b"data"
+        )
     assert auth.credentials.token == "fresh"
 
 
@@ -6130,7 +6737,7 @@ def test_refused_cold_id_range_uses_its_type_before_retrying(mock_drive, kind):
 
 def test_empty_range_reuses_the_bare_file_type_until_invalidated(mock_drive):
     drive, requests = mock_drive(
-        response(NOTE), response(dict(NOTE, trashed=True))
+        response(NOTE), error_response(404, "notFound")
     )
     fs = filesystem(drive, NOTE["id"])
     assert fs.head(NOTE["id"], 0) == b""
@@ -6141,6 +6748,164 @@ def test_empty_range_reuses_the_bare_file_type_until_invalidated(mock_drive):
     with pytest.raises(FileNotFoundError):
         fs.head(NOTE["id"], 0)
     assert len(requests) == 2
+
+
+def test_trashed_bare_binary_id_reads_consistently(mock_drive):
+    trashed = dict(NOTE, trashed=True)
+    drive, requests = mock_drive(
+        DOWNLOAD,
+        DOWNLOAD,
+        ({"status": "206"}, b"da"),
+        response(trashed),
+        response(trashed),
+        response(trashed),
+        response(trashed),
+        ({"status": "206"}, b"at"),
+    )
+    fs = filesystem(drive, NOTE["id"])
+    with fs.open(NOTE["id"], "rb") as stream:
+        assert stream.read() == b"data"
+    assert fs.cat_file(NOTE["id"]) == b"data"
+    assert fs.head(NOTE["id"], 2) == b"da"
+    assert fs.head(NOTE["id"], 0) == b""
+    assert fs.tail(NOTE["id"], 0) == b""
+    assert fs.cat_file(NOTE["id"], 0, 0) == b""
+    assert fs.cat_file(NOTE["id"], -3, 3) == b"at"
+    assert requests[-1][3]["Range"] == "bytes=1-2"
+
+
+@pytest.mark.parametrize("kind", ["document", "shortcut"])
+def test_trashed_bare_doc_and_shortcut_id_reads_consistently(mock_drive, kind):
+    if kind == "document":
+        item = {
+            "id": "I",
+            "name": "doc",
+            "mimeType": "application/vnd.google-apps.document",
+            "trashed": True,
+        }
+        resolve = [response(item)]
+        full = [*resolve, DOWNLOAD]
+        ranged = [*resolve, DOWNLOAD]
+        mixed = [*resolve, DOWNLOAD]
+    else:
+        item = {
+            "id": "I",
+            "name": "link",
+            "mimeType": SHORTCUT_MIME_TYPE,
+            "trashed": True,
+        }
+        details = response(
+            {
+                "shortcutDetails": {
+                    "targetId": "T",
+                    "targetMimeType": "text/plain",
+                }
+            }
+        )
+        resolve = [response(item), details]
+        full = [*resolve, DOWNLOAD]
+        ranged = [*resolve, ({"status": "206"}, b"da")]
+        mixed = [
+            *resolve,
+            response({"size": "4", "md5Checksum": NOTE["md5Checksum"]}),
+            ({"status": "206"}, b"at"),
+        ]
+
+    refused = error_response(403, "fileNotDownloadable")
+    drive, _ = mock_drive(
+        refused,
+        *full,
+        refused,
+        *full,
+        refused,
+        *ranged,
+        refused,
+        *ranged,
+        *resolve,
+        *mixed,
+    )
+    fs = filesystem(drive, "I")
+    with fs.open("I", "rb") as stream:
+        assert stream.read() == b"data"
+    assert fs.cat_file("I") == b"data"
+    assert fs.head("I", 2) == b"da"
+    assert fs.cat_file("I", 0, 2) == b"da"
+    assert fs.head("I", 0) == b""
+    assert fs.cat_file("I", -3, 3) == b"at"
+
+
+def test_trashed_bare_folder_id_still_raises_file_not_found(mock_drive):
+    trashed_folder = response(dict(folder("dir", "D"), trashed=True))
+    refused = error_response(403, "fileNotDownloadable")
+    drive, _ = mock_drive(
+        refused,
+        trashed_folder,
+        refused,
+        trashed_folder,
+        refused,
+        trashed_folder,
+        refused,
+        trashed_folder,
+        trashed_folder,
+        trashed_folder,
+        trashed_folder,
+        trashed_folder,
+    )
+    fs = filesystem(drive, "D")
+    for call in (
+        lambda: fs.open("D", "rb"),
+        lambda: fs.cat_file("D"),
+        lambda: fs.head("D", 2),
+        lambda: fs.cat_file("D", 0, 2),
+        lambda: fs.head("D", 0),
+        lambda: fs.tail("D", 0),
+        lambda: fs.cat_file("D", 0, 0),
+        lambda: fs.cat_file("D", -3, 2),
+    ):
+        with pytest.raises(FileNotFoundError):
+            call()
+
+
+def test_trashed_file_remains_readable_by_id_but_not_by_old_name(mock_drive):
+    trashed = dict(NOTE, trashed=True)
+    drive, requests = mock_drive(
+        listing(NOTE),
+        response(trashed),
+        DOWNLOAD,
+        DOWNLOAD,
+        ({"status": "206"}, b"da"),
+        response(trashed),
+        ({"status": "206"}, b"at"),
+        listing(),
+        listing(),
+        listing(),
+        listing(),
+    )
+    filesystem(drive).rm_file("root/note")
+
+    by_id = filesystem(drive, NOTE["id"])
+    with by_id.open(NOTE["id"], "rb") as stream:
+        assert stream.read() == b"data"
+    assert by_id.cat_file(NOTE["id"]) == b"data"
+    assert by_id.cat_file(NOTE["id"], 0, 2) == b"da"
+    assert by_id.cat_file(NOTE["id"], -3, 3) == b"at"
+
+    by_path = filesystem(drive)
+    for call in (
+        lambda: by_path.open("root/note", "rb"),
+        lambda: by_path.cat_file("root/note"),
+        lambda: by_path.cat_file("root/note", 0, 2),
+        lambda: by_path.cat_file("root/note", -3, 3),
+    ):
+        with pytest.raises(FileNotFoundError):
+            call()
+
+    path_lookups = requests[-4:]
+    assert all(
+        "name='note'" in query(req)["q"][0]
+        and "trashed=false" in query(req)["q"][0]
+        for req in path_lookups
+    )
 
 
 def test_ranged_binary_refusal_is_preserved(mock_drive):
@@ -6156,6 +6921,28 @@ def test_ranged_binary_refusal_is_preserved(mock_drive):
 # The answer ends early, as when the connection drops during the body.
 CUT_ANSWER = ({"status": "200", "content-length": "3"}, b"xy")
 REST = ({"status": "206", "content-range": "bytes 2-2/3"}, b"z")
+
+
+def test_get_file_of_2_mib_after_1_byte_holds_under_512_kib_more(
+    mock_drive, tmp_path
+):
+    def peak(size):
+        data = b"x" * size
+        item = dict(
+            NOTE, size=str(size), md5Checksum=hashlib.md5(data).hexdigest()
+        )
+        drive, _ = mock_drive(listing(item), ({"status": "200"}, data))
+        fs = filesystem(drive)
+        tracemalloc.start()
+        try:
+            fs.get_file("root/note", tmp_path / "note", block_size=64 * 1024)
+            return tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+    small = peak(1)
+    large = peak(2 * 1024 * 1024)
+    assert large - small < 512 * 1024, (small, large)
 
 
 def test_get_file_after_a_dropped_connection_resumes_at_the_next_byte(
@@ -6786,7 +7573,10 @@ def test_open_by_id_preserves_refusal_for_an_uploaded_file(mock_drive):
     assert [query(r)["alt"] for r in requests] == [["media"], ["json"]]
 
 
-def test_open_by_id_does_not_switch_formats_after_returning_bytes(mock_drive):
+def test_open_by_id_does_not_switch_formats_after_returning_bytes(
+    mock_drive, mocker
+):
+    mocker.patch("time.sleep")
     drive, requests = mock_drive(
         ({"status": "200", "content-length": "4"}, b"ab"),
         error_response(403, "fileNotDownloadable"),
@@ -6873,8 +7663,9 @@ def test_exports_replace_distinct_link_names(mock_drive, tmp_path, link):
 
 @pytest.mark.parametrize("ignore", [False, True])
 def test_recursive_get_finishes_after_refused_exports(
-    mock_drive, tmp_path, caplog, ignore
+    mock_drive, mocker, tmp_path, caplog, ignore
 ):
+    mocker.patch("time.sleep")
     large = dict(GOOGLE_DOC, name="large")
     locked = dict(GOOGLE_DOC, name="locked", id="locked-id")
     drive, _ = mock_drive(
@@ -6907,7 +7698,10 @@ def test_recursive_get_finishes_after_refused_exports(
     )
 
 
-def test_failed_export_preserves_existing_local_file(mock_drive, tmp_path):
+def test_failed_export_preserves_existing_local_file(
+    mock_drive, mocker, tmp_path
+):
+    mocker.patch("time.sleep")
     drive, _ = mock_drive(
         listing(GOOGLE_DOC),
         CUT_ANSWER,
@@ -6930,7 +7724,10 @@ def test_failed_export_preserves_existing_local_file(mock_drive, tmp_path):
     "reason",
     ["conversionUnsupported", "exportFormatNotFound", "fileNotExportable"],
 )
-def test_read_translates_refused_exports_after_open(mock_drive, reason):
+def test_read_translates_refused_exports_after_open(
+    mock_drive, mocker, reason
+):
+    mocker.patch("time.sleep")
     drive, _ = mock_drive(
         listing(GOOGLE_DOC), CUT_ANSWER, error_response(400, reason)
     )
@@ -7209,17 +8006,77 @@ def test_get_expands_patterns_without_a_literal_root(
     assert (tmp_path / "a.txt").read_bytes() == DOWNLOAD[1]
 
 
-def _symlinked_dest(tmp_path):
-    outside = tmp_path / "outside"
-    inner = outside / "inner"
-    inner.mkdir(parents=True)
-    dest = tmp_path / "dest"
-    dest.mkdir()
+@pytest.mark.parametrize("name", ["..", "3:00 PM"])
+def test_recursive_glob_get_ignores_unsafe_names_it_does_not_match(
+    mock_drive, tmp_path, name
+):
+    drive, _ = mock_drive(
+        listing(folder("source", "S")),
+        listing(TEXT_FILE, dict(GOOGLE_DOC, name=name)),
+        listing(TEXT_FILE),
+        listing(TEXT_FILE),
+        DOWNLOAD,
+    )
+    filesystem(drive).get("root/source/*.txt", str(tmp_path), recursive=True)
+    assert (tmp_path / "a.txt").read_bytes() == DOWNLOAD[1]
+
+
+def _link_folder(link, target):
+    target.mkdir()
+    link.parent.mkdir(exist_ok=True)
     try:
-        (dest / "sub").symlink_to(inner, target_is_directory=True)
+        link.symlink_to(target, target_is_directory=True)
     except OSError as error:
         pytest.skip(f"directory symlinks unavailable: {error}")
-    return dest, outside, inner
+
+
+SUB = [listing(folder("sub", "SUB"))]
+LINKED_SUB = [
+    listing(folder_link("sub", "SUB")),
+    response({"mimeType": FOLDER_MIME_TYPE}),
+]
+
+
+@pytest.mark.parametrize(
+    ("source", "maxdepth", "sub", "item"),
+    [
+        ("root/source/", None, SUB, NOTE),
+        ("root/s*", None, SUB, NOTE),
+        ("root/source/", None, SUB, folder("new", "N")),
+        ("root/source/", None, LINKED_SUB, folder("new", "N")),
+        # A depth limit drops the folders, so only the file is checked.
+        ("root/source/", 2, SUB, GOOGLE_DOC),
+    ],
+)
+def test_recursive_get_into_a_symlinked_subfolder_saves_nothing_outside(
+    mock_drive, tmp_path, source, maxdepth, sub, item
+):
+    outside, dest = tmp_path / "outside", tmp_path / "dest"
+    _link_folder(dest / "sub", outside)
+    drive, _ = mock_drive(
+        listing(folder("source", "S")),
+        *sub,
+        listing(dict(item, parents=["SUB"])),
+        listing(),
+    )
+    with pytest.raises(ValueError, match="outside the destination"):
+        filesystem(drive).get(
+            source, str(dest), recursive=True, maxdepth=maxdepth
+        )
+    assert list(outside.iterdir()) == []
+
+
+def test_recursive_get_into_a_symlinked_destination_saves_in_its_target(
+    mock_drive, tmp_path
+):
+    _link_folder(tmp_path / "dest", tmp_path / "target")
+    drive, _ = mock_drive(
+        listing(folder("source", "S")), listing(TEXT_FILE), DOWNLOAD
+    )
+    filesystem(drive).get(
+        "root/source/", str(tmp_path / "dest"), recursive=True
+    )
+    assert (tmp_path / "target" / "a.txt").read_bytes() == DOWNLOAD[1]
 
 
 @pytest.mark.parametrize("bad_name", ["..", ".", "..\\evil", "C:evil"])
@@ -7269,31 +8126,9 @@ def test_get_rejects_invalid_export_name_before_download(mock_drive, tmp_path):
     assert not list(tmp_path.iterdir())
 
 
-def test_get_rejects_local_symlink_directory_outside_destination_root(
-    mock_drive, tmp_path
-):
-    dest, _, inner = _symlinked_dest(tmp_path)
-
-    for source in ("root/source/", "root/s*"):
-        drive, _ = mock_drive(
-            listing(folder("source", "S")),
-            listing(folder("sub", "SUB")),
-            listing(dict(NOTE, id="F", name="file.txt")),
-        )
-        with pytest.raises(ValueError, match="outside the destination"):
-            filesystem(drive).get(source, str(dest), recursive=True)
-        assert not (inner / "file.txt").exists()
-
-    empty_drive, _ = mock_drive(
-        listing(folder("source", "S")),
-        listing(folder("sub", "SUB")),
-        listing(folder("new", "N")),
-        listing(),
-    )
-    with pytest.raises(ValueError, match="outside the destination"):
-        filesystem(empty_drive).get("root/source/", str(dest), recursive=True)
-    assert not (inner / "new").exists()
-
+def test_glob_get_checks_the_parent_before_exporting(mock_drive, tmp_path):
+    inner, dest = tmp_path / "outside", tmp_path / "dest"
+    _link_folder(dest / "sub", inner)
     # Non-recursive glob skips makedirs for sub, so _download_path must reject
     # the symlinked parent after appending .docx to a Google Doc.
     glob_drive, glob_requests = mock_drive(
@@ -7409,25 +8244,6 @@ def test_bounded_recursive_get_single_nested_file_preserves_relative_path(
     dest.mkdir()
     filesystem(drive).get(source, str(dest), recursive=True, maxdepth=2)
     assert dest.joinpath(*expected_parts).read_bytes() == DOWNLOAD[1]
-
-
-def test_bounded_recursive_get_single_file_enforces_symlink_containment(
-    mock_drive, tmp_path
-):
-    dest, _, inner = _symlinked_dest(tmp_path)
-
-    one = dict(NOTE, id="ONE", name="one.txt", parents=["SUB"])
-    drive, requests = mock_drive(
-        listing(folder("tree", "T")),
-        listing(dict(folder("sub", "SUB"), parents=["T"])),
-        listing(one),
-    )
-    with pytest.raises(ValueError, match="outside the destination"):
-        filesystem(drive).get(
-            "root/tree/", str(dest), recursive=True, maxdepth=2
-        )
-    assert not (inner / "one.txt").exists()
-    assert len(requests) == 3
 
 
 def test_get_glob_honors_subclass_directory_types(mock_drive, tmp_path):
@@ -8137,3 +8953,442 @@ def test_rm_refreshes_a_glob_expanded_mount_before_deleting_children(
     with pytest.raises(FileNotFoundError):
         fs.rm("D/**", recursive=recursive, maxdepth=1 if recursive else None)
     assert all(method == "GET" for _, method, *_ in requests)
+
+
+def test_exists_rechecks_unqueried_renamed_sibling_ancestor_before_write(
+    mock_drive,
+):
+    old_parent = folder("old", "P")
+    sibling_parent = folder("dup", "Q")
+    sub_p = dict(folder("sub", "S1"), parents=["P"])
+    sub_q = dict(folder("sub", "S2"), parents=["Q"])
+    dir_item = dict(folder("item", "Z"), parents=["S1"])
+    file_item = dict(WRITTEN_FILE, id="A", parents=["S2"])
+    drive, requests = mock_drive(
+        listing(old_parent),
+        listing(sub_p),
+        listing(dir_item),
+        listing(dict(old_parent, name="dup"), sibling_parent),
+        listing(sub_p, sub_q),
+        listing(dir_item, file_item),
+        response(file_item),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/old/sub/item")
+    fs.ls("root")
+
+    before = len(requests)
+    assert fs.exists("root/dup/sub/item")
+    assert sent(requests[before:]) == [("GET", "files"), ("GET", "files")]
+
+    after = len(requests)
+    fs.pipe_file("root/dup/sub/item", b"new")
+    assert sent(requests[after:]) == [("PATCH", "A")]
+
+
+def test_exists_rechecks_incomplete_moved_ancestor_sibling_before_write(
+    mock_drive,
+):
+    left = folder("dup", "P")
+    right = folder("dup", "Q")
+    sub_q = dict(folder("sub", "S1"), parents=["Q"])
+    sub_root = folder("sub", "S2")
+    moved_sub = dict(sub_root, parents=["P"])
+    dir_item = dict(folder("item", "Z"), parents=["S1"])
+    file_item = dict(WRITTEN_FILE, id="A", parents=["S2"])
+    drive, requests = mock_drive(
+        listing(left, right),
+        listing(sub_q),
+        listing(dir_item),
+        listing(sub_root),
+        listing(moved_sub, sub_q),
+        listing(file_item, dir_item),
+        response(file_item),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/dup/sub/item")
+    assert fs.exists("root/sub")
+    # Drive can acquire a duplicate between a destination check and a move.
+    # Reproduce the resulting incomplete cache entry without moving onto
+    # an existing directory through the public API.
+    fs._dirs.moved(
+        fs._dirs.generation, "S2", "P", "sub", "dup/sub", unique_source=True
+    )
+
+    before = len(requests)
+    assert fs.exists("root/dup/sub/item")
+    assert sent(requests[before:]) == [("GET", "files"), ("GET", "files")]
+
+    after = len(requests)
+    fs.pipe_file("root/dup/sub/item", b"new")
+    assert sent(requests[after:]) == [("PATCH", "A")]
+
+
+def test_exists_reuses_warm_verified_nested_directory_without_requests(
+    mock_drive,
+):
+    top = folder("top", "P")
+    sub = dict(folder("sub", "S"), parents=["P"])
+    leaf = dict(folder("item", "Z"), parents=["S"])
+    drive, requests = mock_drive(
+        listing(top),
+        listing(sub),
+        listing(leaf),
+    )
+    fs = filesystem(drive)
+
+    assert fs.exists("root/top/sub/item")
+    assert len(requests) == 3
+
+    before = len(requests)
+    assert fs.exists("root/top/sub/item")
+    assert sent(requests[before:]) == []
+
+
+def test_exists_and_info_refresh_invalidates_cached_child(mock_drive):
+    replaced = {
+        "id": "F",
+        "name": "dir",
+        "mimeType": "text/plain",
+        "size": "4",
+    }
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        listing(folder("keep", "K")),
+        listing(replaced),
+        listing(),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/dir")
+    assert fs.exists("root/keep")
+    before = len(requests)
+    assert fs.exists("root/dir")
+    assert fs.info("root/dir")["type"] == "directory"
+    assert len(requests) == before
+
+    refreshed = fs.info("root/dir", refresh=True)
+    assert refreshed["type"] == "file"
+    assert refreshed["size"] == 4
+    assert not fs.exists("root/dir", refresh=True)
+    assert len(requests) == before + 2
+    # Refreshing a child leaves its sibling cached.
+    after = len(requests)
+    assert fs.exists("root/keep")
+    assert len(requests) == after
+
+
+def test_ls_refresh_rechecks_cached_directory_and_mount_root(mock_drive):
+    old_file = {"id": "O", "name": "old.txt", "mimeType": "text/plain"}
+    new_file = {"id": "N", "name": "new.txt", "mimeType": "text/plain"}
+    drive, requests = mock_drive(
+        listing(folder("dir", "D1")),
+        listing(old_file),
+        listing(folder("dir", "D2")),
+        listing(new_file),
+    )
+    fs = filesystem(drive)
+    assert fs.ls("root/dir") == ["root/dir/old.txt"]
+    before = len(requests)
+    assert fs.ls("root/dir", refresh=True) == ["root/dir/new.txt"]
+    assert len(requests) == before + 2
+    assert "'D2' in parents" in query(requests[-1])["q"][0]
+
+    # Refreshing a folder-ID mount root clears both root metadata and children.
+    mount_drive, mount_requests = mock_drive(
+        response({"driveId": "old-drive", "mimeType": FOLDER_MIME_TYPE}),
+        listing(folder("sub", "S")),
+        response({"driveId": "new-drive", "mimeType": FOLDER_MIME_TYPE}),
+        listing(new_file),
+        response({"trashed": True, "mimeType": FOLDER_MIME_TYPE}),
+    )
+    mount_fs = filesystem(mount_drive, "FolderID")
+    assert mount_fs.ls("FolderID") == ["FolderID/sub/"]
+    assert mount_fs.ls("FolderID", refresh=True) == ["FolderID/new.txt"]
+    assert query(mount_requests[-1])["driveId"] == ["new-drive"]
+    assert not mount_fs.exists("FolderID", refresh=True)
+
+
+def test_walk_accepts_refresh_kwarg(mock_drive):
+    top = {"id": "T", "name": "top.txt", "mimeType": "text/plain"}
+    leaf = {"id": "L", "name": "leaf.txt", "mimeType": "text/plain"}
+    drive, requests = mock_drive(
+        listing(folder("sub", "S1")),
+        listing(folder("sub", "S2"), top),
+        listing(folder("sub", "S2")),
+        listing(leaf),
+    )
+    fs = filesystem(drive)
+    assert fs.ls("root") == ["root/sub/"]
+    walked = list(fs.walk("root", refresh=True))
+    assert walked == [
+        ("root", ["sub"], ["top.txt"]),
+        ("root/sub", [], ["leaf.txt"]),
+    ]
+    assert "'S2' in parents" in query(requests[-1])["q"][0]
+
+
+def test_fsspec_extra_kwargs_accepted_by_exists_info_ls_glob_and_dirfs(
+    mock_drive,
+):
+    drive, _ = mock_drive(
+        listing(NOTE),
+        listing(NOTE),
+        listing(NOTE),
+        listing(NOTE),
+        listing(NOTE),
+        listing(NOTE),
+        listing(folder("sub", "S")),
+        listing(NOTE),
+        listing(folder("sub", "S")),
+        listing(NOTE),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/note", custom=1)
+    assert fs.info("root/note", custom=1)["type"] == "file"
+    assert fs.ls("root", custom=1) == ["root/note"]
+    assert fs.glob("root/note", custom=1) == ["root/note"]
+    detailed = fs.glob("root/note", detail=True, custom=1)
+    assert detailed["root/note"]["type"] == "file"
+
+    dirfs = DirFileSystem(path="root/sub", fs=fs)
+    assert dirfs.ls("", detail=False, refresh=True, custom=1) == ["note"]
+    assert dirfs.info("note", refresh=True, custom=1)["type"] == "file"
+
+
+def test_exists_forwards_extra_kwargs_to_mount_root_info_and_rejects_outside(
+    mock_drive,
+):
+    seen = []
+
+    class CustomFS(GDriveFileSystem):
+        def info(self, path, refresh=False, **kwargs):
+            seen.append((path, refresh, kwargs))
+            return super().info(path, refresh=refresh, **kwargs)
+
+    drive, requests = mock_drive(
+        response({"mimeType": FOLDER_MIME_TYPE}),
+        listing(folder("dir", "D")),
+        response({"mimeType": FOLDER_MIME_TYPE}),
+    )
+    fs = CustomFS("FolderID", google_auth=drive.auth, skip_instance_cache=True)
+    assert fs.exists("FolderID/dir")
+    with pytest.raises(ValueError, match="outside Drive root"):
+        fs.exists("", refresh=True)
+    # Invalidating an out-of-mount path must not evict cached entries.
+    before = len(requests)
+    assert fs.exists("FolderID/dir")
+    assert len(requests) == before
+
+    assert fs.exists("FolderID", refresh=True, custom=1)
+    assert seen == [("FolderID", False, {"custom": 1})]
+
+
+def test_nested_info_refresh_re_resolves_recreated_ancestor_and_keeps_siblings(
+    mock_drive,
+):
+    keep = {
+        "id": "K1",
+        "name": "keep.txt",
+        "mimeType": "text/plain",
+        "size": "4",
+        "parents": ["O1"],
+    }
+    fresh_x = {
+        "id": "X2",
+        "name": "x.txt",
+        "mimeType": "text/plain",
+        "size": "7",
+        "parents": ["D2"],
+    }
+    drive, requests = mock_drive(
+        listing(folder("dir", "D1")),
+        listing(folder("other", "O1")),
+        listing(folder("sub", "OS1")),
+        listing(keep),
+        listing(folder("dir", "D2")),
+        listing(fresh_x),
+        listing(keep),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/dir")
+    assert fs.exists("root/other/sub")
+    assert fs.info("root/other/keep.txt")["size"] == 4
+    before = len(requests)
+
+    refreshed = fs.info("root/dir/x.txt", refresh=True)
+    assert refreshed["name"] == "root/dir/x.txt"
+    assert refreshed["size"] == 7
+    assert len(requests) == before + 2
+    assert "name='dir'" in query(requests[before])["q"][0]
+    assert "'D2' in parents" in query(requests[before + 1])["q"][0]
+    assert "name='x.txt'" in query(requests[before + 1])["q"][0]
+
+    # Unrelated cached sibling directories and known files stay warm.
+    after = len(requests)
+    assert fs.exists("root/other")
+    assert fs.exists("root/other/sub")
+    assert fs.info("root/other")["type"] == "directory"
+    assert len(requests) == after
+    known_keep = fs._dirs.known_files.get(["O1"], "keep.txt")
+    assert known_keep is not None
+    assert known_keep.id == "K1"
+    assert fs.exists("root/other/keep.txt")
+    assert len(requests) == after + 1
+    assert "'O1' in parents" in query(requests[-1])["q"][0]
+
+
+def test_nested_exists_and_ls_refresh_re_resolve_recreated_ancestors(
+    mock_drive,
+):
+    x_file = {
+        "id": "X2",
+        "name": "x.txt",
+        "mimeType": "text/plain",
+        "parents": ["S2"],
+    }
+    y_file = {
+        "id": "Y3",
+        "name": "y.txt",
+        "mimeType": "text/plain",
+        "parents": ["S3"],
+    }
+    drive, requests = mock_drive(
+        listing(folder("dir", "D1")),
+        listing(folder("sub", "S1")),
+        listing(folder("other", "O1")),
+        # exists('root/dir/sub/x.txt', refresh=True) sees D1 -> D2, S1 -> S2
+        listing(folder("dir", "D2")),
+        listing(folder("sub", "S2")),
+        listing(x_file),
+        # ls('root/dir/sub', refresh=True) sees D2 -> D3, S2 -> S3
+        listing(folder("dir", "D3")),
+        listing(folder("sub", "S3")),
+        listing(y_file),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/dir/sub")
+    assert fs.exists("root/other")
+    before_exists = len(requests)
+
+    assert fs.exists("root/dir/sub/x.txt", refresh=True)
+    assert len(requests) == before_exists + 3
+    assert "'D2' in parents" in query(requests[before_exists + 1])["q"][0]
+    assert "'S2' in parents" in query(requests[before_exists + 2])["q"][0]
+    after_exists = len(requests)
+    assert fs.exists("root/other")
+    assert len(requests) == after_exists
+
+    assert fs.ls("root/dir/sub", refresh=True) == ["root/dir/sub/y.txt"]
+    assert len(requests) == after_exists + 3
+    assert "'D3' in parents" in query(requests[after_exists + 1])["q"][0]
+    assert "'S3' in parents" in query(requests[after_exists + 2])["q"][0]
+    after_ls = len(requests)
+    assert fs.exists("root/other")
+    assert len(requests) == after_ls
+
+
+def test_nested_refresh_retains_unchanged_ancestor_siblings(mock_drive):
+    fresh_x = {
+        "id": "X1",
+        "name": "x.txt",
+        "mimeType": "text/plain",
+        "size": "5",
+        "parents": ["D1"],
+    }
+    drive, requests = mock_drive(
+        listing(folder("dir", "D1")),
+        listing(folder("keep", "K1")),
+        listing(folder("dir", "D1")),
+        listing(fresh_x),
+    )
+    fs = filesystem(drive)
+    assert fs.exists("root/dir/keep")
+    assert fs.info("root/dir/x.txt", refresh=True)["size"] == 5
+    after = len(requests)
+    assert fs.exists("root/dir/keep")
+    assert len(requests) == after
+
+
+def test_find_glob_and_du_refresh_re_resolve_recreated_ancestors(mock_drive):
+    def item(item_id, name, size, parent):
+        return {
+            "id": item_id,
+            "name": name,
+            "mimeType": "text/plain",
+            "size": str(size),
+            "parents": [parent],
+        }
+
+    drive, requests = mock_drive(
+        listing(folder("dir", "D1")),
+        listing(folder("sub", "S1")),
+        listing(item("O", "old.txt", 3, "S1")),
+        listing(folder("other", "O1")),
+        # find('root/dir/sub', refresh=True) sees D1 -> D2, S1 -> S2
+        listing(folder("dir", "D2")),
+        listing(folder("sub", "S2")),
+        listing(item("N", "new.txt", 9, "S2")),
+        # glob('root/dir/*', refresh=True) sees D2 -> D3
+        listing(folder("dir", "D3")),
+        listing(item("G", "g.txt", 11, "D3")),
+        # DirFileSystem.glob('*', refresh=True) sees D3 -> D4
+        listing(folder("dir", "D4")),
+        listing(item("F", "d.txt", 12, "D4")),
+        # du('root/dir', refresh=True) sees D4 -> D5
+        listing(folder("dir", "D5")),
+        listing(item("U", "sized.txt", 17, "D5")),
+    )
+    fs = filesystem(drive)
+    assert fs.ls("root/dir/sub") == ["root/dir/sub/old.txt"]
+    assert fs.exists("root/other")
+
+    before_find = len(requests)
+    assert fs.find("root/dir/sub", refresh=True) == ["root/dir/sub/new.txt"]
+    assert "'D2' in parents" in query(requests[before_find + 1])["q"][0]
+    assert "'S2' in parents" in query(requests[before_find + 2])["q"][0]
+
+    before_glob = len(requests)
+    assert fs.exists("root/other")
+    assert len(requests) == before_glob
+    assert fs.glob("root/dir/*", refresh=True) == ["root/dir/g.txt"]
+    assert "'D3' in parents" in query(requests[-1])["q"][0]
+
+    dirfs = DirFileSystem(path="root/dir", fs=fs)
+    assert dirfs.glob("*", refresh=True) == ["d.txt"]
+    assert "'D4' in parents" in query(requests[-1])["q"][0]
+
+    assert fs.du("root/dir", refresh=True) == 17
+    assert "'D5' in parents" in query(requests[-1])["q"][0]
+    after = len(requests)
+    assert fs.exists("root/other")
+    assert len(requests) == after
+
+
+def test_find_and_glob_refresh_mount_root_after_validating_args(mock_drive):
+    new_file = {
+        "id": "N",
+        "name": "new.txt",
+        "mimeType": "text/plain",
+        "parents": ["FolderID"],
+    }
+    drive, requests = mock_drive(
+        response({"driveId": "old-drive", "mimeType": FOLDER_MIME_TYPE}),
+        listing(folder("sub", "S1")),
+        response({"driveId": "new-drive", "mimeType": FOLDER_MIME_TYPE}),
+        listing(new_file),
+        response({"trashed": True, "mimeType": FOLDER_MIME_TYPE}),
+    )
+    fs = filesystem(drive, "FolderID")
+    assert fs.ls("FolderID") == ["FolderID/sub/"]
+
+    with pytest.raises(ValueError, match="outside Drive root"):
+        fs.find("", refresh=True)
+    with pytest.raises(ValueError, match="maxdepth"):
+        fs.find("FolderID", maxdepth=0, refresh=True)
+    before = len(requests)
+    assert fs.exists("FolderID/sub")
+    assert len(requests) == before
+
+    assert fs.find("FolderID", refresh=True) == ["FolderID/new.txt"]
+    assert query(requests[-1])["driveId"] == ["new-drive"]
+    assert fs.glob("FolderID/*", refresh=True) == []
