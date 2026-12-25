@@ -57,6 +57,12 @@ from pydrive2.fs.utils import IterStream
 from pydrive2.test.http_mock import error_response, query, response
 
 
+@pytest.fixture(autouse=True)
+def no_retry_jitter(monkeypatch):
+    # Keep exact backoff assertions deterministic unless testing jitter.
+    monkeypatch.setattr("random.random", lambda: 0.0)
+
+
 def filesystem(drive, root="root", **kwargs):
     return GDriveFileSystem(
         root, google_auth=drive.auth, skip_instance_cache=True, **kwargs
@@ -4187,6 +4193,52 @@ def test_find_asks_once_for_a_name_shared_by_items_without_parents(
     ]
     assert len(queries) > 2
     assert all(q.count("name='note'") == 1 for q in queries[2:])
+
+
+@pytest.mark.parametrize(
+    ("header", "wait"),
+    [
+        ("5", 5),
+        ("120", 120),
+        ("12.5", 12.5),
+        ("Tue, 14 Nov 2023 22:15:20 GMT", 120),
+        ("Tue Nov 14 22:15:20 2023", 120),
+        ("Wed, 21 Oct 2015 07:28:00 GMT", 0.5),
+        ("0", 0.5),
+        ("-1", 0.5),
+        ("invalid", 0.5),
+        ("inf", 0.5),
+        ("nan", 0.5),
+    ],
+)
+def test_retry_waits_for_the_longer_of_retry_after_and_backoff(
+    mock_drive, mocker, header, wait
+):
+    mocker.patch("time.time", return_value=1_700_000_000)
+    sleep = mocker.patch("time.sleep")
+    headers, body = error_response(429, "rateLimitExceeded")
+    headers["Retry-After"] = header
+    drive, _ = mock_drive((headers, body), listing(NOTE))
+    assert filesystem(drive).info("root/note")["size"] == 4
+    sleep.assert_called_once_with(wait)
+
+
+def test_jitter_is_redrawn_and_retry_after_cannot_shorten_backoff(
+    mock_drive, mocker
+):
+    mocker.patch("random.random", side_effect=[0.25, 0.75, 0.5])
+    sleep = mocker.patch("time.sleep")
+    headers, body = error_response(503, "backendError")
+    drive, _ = mock_drive(
+        (headers, body),
+        ({**headers, "Retry-After": "120"}, body),
+        ({**headers, "Retry-After": "1"}, body),
+        listing(NOTE),
+    )
+    assert filesystem(drive).info("root/note")["size"] == 4
+    assert [c.args[0] for c in sleep.call_args_list] == pytest.approx(
+        [0.75, 120.75, 0.5 * 1.618**2 + 0.5]
+    )
 
 
 def test_copy_stops_after_sixteen_tries_when_drive_keeps_failing(

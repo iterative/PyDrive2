@@ -4,8 +4,10 @@ import errno
 import hashlib
 import io
 import logging
+import math
 import os
 import posixpath
+import random
 import re
 import ssl
 import stat
@@ -17,6 +19,8 @@ from collections import deque
 from contextlib import closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from datetime import UTC
+from email.utils import parsedate_to_datetime
 from functools import wraps
 from glob import has_magic
 from http.client import HTTPException, IncompleteRead
@@ -889,6 +893,33 @@ def _is_connection_failure(exc):
     return True
 
 
+def _retry_after_seconds(exc):
+    """Read Drive's requested delay, given as seconds or an HTTP date."""
+    if not isinstance(exc, ApiRequestError):
+        return 0
+    # ApiRequestError keeps the original HttpError. httplib2 lowercases headers.
+    value = exc.args[0].resp.get("retry-after")
+    if not value:
+        return 0
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=UTC)
+            seconds = retry_at.timestamp() - time.time()
+        except (ValueError, OverflowError):
+            return 0
+    return seconds if math.isfinite(seconds) else 0
+
+
+def _retry_delay(retries, exc):
+    backoff = min(0.5 * 1.618**retries, 20)
+    # Stagger workers even when Drive gives them all the same minimum.
+    return max(backoff, _retry_after_seconds(exc)) + random.random()
+
+
 def _gdrive_retry(
     func,
     *,
@@ -910,7 +941,6 @@ def _gdrive_retry(
 
     @wraps(func)
     def retrying(*args, **kwargs):
-        # 16 tries, start at 0.5s, multiply by golden ratio, cap at 20s
         drive_retries = 15
         connection_retries = _CONNECTION_RETRIES if connection_failures else 0
         conflict_retries = delete_conflict_retries
@@ -938,8 +968,11 @@ def _gdrive_retry(
                     drive_retries -= 1
                 else:
                     raise
-                logger.debug(f"Retrying GDrive API call, error: {exc}.")
-                time.sleep(min(0.5 * 1.618**retries, 20))
+                delay = _retry_delay(retries, exc)
+                logger.debug(
+                    "Retrying GDrive API call in %.2fs: %s", delay, exc
+                )
+                time.sleep(delay)
                 retries += 1
 
     return retrying
