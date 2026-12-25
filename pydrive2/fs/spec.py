@@ -2,7 +2,6 @@ import copy
 import ctypes
 import errno
 import hashlib
-import io
 import logging
 import os
 import posixpath
@@ -25,6 +24,7 @@ from operator import attrgetter
 from weakref import WeakValueDictionary
 
 from fsspec.callbacks import DEFAULT_CALLBACK
+from fsspec.core import get_compression
 from fsspec.implementations.local import (
     LocalFileSystem,
     make_path_posix,
@@ -56,7 +56,11 @@ from pydrive2.files import (
     _FileMetadataPages,
 )
 from pydrive2.fs._cache import DirectoryCache, KnownFile
-from pydrive2.fs.utils import IterStream
+from pydrive2.fs.utils import (
+    GDriveBufferedWriter,
+    GDriveTextWriter,
+    IterStream,
+)
 from pydrive2.settings import InvalidConfigError
 
 __all__ = ["GDriveAuthError", "GDriveBufferedWriter", "GDriveFileSystem"]
@@ -2622,7 +2626,14 @@ class GDriveFileSystem(AbstractFileSystem):
         )
         return None
 
+    def _check_autocommit(self, autocommit):
+        if self._intrans or not autocommit:
+            raise NotImplementedError(
+                "Drive writes do not support transactions"
+            )
+
     def put_file(self, lpath, rpath, callback=None, **kwargs):
+        self._check_autocommit(kwargs.get("autocommit", True))
         if os.path.isdir(lpath):
             self.makedirs(rpath, exist_ok=True)
             return
@@ -3069,6 +3080,37 @@ class GDriveFileSystem(AbstractFileSystem):
 
         return IterStream(iter(read, None), on_close=stream.close)
 
+    def open(
+        self,
+        path,
+        mode="rb",
+        block_size=None,
+        cache_options=None,
+        compression=None,
+        **kwargs,
+    ):
+        if mode not in {"w", "wt", "wb"}:
+            return super().open(
+                path, mode, block_size, cache_options, compression, **kwargs
+            )
+
+        # Keep the upload outside the codecs. Closing a codec can happen
+        # on either success or failure, even during garbage collection.
+        path = self._strip_protocol(path)
+        writer = self._open(path, "wb", compression=compression, **kwargs)
+        if mode == "wb":
+            return writer
+        options = {
+            k: kwargs[k]
+            for k in ("encoding", "errors", "newline")
+            if k in kwargs
+        }
+        try:
+            return GDriveTextWriter(writer, **options)
+        except BaseException:
+            writer.discard()
+            raise
+
     def _open(self, path, mode, block_size=None, **kwargs):
         if mode not in {"rb", "wb"}:
             raise ValueError(
@@ -3076,7 +3118,9 @@ class GDriveFileSystem(AbstractFileSystem):
             )
         if mode == "wb":
             self._split_file_path(path)
-            return GDriveBufferedWriter(self, path)
+            self._check_autocommit(kwargs.get("autocommit", True))
+            codec = get_compression(path, kwargs.get("compression"))
+            return GDriveBufferedWriter(self, path, codec)
         with _translate_not_found(path):
             # Drive serves a trashed file by its ID, so a read by ID does too.
             root, base = self._split_mounted_path(path)
@@ -3546,43 +3590,3 @@ class GDriveFileSystem(AbstractFileSystem):
                     path,
                 ) from exc
             raise
-
-
-class GDriveBufferedWriter(io.BufferedIOBase):
-    """Stage a seekable body for the upload and send it on close."""
-
-    def __init__(self, fs, path):
-        super().__init__()
-        self.fs = fs
-        self.path = path
-        self._memory_limit: int | None = fs.blocksize
-        # The writer owns the spool until close(), including failed uploads.
-        self.buffer = tempfile.SpooledTemporaryFile(  # noqa: SIM115
-            max_size=fs.blocksize
-        )
-
-    def writable(self):
-        return self.buffer.writable()
-
-    def write(self, data):
-        self._checkClosed()
-        # Roll before copying data into BytesIO. Once on disk, skip the size check.
-        if self._memory_limit is not None and (
-            self.buffer.tell() + memoryview(data).nbytes > self._memory_limit
-        ):
-            self.buffer.rollover()
-            self._memory_limit = None
-        return self.buffer.write(data)
-
-    def flush(self):
-        self.buffer.flush()
-
-    def close(self):
-        if self.closed:
-            return
-        with self.buffer:
-            try:
-                self.buffer.seek(0)
-                self.fs.upload_fobj(self.buffer, self.path)
-            finally:
-                super().close()

@@ -96,6 +96,10 @@ Concurrent moves to one filename can leave duplicates. A subsequent
 write through the same filesystem selects the lowest surviving file ID.
 See :ref:`fsspec-writing-files`.
 
+Close every writer. In 1.x, ``json.dump(data, fs.open(path, "w"))`` still
+uploaded when Python freed the unclosed file. Now it uploads nothing and logs
+a warning.
+
 The :doc:`fsspec filesystem <fsspec>` now caches folders returned by
 ``ls()``. For a known named folder, ``exists()``, ``isdir()``, and ``info()``
 can reuse its ID without sending a Drive request.

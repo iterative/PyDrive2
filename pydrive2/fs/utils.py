@@ -1,6 +1,13 @@
 import io
+import logging
+import tempfile
+from contextlib import suppress
 from operator import index
 from typing import TYPE_CHECKING
+
+from fsspec.compression import compr
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -117,3 +124,127 @@ class IterStream(io.RawIOBase):
                 # Keep only the joined data in a retained traceback.
                 del chunks
         return bytes(self.leftover[:n])
+
+
+class _SpoolWriter(io.BufferedIOBase):
+    """Let a codec close its output without closing the spool we upload."""
+
+    def __init__(self, buffer, limit):
+        self.buffer = buffer
+        self._memory_limit: int | None = limit
+
+    def writable(self):
+        return self.buffer.writable()
+
+    def write(self, data):
+        self._checkClosed()
+        # Roll before copying data into BytesIO. Once on disk, skip the size check.
+        if self._memory_limit is not None and (
+            self.buffer.tell() + memoryview(data).nbytes > self._memory_limit
+        ):
+            self.buffer.rollover()
+            self._memory_limit = None
+        return self.buffer.write(data)
+
+    def flush(self):
+        if not self.buffer.closed:
+            self.buffer.flush()
+
+
+class GDriveBufferedWriter(io.BufferedIOBase):
+    """Stage a seekable body and upload it only on a successful close."""
+
+    def __init__(self, fs, path, compression=None):
+        self.fs = fs
+        self.path = path
+        # The writer owns the spool until either close or discard.
+        self.buffer = tempfile.SpooledTemporaryFile(  # noqa: SIM115
+            max_size=fs.blocksize
+        )
+        sink = _SpoolWriter(self.buffer, fs.blocksize)
+        self._stream = compr[compression](sink, mode="w")
+
+    def writable(self):
+        return self._stream.writable()
+
+    def tell(self):
+        return self._stream.tell()
+
+    def seekable(self):
+        return self._stream.seekable()
+
+    def seek(self, offset, whence=io.SEEK_SET):
+        return self._stream.seek(offset, whence)
+
+    def write(self, data):
+        self._checkClosed()
+        return self._stream.write(data)
+
+    def flush(self):
+        self._checkClosed()
+        self._stream.flush()
+
+    def _finish(self, *, upload):
+        if self.closed:
+            return
+        with self.buffer:
+            try:
+                super().close()
+            finally:
+                self._stream.close()
+            if upload:
+                self.buffer.seek(0)
+                self.fs.upload_fobj(self.buffer, self.path)
+
+    def close(self):
+        self._finish(upload=True)
+
+    def discard(self):
+        # An error during cleanup must not mask the original exception.
+        with suppress(Exception):
+            self._finish(upload=False)
+
+    def _discard_unclosed(self):
+        if not self.closed:
+            self.discard()
+            logger.warning("Discarded unclosed Drive writer for %s", self.path)
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is None:
+            self.close()
+        elif exc_type is GeneratorExit:
+            self._discard_unclosed()
+        else:
+            self.discard()
+
+    def __del__(self):
+        if hasattr(self, "_stream"):
+            self._discard_unclosed()
+
+
+class GDriveTextWriter(io.TextIOWrapper):
+    """The default text wrapper closes its buffer even on an exception."""
+
+    def flush(self):
+        # TextIOWrapper.close() closes the buffer even when flush fails.
+        try:
+            super().flush()
+        except BaseException:
+            self.discard()
+            raise
+
+    def discard(self):
+        if isinstance(self.buffer, GDriveBufferedWriter):
+            self.buffer.discard()
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is None:
+            self.close()
+        elif isinstance(self.buffer, GDriveBufferedWriter):
+            self.buffer.__exit__(exc_type, exc_val, exc_tb)
+
+    def __del__(self):
+        # A failed TextIOWrapper constructor can leave buffer inaccessible.
+        with suppress(ValueError):
+            if isinstance(self.buffer, GDriveBufferedWriter):
+                self.buffer._discard_unclosed()
