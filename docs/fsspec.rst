@@ -157,6 +157,7 @@ include file size and checksum when available. For example,
 ``fs.glob("root/*.csv", detail=True)`` maps matching paths to their
 metadata, as ``find()`` does. Detailed ``ls()`` returns a list of entries.
 The second positional argument to ``find()`` specifies traversal depth.
+A glob ending in a slash selects only folders in ``get()``, ``copy()`` and ``rm()``.
 
 Directory names returned by ``ls()`` and ``info()`` end in a slash.
 ``find(withdirs=True)`` returns directory paths without a trailing slash,
