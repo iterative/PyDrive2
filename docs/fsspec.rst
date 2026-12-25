@@ -160,6 +160,7 @@ include file size and checksum when available. For example,
 ``fs.glob("root/*.csv", detail=True)`` maps matching paths to their
 metadata, as ``find()`` does. Detailed ``ls()`` returns a list of entries.
 The second positional argument to ``find()`` specifies traversal depth.
+A glob ending in a slash selects only folders in ``get()``, ``copy()`` and ``rm()``.
 
 Directory names returned by ``ls()`` and ``info()`` end in a slash.
 ``find(withdirs=True)`` returns directory paths without a trailing slash,
@@ -207,8 +208,9 @@ This applies to files discovered in the folder. Explicitly requested files,
 quota or sign-in failures, and local write errors still raise.
 
 If two items get the same local name, such as a Doc named ``summary`` and
-a file named ``summary.docx``, ``get()`` keeps the first and skips the
-other with a warning.
+a file or folder named ``summary.docx``, ``get()`` keeps the first and
+skips the other with a warning. One warning covers everything that would
+be saved below a skipped folder.
 
 Forms, Sites, Maps and other Google types have no export. A recursive
 ``get()`` skips them and logs a warning. Reading one by its path raises
@@ -217,7 +219,8 @@ Forms, Sites, Maps and other Google types have no export. A recursive
 A shortcut to a file reads as its target, under the shortcut's name.
 A recursive ``get()`` follows a folder shortcut and saves its contents
 under the shortcut's name. When a real folder and a file or shortcut
-share a Drive name, a recursive download walks the real folder. If both ``archive/`` and a shortcut to it
+share a Drive name, a recursive ``get()`` or ``copy()`` walks the real
+folder and leaves the other item out. If both ``archive/`` and a shortcut to it
 appear in the source, each local directory gets a copy. A shortcut back
 to an ancestor on the current path is skipped with a warning. The same
 depth limit applies across shortcuts. A shortcut to a missing or
