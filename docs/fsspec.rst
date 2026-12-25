@@ -275,7 +275,10 @@ Failed requests
 
 The filesystem repeats a request that Drive answers with a server error or
 a rate limit. Every request is also repeated, up to three times, after a
-timeout or a lost connection. A download, or a read from a file opened with
+timeout or a lost connection. For uploads sent in chunks, the retry
+budget resets each time Drive confirms more bytes.
+
+A download, or a read from a file opened with
 ``open()``, resumes at the first byte it has not returned yet. If the file
 now has another size, or Drive starts a Google Workspace export over, the
 read raises ``OSError`` with ``errno.EIO``. Catch ``OSError`` for transport
@@ -313,9 +316,10 @@ A new upload lets Drive assign the file ID. If a small upload times out,
 loses its connection, or gets a server error, Drive may have already saved
 the file. Before trying again, the filesystem looks in the same folder
 for a file with the exact name, size and MD5 checksum. A match counts as
-success. A pre-existing file with identical content can also match. If no
-match is visible, the filesystem creates a file again, which can leave a
-duplicate. A rate limit alone needs no lookup.
+success. Another client may have uploaded that file. The next write to the
+path can then replace its content. If no match is visible, the filesystem
+creates a file again, which can leave a duplicate. A rate limit alone
+needs no lookup.
 
 During a resumable upload the filesystem continues from the offset Drive
 confirms. If the session expires, it checks for a completed new file in
@@ -323,7 +327,10 @@ the same way before restarting. An upload can restart up to three times.
 Replacements always retry against the known file ID while it exists.
 
 Repeating a folder creation or a server-side copy after a lost response can
-leave duplicates. A move, a rename or a move to the trash has the same
+leave duplicates. After an uncertain copy, the next write checks the name
+again so it updates the same file that reads select.
+
+A move, a rename or a move to the trash has the same
 result when Drive receives it twice. A removal that finds the file already
 gone on a repeat is done.
 

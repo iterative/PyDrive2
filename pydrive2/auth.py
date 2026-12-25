@@ -39,6 +39,16 @@ from .settings import (
     ValidateSettings,
 )
 
+__all__ = [
+    "AuthError",
+    "AuthenticationError",
+    "AuthenticationRejected",
+    "GoogleAuth",
+    "InvalidCredentialsError",
+    "LoadAuth",
+    "RefreshError",
+]
+
 _CA_BUNDLE_VARIABLES = (
     "HTTPLIB2_CA_CERTS",
     "REQUESTS_CA_BUNDLE",
@@ -220,14 +230,6 @@ def _sign_in_if_expired(auth):
         auth.LocalWebserverAuth()
 
 
-def _ensure_authorized(auth):
-    if auth.access_token_expired or auth.service is None:
-        # A second thread waits here until the first has signed in.
-        with auth._refresh_lock:
-            _sign_in_if_expired(auth)
-            auth._authorize_if_needed()
-
-
 def LoadAuth(decoratee):
     """Decorator to check if the auth is valid and loads auth if not."""
 
@@ -243,7 +245,12 @@ def LoadAuth(decoratee):
             with _auth_creation_lock:
                 if self.auth is None:
                     self.auth = GoogleAuth()
-        _ensure_authorized(self.auth)
+        # Re-create access token if it expired and initialise service if needed.
+        if self.auth.access_token_expired or self.auth.service is None:
+            # A second thread waits here until the first has signed in.
+            with self.auth._refresh_lock:
+                _sign_in_if_expired(self.auth)
+                self.auth._authorize_if_needed()
 
         # Ensure that a thread-safe HTTP object is provided.
         transport = None

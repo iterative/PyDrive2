@@ -4,6 +4,8 @@ from .apiattr import ApiAttributeMixin
 from .auth import LoadAuth
 from .files import ApiRequestError, GoogleDriveFile, GoogleDriveFileList
 
+__all__ = ["GoogleDrive"]
+
 
 class GoogleDrive(ApiAttributeMixin):
     """Main Google Drive class."""
@@ -50,9 +52,6 @@ class GoogleDrive(ApiAttributeMixin):
         :raises: ApiRequestError
         """
         request = self.auth.service.about().get(fields=fields or "*")
-        return self._Execute(request)
-
-    def _Execute(self, request):
         try:
             # Threads share this object, so self.http may be another thread's.
             return request.execute(http=self.auth.thread_local.http)

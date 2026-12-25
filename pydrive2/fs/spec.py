@@ -44,7 +44,7 @@ from pydrive2.auth import (
     GoogleAuth,
     InvalidCredentialsError,
     RefreshError,
-    _ensure_authorized,
+    _sign_in_if_expired,
 )
 from pydrive2.drive import GoogleDrive
 from pydrive2.files import (
@@ -56,9 +56,11 @@ from pydrive2.files import (
     FileNotDownloadableError,
     _FileMetadataPages,
 )
-from pydrive2.fs.cache import DirectoryCache, KnownFile
+from pydrive2.fs._cache import DirectoryCache, KnownFile
 from pydrive2.fs.utils import IterStream
 from pydrive2.settings import InvalidConfigError
+
+__all__ = ["GDriveAuthError", "GDriveBufferedWriter", "GDriveFileSystem"]
 
 logger = logging.getLogger(__name__)
 
@@ -120,7 +122,7 @@ _EXPORT_FORMATS = {
     "application/vnd.google-apps.drawing": (".svg", "image/svg+xml"),
 }
 
-COMMON_SETTINGS = {
+_COMMON_SETTINGS = {
     "get_refresh_token": True,
     "oauth_scope": [
         "https://www.googleapis.com/auth/drive",
@@ -919,31 +921,25 @@ def _gdrive_retry(
                     drive_retries = _DRIVE_RETRIES
                     connection_retries = _CONNECTION_RETRIES
                     retries = 0
-                restart = upload is not None and upload.expired(exc)
-                if restart:
-                    upload.restart(exc)
-                elif connection_retries and _is_connection_failure(exc):
+                if connection_retries and _is_connection_failure(exc):
                     connection_retries -= 1
                 elif drive_retries and should_retry(exc):
                     drive_retries -= 1
-                else:
+                elif upload is None or not upload.restart_if_expired(exc):
                     raise
                 logger.debug(f"Retrying GDrive API call, error: {exc}.")
                 time.sleep(min(0.5 * 1.618**retries, 20))
                 retries += 1
-                if upload is not None and upload.needs_lookup(exc, restart):
-                    completed = upload.recover()
+                if upload is not None:
+                    completed = upload.find_completed(exc)
                     if completed is not None:
                         return completed
 
     return retrying
 
 
-_authorize_upload = _gdrive_retry(_ensure_authorized)
-
-
-class _UploadSession:
-    """The Google client checks Drive's offset when retrying the same request."""
+class _Upload:
+    """An upload that resumes, or looks for the file it may have created."""
 
     def __init__(self, recover=None):
         self.recover = recover
@@ -953,38 +949,50 @@ class _UploadSession:
     def upload(self, item):
         # Retry sign-in separately. Repeating the whole upload could create
         # a second file before we check whether the first request succeeded.
-        _authorize_upload(item.auth)
+        _gdrive_retry(_sign_in_if_expired)(item.auth)
         item._Upload(None, None, retry=self)
 
     def __call__(self, execute, request):
-        self.initial = request
-        self.request = copy.copy(request) if request.resumable else request
-        return _gdrive_retry(lambda: execute(self.request), upload=self)()
+        self.request = request
+        return _gdrive_retry(execute, upload=self)(request)
 
-    def expired(self, exc):
-        return (
-            self.request.resumable_uri is not None
-            and isinstance(exc, ApiRequestError)
-            and exc.error.get("code") in (404, 410)
-        )
-
-    def restart(self, exc):
+    def restart_if_expired(self, exc):
+        if self.request.resumable_uri is None or not isinstance(
+            exc, ApiRequestError
+        ):
+            return False
+        code = exc.error.get("code")
+        # After a full-range 308 the client may send an empty final chunk.
+        if code not in (404, 410) and not (
+            code == 400
+            and self.request.resumable_progress
+            == self.request.resumable.size()
+        ):
+            return False
         if self.restarts >= _SESSION_RESTARTS:
             # A session 404 does not mean the destination was deleted.
             raise _NotRetried from exc
         self.restarts += 1
-        self.request = copy.copy(self.initial)
+        # Without a session URI the Google client starts a new session.
+        self.request.resumable_uri = None
+        self.request.resumable_progress = 0
+        self.outcome_unknown = True
+        return True
 
-    def needs_lookup(self, exc, restart):
-        if self.recover is None:
-            return False  # A replacement already has the destination ID.
-        if self.request.resumable is not None:
-            # A live session can tell us whether the upload finished.
-            return restart
+    def find_completed(self, exc):
         # A rate limit only rules out a create on the current attempt.
-        if not isinstance(exc, ApiRequestError) or exc.error["code"] >= 500:
+        if self.request.resumable is None and (
+            not isinstance(exc, ApiRequestError) or exc.error["code"] >= 500
+        ):
             self.outcome_unknown = True
-        return self.outcome_unknown
+        # A live session can tell us whether the upload finished.
+        if (
+            self.recover is not None
+            and self.outcome_unknown
+            and self.request.resumable_uri is None
+        ):
+            return self.recover()
+        return None
 
 
 def _destination_mode(path):
@@ -1149,7 +1157,7 @@ def _client_auth(
         }
 
     settings = {
-        **copy.deepcopy(COMMON_SETTINGS),
+        **copy.deepcopy(_COMMON_SETTINGS),
         "save_credentials": True,
         **save_settings,
         "client_config_backend": "settings",
@@ -1177,7 +1185,7 @@ def _service_auth(
     http_timeout=60,
 ):
     settings = {
-        **copy.deepcopy(COMMON_SETTINGS),
+        **copy.deepcopy(_COMMON_SETTINGS),
         "client_config_backend": "service",
         "service_config": {
             "client_user_email": client_user_email,
@@ -1341,8 +1349,9 @@ class GDriveFileSystem(AbstractFileSystem):
                 if not resolver.mount:
                     raise FileNotFoundError(
                         errno.ENOENT,
-                        os.strerror(errno.ENOENT),
-                        f"Confirm {self.path} exists and you can access it",
+                        f"{os.strerror(errno.ENOENT)}; confirm it exists "
+                        "and you can access it",
+                        self.path,
                     )
         return resolver
 
@@ -1407,8 +1416,9 @@ class GDriveFileSystem(AbstractFileSystem):
             if cached and not fresh:
                 return cached
             item = self.client.CreateFile({"id": self.root})
+            target = path or self.root
             try:
-                with _translate_not_found(self.root):
+                with _translate_not_found(target):
                     item.FetchMetadata(f"{fields},spaces")
             except FileNotFoundError as exc:
                 with self._dirs.lock:
@@ -1416,7 +1426,9 @@ class GDriveFileSystem(AbstractFileSystem):
                         self.invalidate_cache(self.root)
                 if missing_error is FileNotFoundError:
                     raise
-                raise missing_error from exc
+                raise missing_error(
+                    errno.EACCES, os.strerror(errno.EACCES), target
+                ) from exc
             with self._dirs.lock:
                 if self._root_metadata is cached:
                     if item.get("trashed"):
@@ -1432,7 +1444,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 not allow_trashed or item.get("mimeType") == FOLDER_MIME_TYPE
             ):
                 raise FileNotFoundError(
-                    errno.ENOENT, os.strerror(errno.ENOENT), path or self.root
+                    errno.ENOENT, os.strerror(errno.ENOENT), target
                 )
             return item.metadata
 
@@ -1760,10 +1772,14 @@ class GDriveFileSystem(AbstractFileSystem):
                     raise NotADirectoryError(
                         errno.ENOTDIR, os.strerror(errno.ENOTDIR), root
                     )
-                raise FileExistsError(path)
+                raise FileExistsError(
+                    errno.EEXIST, os.strerror(errno.EEXIST), path
+                )
         if not base or cached:
             if not exist_ok:
-                raise FileExistsError(path)
+                raise FileExistsError(
+                    errno.EEXIST, os.strerror(errno.EEXIST), path
+                )
             return
 
         resolver = self._resolver()
@@ -1773,7 +1789,9 @@ class GDriveFileSystem(AbstractFileSystem):
             parent_match.folders, base, name, folders_only=True, create=True
         )
         if not leaf.folders or (not exist_ok and not created):
-            raise FileExistsError(path)
+            raise FileExistsError(
+                errno.EEXIST, os.strerror(errno.EEXIST), path
+            )
 
     def exists(self, path, refresh=False, **kwargs):
         root, base = self._split_mounted_path(path)
@@ -2433,7 +2451,7 @@ class GDriveFileSystem(AbstractFileSystem):
         item = self.client.CreateFile(metadata)
         item.content = stream
         try:
-            _UploadSession().upload(item)
+            _Upload().upload(item)
         except ApiRequestError as exc:
             if exc.error.get("code") == 403 and (
                 exc.GetField("reason")
@@ -2478,21 +2496,18 @@ class GDriveFileSystem(AbstractFileSystem):
         def recover():
             return self._find_uploaded_file(name, parent_id, stream)
 
-        _UploadSession(recover).upload(item)
+        _Upload(recover).upload(item)
         return item
 
     def _find_uploaded_file(self, name, parent_id, stream):
-        """Check for a completed create only when its outcome is unknown."""
-        # Drive permits duplicate names and matches names case-insensitively.
-        # Never overwrite an unrelated file just because it has the same name.
+        """Return a file with this name and content from the folder, or None."""
         fields = f"nextPageToken,incompleteSearch,files({DEFAULT_FILE_FIELDS})"
         stream.seek(0, os.SEEK_END)
         size = str(stream.tell())
         checksum = None
         for item in self._query_children([parent_id], [name], fields=fields):
-            if item["name"] != name or not item.get("md5Checksum"):
-                continue
-            if item.get("size") != size:
+            # Drive matches names case-insensitively.
+            if item["name"] != name or item.get("size") != size:
                 continue
             if checksum is None:
                 stream.seek(0)
@@ -2500,20 +2515,19 @@ class GDriveFileSystem(AbstractFileSystem):
                 while data := stream.read(1024 * 1024):
                     digest.update(data)
                 checksum = digest.hexdigest()
-            if checksum == item["md5Checksum"]:
+            if checksum == item.get("md5Checksum"):
                 return item
-        return None
 
-    def cp_file(self, lpath, rpath, **kwargs):
+    def cp_file(self, path1, path2, **kwargs):
         """Copy a file on Drive, replacing a file this filesystem knows there."""
-        _, base = self._split_mounted_path(rpath)
-        source_id, mime_type = self._lookup_item(lpath)
+        _, base = self._split_mounted_path(path2)
+        source_id, mime_type = self._lookup_item(path1)
         if mime_type == FOLDER_MIME_TYPE:
-            self.makedirs(rpath, exist_ok=True)
+            self.makedirs(path2, exist_ok=True)
             return
-        if self._split_mounted_path(lpath)[1] == base:
+        if self._split_mounted_path(path1)[1] == base:
             return
-        parent, name = self._split_file_path(rpath)
+        parent, name = self._split_file_path(path2)
         _, parent_base = self._split_mounted_path(parent)
         parents = (
             self._resolver().directory(parent_base, create=True).folders
@@ -2535,14 +2549,14 @@ class GDriveFileSystem(AbstractFileSystem):
             if replaced is not None:
                 if replaced.id == source_id:
                     return
-                _check_replaceable(rpath, replaced.mime_type)
+                _check_replaceable(path2, replaced.mime_type)
             try:
-                item = self._gdrive_copy_file(source_id, parent_id, name)
+                item = self._gdrive_copy_file(source_id, parent_id, base)
             except ApiRequestError as exc:
                 # A missing destination folder is also a 404 on the copy.
                 if _is_not_found(exc):
                     source = self.client.CreateFile({"id": source_id})
-                    with _translate_not_found(lpath, cause=exc):
+                    with _translate_not_found(path1, cause=exc):
                         _gdrive_retry(source.FetchMetadata)(fields="id")
                 raise
             self._dirs.file_added(parent_id, name, parent_path=parent_base)
@@ -2566,8 +2580,9 @@ class GDriveFileSystem(AbstractFileSystem):
         self, path, replaced, replacement_id, match, observed
     ):
         """Best-effort removal after the replacement is already at the path."""
+        full_path = posixpath.join(self.root, path)
         try:
-            self._gdrive_delete_file(replaced.id)
+            self._gdrive_delete_file(replaced.id, full_path)
         except (
             OSError,
             HTTPException,
@@ -2586,7 +2601,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 logger.warning(
                     "Replacement at %r succeeded (replacement ID %s). "
                     "Could not confirm removal of old ID %s: %s",
-                    posixpath.join(self.root, path),
+                    full_path,
                     replacement_id,
                     replaced.id,
                     detail,
@@ -2613,9 +2628,21 @@ class GDriveFileSystem(AbstractFileSystem):
             return current
 
     @_gdrive_retry
-    def _gdrive_copy_file(self, source_id, parent_id, name):
+    def _gdrive_copy_file(self, source_id, parent_id, base):
         source = self.client.CreateFile({"id": source_id})
-        return source.Copy({"id": parent_id}, name, {"fields": "id,mimeType"})
+        name = posixpath.basename(base)
+        try:
+            return source.Copy(
+                {"id": parent_id}, name, {"fields": "id,mimeType"}
+            )
+        except Exception as exc:
+            if (
+                not isinstance(exc, ApiRequestError)
+                or exc.error["code"] >= 500
+            ):
+                # Drive may have made this copy, and reads prefer a lower ID.
+                self._dirs.known_files.require_lookup([parent_id], base)
+            raise
 
     def mv(self, path1, path2, recursive=False, maxdepth=None, **kwargs):
         # The third argument used to be maxdepth.
@@ -2669,7 +2696,9 @@ class GDriveFileSystem(AbstractFileSystem):
             if replaced.id == file1_id:
                 return
             if file1_id in match.folders:
-                raise NotADirectoryError(dst_path)
+                raise NotADirectoryError(
+                    errno.ENOTDIR, os.strerror(errno.ENOTDIR), dst_path
+                )
             _check_replaceable(dst_path, replaced.mime_type)
         file1 = self.client.CreateFile({"id": file1_id})
 
@@ -2677,7 +2706,9 @@ class GDriveFileSystem(AbstractFileSystem):
         if src_parent != dst_parent:
             parent_match, _ = self._lookup_path(parent_path, folders_only=True)
             if parent_match.files and not parent_match.folders:
-                raise NotADirectoryError(dst_parent)
+                raise NotADirectoryError(
+                    errno.ENOTDIR, os.strerror(errno.ENOTDIR), dst_parent
+                )
             destination_parent = _select_item_id(
                 dst_parent, parent_match.folders
             )
@@ -3082,7 +3113,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 )
             item_id = root
 
-        self._remove(item_id, path, is_folder=True, empty_directory=path)
+        self._remove(item_id, path, is_folder=True, require_empty=True)
 
     def _check_empty_folder(self, item_id, path):
         query = f"{_quote_query_value(item_id)} in parents"
@@ -3245,7 +3276,7 @@ class GDriveFileSystem(AbstractFileSystem):
                     path,
                     is_folder=is_folder,
                     file=file,
-                    empty_directory=path if is_folder else None,
+                    require_empty=is_folder,
                 )
             except _DirectoryNotEmpty:
                 # Its remaining children and their ancestors stay in place.
@@ -3325,16 +3356,18 @@ class GDriveFileSystem(AbstractFileSystem):
             path,
             is_folder=is_folder,
             file=file,
-            empty_directory=path if is_folder else None,
+            require_empty=is_folder,
         )
 
     def _remove(
-        self, item_id, path, *, is_folder, file=None, empty_directory=None
+        self, item_id, path, *, is_folder, file=None, require_empty=False
     ):
         with self._forget_if_gone(
             item_id, path, is_folder=is_folder, file=file
         ):
-            self._gdrive_delete_file(item_id, empty_directory=empty_directory)
+            self._gdrive_delete_file(
+                item_id, path, require_empty=require_empty
+            )
         self._forget_removed(item_id, path, is_folder=is_folder, file=file)
 
     @contextmanager
@@ -3347,24 +3380,24 @@ class GDriveFileSystem(AbstractFileSystem):
             self._forget_removed(item_id, path, is_folder=is_folder, file=file)
             raise
 
-    def _gdrive_delete_file(self, item_id, *, empty_directory=None):
+    def _gdrive_delete_file(self, item_id, path, *, require_empty=False):
         attempts = count()
         with _unwrap_not_retried():
             _gdrive_retry(
                 self._gdrive_delete_once,
                 delete_conflict_retries=0 if self._trash_only else 2,
-            )(item_id, empty_directory, attempts)
+            )(item_id, path, require_empty, attempts)
 
-    def _gdrive_delete_once(self, item_id, empty_directory, attempts):
+    def _gdrive_delete_once(self, item_id, path, require_empty, attempts):
         # it does not create a file on the remote
         item = self.client.CreateFile({"id": item_id})
         # On a repeat, a 404 means that an earlier attempt deleted the file
         # and its answer was lost.
         done_if_gone = next(attempts) > 0 and not self._trash_only
 
-        if empty_directory is not None:
+        if require_empty:
             try:
-                self._check_empty_folder(item_id, empty_directory)
+                self._check_empty_folder(item_id, path)
             except Exception as exc:
                 if done_if_gone and _is_not_found(exc):
                     return
@@ -3385,6 +3418,7 @@ class GDriveFileSystem(AbstractFileSystem):
                 )
             ):
                 raise PermissionError(
+                    errno.EACCES,
                     "Insufficient permissions to {}. You should have {} "
                     "access level for the used shared drive. More details "
                     "at {}.".format(
@@ -3395,7 +3429,8 @@ class GDriveFileSystem(AbstractFileSystem):
                         if self._trash_only
                         else "Manager",
                         "https://support.google.com/a/answer/7337554",
-                    )
+                    ),
+                    path,
                 ) from exc
             raise
 

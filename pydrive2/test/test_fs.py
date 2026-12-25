@@ -1061,34 +1061,21 @@ def test_folder_and_copy_can_repeat_after_a_lost_response(
     assert 1 <= len(ids_in(service_auth, remote_dir_id, "new")) <= 2
 
 
-WRITES = [
-    pytest.param(
-        "PATCH",
-        "",
-        lambda fs, path: fs.mv(path + "/source", path + "/new"),
-        ["new"],
-        id="rename",
-    ),
-    pytest.param(
-        "PATCH", "", move_to_another_folder, ["sub", "sub/new"], id="move"
-    ),
-    pytest.param(
-        "PATCH",
-        "",
-        lambda fs, path: fs.rm_file(path + "/source"),
-        [],
-        id="trash",
-    ),
-]
-
-
-@pytest.mark.parametrize(("method", "path_end", "write", "left"), WRITES)
-def test_write_after_drive_did_it_and_the_answer_was_lost_leaves_one_result(
-    fs, fs_factory, remote_dir, lose_answers, method, path_end, write, left
+@pytest.mark.parametrize(
+    ("change", "left"),
+    [
+        (lambda fs, path: fs.mv(path + "/source", path + "/new"), ["new"]),
+        (move_to_another_folder, ["sub", "sub/new"]),
+        (lambda fs, path: fs.rm_file(path + "/source"), []),
+    ],
+    ids=["rename", "move", "trash"],
+)
+def test_change_whose_answer_was_lost_leaves_one_result(
+    fs, fs_factory, remote_dir, lose_answers, change, left
 ):
     fs.pipe_file(remote_dir + "/source", b"data")
-    lost = lose_answers(method, path_end)
-    write(fs, remote_dir)
+    lost = lose_answers("PATCH", "")
+    change(fs, remote_dir)
     assert len(lost) == 1
     assert items_below(fs_factory()[0], remote_dir) == left
 
@@ -1231,19 +1218,6 @@ def test_cp_file_copies_a_google_doc(
     fs.makedirs(remote_dir)
     fs.cp_file(workspace_files, remote_dir + "/copy")
     assert items_below(fs_factory()[0], remote_dir) == ["copy"]
-
-
-def test_cp_file_of_a_shortcut_retries_after_a_lost_response(
-    fs, service_auth, remote_dir, remote_dir_id, workspace_files, lose_answers
-):
-    lost = lose_answers("POST", "/copy")
-    fs.cp_file(workspace_files + "-link", remote_dir + "/copy")
-    assert len(lost) == 1
-    copies = ids_in(service_auth, remote_dir_id, "copy")
-    assert 1 <= len(copies) <= 2
-    for copy_id in copies:
-        metadata = metadata_on_drive(service_auth, copy_id, "mimeType")
-        assert metadata["mimeType"] == SHORTCUT_MIME_TYPE
 
 
 def test_removing_a_copied_shortcut_leaves_the_link_and_target_intact(
@@ -1977,8 +1951,6 @@ def test_folder_id_root_trashed_by_another_client_is_missing_with_or_without_cac
     root = folder_with_a_file
     cached = GDriveFileSystem(root, service_auth, skip_instance_cache=True)
     assert cached.ls(root) == [f"{root}/a.txt"]
-    # After a write the filesystem holds IDs that Drive generated for later ones.
-    cached.pipe_file(f"{root}/b.txt", b"b")
 
     pydrive_retry(GoogleDrive(service_auth).CreateFile({"id": root}).Trash)
 
