@@ -303,6 +303,11 @@ destination is a symlink, the downloaded file replaces the link and its
 target stays untouched. Other hard links keep the previous contents.
 Directories and special files cannot be replaced by a downloaded file.
 
+If a subfolder of the destination is a symlink that leads outside it,
+``get()`` raises ``ValueError`` instead of saving files there. It also
+refuses Drive names, such as ``..``, that cannot be a local file name.
+The destination itself may be a symlink to a directory.
+
 Drive can return HTTP 409 with reason ``conflict`` when a file is
 permanently deleted just after a write. The filesystem retries the delete
 immediately on the same Drive ID, up to twice. If all three attempts
