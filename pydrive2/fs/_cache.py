@@ -313,6 +313,11 @@ class DirectoryCache:
             self._listed_parents.pop(parent, None)
             self._remove_name(parent, name)
 
+    def recheck(self, path):
+        """Look this folder up again before its next use."""
+        with self.lock:
+            self._recheck_path(path)
+
     def _recheck_path(self, path):
         parents, name = self._parents_of_path(path)
         for parent in parents:

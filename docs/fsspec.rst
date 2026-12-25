@@ -131,6 +131,11 @@ item. This applies in both deletion modes.
   moved file keeps its ID. When moving a file into a folder, the final
   target is the source filename inside that folder. The same replacement
   and protection rules apply there.
+- A folder never replaces anything. ``mv()`` raises ``FileExistsError`` if
+  the folder it moves into already has a folder of that name, and
+  ``NotADirectoryError`` if a file has the name.
+- ``fs.mv("root/a", "root/b/")`` raises ``NotADirectoryError`` if ``b`` is a
+  file. Without the slash it replaces ``b``.
 
 If several files share the target path, the replacement rules apply to
 the one that reads return. The others stay. Copying or moving a file onto

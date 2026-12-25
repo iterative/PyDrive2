@@ -1918,16 +1918,36 @@ def test_mv_of_a_folder_after_a_file_at_the_target_raises_and_changes_nothing(
 ):
     file = {"id": "A", "name": "dest", "mimeType": "text/plain"}
     drive, requests = mock_drive(listing(file), listing(folder("dir", "D")))
-    with pytest.raises(NotADirectoryError):
+    with pytest.raises(NotADirectoryError) as error:
         filesystem(drive).mv("root/dir", "root/dest")
+    assert error.value.errno == errno.ENOTDIR
+    assert error.value.filename == "root/dest"
     assert [r[1] for r in requests] == ["GET", "GET"]
 
 
-def test_mv_of_a_file_onto_its_own_path_changes_nothing(mock_drive):
-    file = {"id": "A", "name": "file", "mimeType": "text/plain"}
-    drive, requests = mock_drive(listing(file))
-    filesystem(drive).mv("root/file", "root/file")
-    assert [r[1] for r in requests] == ["GET"]
+def test_mv_reports_the_file_blocking_the_destination_parent(mock_drive):
+    block = listing(dict(TEXT_FILE, id="B", name="block"))
+    drive, _ = mock_drive(block, listing(NOTE), block)
+    with pytest.raises(NotADirectoryError) as error:
+        filesystem(drive).mv("root/note", "root/block/out")
+    assert error.value.errno == errno.ENOTDIR
+    assert error.value.filename == "root/block"
+
+
+@pytest.mark.parametrize(
+    ("source", "target", "item"),
+    [
+        ("root/item", "root/item", WRITTEN_FILE),
+        ("root/dir", "root/dir/", folder("dir", "D")),
+        ("root/dir/", "gdrive:///dir", folder("dir", "D")),
+    ],
+)
+def test_mv_of_an_item_onto_its_own_path_changes_nothing(
+    mock_drive, source, target, item
+):
+    drive, requests = mock_drive(listing(item))
+    filesystem(drive).mv(source, target)
+    assert sent(requests) == [("GET", "files")]
 
 
 @pytest.mark.parametrize(
@@ -2471,6 +2491,7 @@ def test_rmdir_checks_emptiness_again_after_transient_failure(
     with pytest.raises(OSError) as error:
         filesystem(drive, trash_only=False).rmdir("root/dir")
     assert error.value.errno == errno.ENOTEMPTY
+    assert error.value.filename == "root/dir"
     assert [r[1] for r in requests] == ["GET", "GET", "DELETE", "GET"]
 
 
@@ -4073,6 +4094,8 @@ def test_shared_drive_delete_permission_error(
     fs = filesystem(drive, "shared", trash_only=trash_only)
     with pytest.raises(PermissionError) as caught:
         fs.rm_file("shared/dir")
+    assert caught.value.errno == errno.EACCES
+    assert caught.value.filename == "shared/dir"
     message = str(caught.value)
     if trash_only:
         assert "move the file into Trash" in message
@@ -4097,7 +4120,9 @@ def test_copy_creates_missing_directories_and_copies_on_drive(mock_drive):
         response({"id": "nested"}),
         response({"id": "copy"}),
     )
-    filesystem(drive).cp_file("root/payload", "root/new/nested/copy")
+    filesystem(drive).cp_file(
+        path1="root/payload", path2="root/new/nested/copy"
+    )
     (
         source_lookup,
         new_lookup,
@@ -5549,8 +5574,10 @@ def test_makedirs_creates_empty_drive_folders(mock_drive):
     fs.makedirs("shared/parent/leaf", exist_ok=True)
     with pytest.raises(FileExistsError):
         fs.makedirs("shared/parent/leaf")
-    with pytest.raises(FileExistsError):
+    with pytest.raises(FileExistsError) as error:
         fs.mkdir("shared/parent/leaf")
+    assert error.value.errno == errno.EEXIST
+    assert error.value.filename == "shared/parent/leaf"
     assert len(requests) == cold_requests
     assert [json.loads(req[2]) for req in requests if req[1] == "POST"] == [
         {
@@ -5566,6 +5593,19 @@ def test_makedirs_creates_empty_drive_folders(mock_drive):
             "mimeType": FOLDER_MIME_TYPE,
         },
     ]
+
+
+@pytest.mark.parametrize(
+    "path,replies",
+    [("root", []), ("root/dir", [listing(folder("dir", "D"))])],
+)
+def test_mkdir_reports_the_existing_path(mock_drive, path, replies):
+    drive, _ = mock_drive(*replies)
+    with pytest.raises(FileExistsError) as error:
+        filesystem(drive).mkdir(path)
+    assert error.value.errno == errno.EEXIST
+    assert error.value.strerror == os.strerror(errno.EEXIST)
+    assert error.value.filename == path
 
 
 def test_mkdir_without_missing_parents(mock_drive):
@@ -5755,6 +5795,20 @@ def test_bounded_rm_propagates_folder_listing_errors(mock_drive, reply, error):
     assert all(method == "GET" for _, method, *_ in requests)
 
 
+def test_bounded_rm_propagates_enotempty_from_the_delete_request(mock_drive):
+    def fail_delete(request):
+        if request[1] == "PATCH":
+            raise OSError(errno.ENOTEMPTY, "delete failed")
+
+    metadata = response({"mimeType": FOLDER_MIME_TYPE, "parents": ["root"]})
+    drive, _ = mock_drive(
+        metadata, listing(), metadata, listing(), on_request=fail_delete
+    )
+    fs = filesystem(drive, "FolderID")
+    with pytest.raises(OSError, match="delete failed"):
+        fs.rm("FolderID", recursive=True, maxdepth=1)
+
+
 def test_rm_of_a_folder_this_account_cannot_trash_lists_nothing(mock_drive):
     drive, requests = mock_drive(
         listing(folder("dir", "D")),
@@ -5907,16 +5961,18 @@ def test_makedirs_after_trashing_and_restoring_the_mount(mock_drive):
 
 
 @pytest.mark.parametrize(
-    "failure, error",
+    "failure, error, code",
     [
-        (response({"mimeType": "text/plain"}), FileExistsError),
-        (error_response(404, "notFound"), FileNotFoundError),
+        (response({"mimeType": "text/plain"}), FileExistsError, errno.EEXIST),
+        (error_response(404, "notFound"), FileNotFoundError, errno.ENOENT),
     ],
 )
-def test_makedirs_rejects_invalid_mount_id(mock_drive, failure, error):
+def test_makedirs_rejects_invalid_mount_id(mock_drive, failure, error, code):
     drive, _ = mock_drive(failure)
-    with pytest.raises(error):
+    with pytest.raises(error) as caught:
         filesystem(drive, "FolderID").makedirs("FolderID", exist_ok=True)
+    assert caught.value.errno == code
+    assert caught.value.filename == "FolderID"
 
 
 @pytest.mark.parametrize(
@@ -6253,11 +6309,22 @@ def test_ls_of_a_trashed_file_id_invalidates_it_for_the_next_download(
     ]
 
 
-def test_ls_of_a_missing_bare_id_asks_drive_once(mock_drive):
+@pytest.mark.parametrize("path", ["MissingID", "MissingID/sub"])
+def test_ls_of_a_missing_bare_id_asks_drive_once(mock_drive, path):
     drive, requests = mock_drive(error_response(404, "notFound"))
-    with pytest.raises(PermissionError):
-        filesystem(drive, "MissingID").ls("MissingID")
+    with pytest.raises(PermissionError) as error:
+        filesystem(drive, "MissingID").ls(path)
+    assert error.value.errno == errno.EACCES
+    assert error.value.filename == "MissingID"
     assert len(requests) == 1
+
+
+def test_ls_reports_the_missing_mount_as_the_filename(mock_drive):
+    drive, _ = mock_drive(listing())
+    with pytest.raises(FileNotFoundError) as error:
+        filesystem(drive, "root/missing").ls("root/missing")
+    assert error.value.errno == errno.ENOENT
+    assert error.value.filename == "root/missing"
 
 
 def note_of(content):
@@ -8664,19 +8731,85 @@ def test_mv_folder_into_dir_with_existing_target_raises(
     assert all(method == "GET" for _, method, *_ in requests)
 
 
-@pytest.mark.parametrize("warm", [False, True], ids=["cold", "warm"])
-def test_mv_of_a_directory_onto_its_own_path_changes_nothing(mock_drive, warm):
-    drive, requests = mock_drive(listing(folder("dir", "D")))
+def test_mv_of_a_folder_to_a_longer_name_renames_it(mock_drive):
+    drive, requests = mock_drive(
+        listing(), listing(folder("dir", "D")), response(folder("dir2", "D"))
+    )
+    filesystem(drive).mv("root/dir", "root/dir2")
+    assert sent(requests)[-1] == ("PATCH", "D")
+
+
+def test_write_after_an_interrupted_mv_looks_the_old_path_up(mock_drive):
+    def interrupt(request):
+        if request[1] == "PATCH":
+            raise KeyboardInterrupt
+
+    drive, requests = mock_drive(
+        listing(),
+        listing(TEXT_FILE),
+        listing(),
+        response(TEXT_FILE),
+        on_request=interrupt,
+    )
     fs = filesystem(drive)
-    if warm:
-        assert fs.exists("root/dir")
-        before = len(requests)
-    else:
-        before = 0
-    fs.mv("root/dir", "root/dir")
-    fs.mv("root/dir/", "gdrive:///dir")
-    assert len(requests) == (before if warm else 1)
-    assert all(method == "GET" for _, method, *_ in requests)
+    with pytest.raises(KeyboardInterrupt):
+        fs.mv("root/a.txt", "root/b.txt")
+    fs.pipe_file("root/a.txt", b"new")
+    assert sent(requests)[2:] == [("GET", "files"), ("POST", "files")]
+
+
+@pytest.mark.parametrize("trash_only", [True, False])
+def test_mv_of_a_file_trashed_after_its_lookup_keeps_the_old_target(
+    mock_drive, trash_only
+):
+    drive, requests = mock_drive(
+        listing(dict(TEXT_FILE, id="B", name="b.txt")),
+        listing(TEXT_FILE),
+        response(dict(TEXT_FILE, name="b.txt", trashed=True)),
+    )
+    fs = filesystem(drive, trash_only=trash_only)
+    with pytest.raises(FileNotFoundError, match="trash"):
+        fs.mv("root/a.txt", "root/b.txt")
+    assert sent(requests)[2:] == [("PATCH", "A")]
+
+
+@pytest.mark.parametrize("depth", [1, 2])
+def test_mv_into_a_deleted_cached_folder_looks_it_up_again(mock_drive, depth):
+    path = "root" + "/dir" * depth
+    folders = [listing(folder("dir", f"D{i}")) for i in range(depth)]
+    drive, _ = mock_drive(
+        *folders,
+        listing(TEXT_FILE),
+        error_response(404, "notFound"),
+        listing(),
+    )
+    fs = filesystem(drive)
+    assert fs.exists(path)
+    with pytest.raises(FileNotFoundError):
+        fs.mv("root/a.txt", path)
+    assert not fs.exists(path)
+
+
+def test_mv_does_not_remove_a_file_from_a_replaced_folder(mock_drive):
+    def replace_folder(request):
+        if "name='a.txt'" in query(request).get("q", [""])[0]:
+            fs.invalidate_cache("root/dir")
+
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        listing(dict(WRITTEN_FILE, id="old", parents=["D"])),
+        listing(dict(TEXT_FILE, id="source")),
+        listing(folder("dir", "N")),
+        response({"parents": ["RealRoot"]}),
+        response(dict(WRITTEN_FILE, id="source", parents=["N"])),
+        response({}),
+        on_request=replace_folder,
+    )
+    fs = filesystem(drive)
+    fs.mv("root/a.txt", "root/dir/item")
+    assert [(m, p) for m, p in sent(requests) if m != "GET"] == [
+        ("PATCH", "source")
+    ]
 
 
 def test_mv_of_a_missing_path_onto_itself_raises_file_not_found(mock_drive):
@@ -8926,43 +9059,37 @@ def test_mv_file_into_own_path_prefix_without_folder_raises_not_a_directory(
     assert all(method == "GET" for _, method, *_ in requests)
 
 
-@pytest.mark.parametrize("stage", ["parents", "upload_move", "upload_rename"])
-def test_mv_translates_404_during_metadata_read_or_upload_to_file_not_found(
-    mock_drive, stage
+INTO_SUB = [listing(folder("sub", "D")), listing(TEXT_FILE), listing()]
+
+
+@pytest.mark.parametrize(
+    ("target", "answers"),
+    [
+        ("root/b.txt", [listing(), listing(TEXT_FILE)]),
+        ("root/sub", INTO_SUB),
+        (
+            "root/sub",
+            # The last 404 answers the check that the source still exists.
+            [
+                *INTO_SUB,
+                response({"parents": ["P"]}),
+                error_response(404, "notFound"),
+            ],
+        ),
+    ],
+    ids=["rename", "parents read", "move"],
+)
+def test_mv_of_a_source_removed_after_its_lookup_raises_file_not_found(
+    mock_drive, target, answers
 ):
-    if stage == "upload_rename":
-        responses = [
-            listing(),
-            listing(TEXT_FILE),
-            error_response(404, "notFound"),
-        ]
-        target = "root/b.txt"
-    elif stage == "parents":
-        responses = [
-            listing(folder("sub", "D")),
-            listing(TEXT_FILE),
-            listing(),
-            error_response(404, "notFound"),
-        ]
-        target = "root/sub"
-    else:
-        responses = [
-            listing(folder("sub", "D")),
-            listing(TEXT_FILE),
-            listing(),
-            response({"parents": ["canonical-root"]}),
-            error_response(404, "notFound"),
-            error_response(404, "notFound"),  # The source really is gone.
-        ]
-        target = "root/sub"
-    drive, requests = mock_drive(*responses)
+    drive, requests = mock_drive(*answers, error_response(404, "notFound"))
     with pytest.raises(FileNotFoundError) as error:
         filesystem(drive).mv("root/a.txt", target)
     assert (error.value.errno, error.value.filename) == (
         errno.ENOENT,
         "root/a.txt",
     )
-    assert len(requests) == len(responses)
+    assert len(requests) == len(answers) + 1
 
 
 def test_mv_404_for_missing_destination_parent_rechecks_the_folder(mock_drive):
