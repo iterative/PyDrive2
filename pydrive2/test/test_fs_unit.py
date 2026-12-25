@@ -1911,9 +1911,20 @@ def test_mv_of_a_folder_after_a_file_at_the_target_raises_and_changes_nothing(
 ):
     file = {"id": "A", "name": "dest", "mimeType": "text/plain"}
     drive, requests = mock_drive(listing(file), listing(folder("dir", "D")))
-    with pytest.raises(NotADirectoryError):
+    with pytest.raises(NotADirectoryError) as error:
         filesystem(drive).mv("root/dir", "root/dest")
+    assert error.value.errno == errno.ENOTDIR
+    assert error.value.filename == "root/dest"
     assert [r[1] for r in requests] == ["GET", "GET"]
+
+
+def test_mv_reports_the_file_blocking_the_destination_parent(mock_drive):
+    block = listing(dict(TEXT_FILE, id="B", name="block"))
+    drive, _ = mock_drive(block, listing(NOTE), block)
+    with pytest.raises(NotADirectoryError) as error:
+        filesystem(drive).mv("root/note", "root/block/out")
+    assert error.value.errno == errno.ENOTDIR
+    assert error.value.filename == "root/block"
 
 
 def test_mv_of_a_file_onto_its_own_path_changes_nothing(mock_drive):
@@ -2461,6 +2472,7 @@ def test_rmdir_checks_emptiness_again_after_transient_failure(
     with pytest.raises(OSError) as error:
         filesystem(drive, trash_only=False).rmdir("root/dir")
     assert error.value.errno == errno.ENOTEMPTY
+    assert error.value.filename == "root/dir"
     assert [r[1] for r in requests] == ["GET", "GET", "DELETE", "GET"]
 
 
@@ -4062,6 +4074,8 @@ def test_shared_drive_delete_permission_error(
     fs = filesystem(drive, "shared", trash_only=trash_only)
     with pytest.raises(PermissionError) as caught:
         fs.rm_file("shared/dir")
+    assert caught.value.errno == errno.EACCES
+    assert caught.value.filename == "shared/dir"
     message = str(caught.value)
     if trash_only:
         assert "move the file into Trash" in message
@@ -4086,7 +4100,9 @@ def test_copy_creates_missing_directories_and_copies_on_drive(mock_drive):
         response({"id": "nested"}),
         response({"id": "copy"}),
     )
-    filesystem(drive).cp_file("root/payload", "root/new/nested/copy")
+    filesystem(drive).cp_file(
+        path1="root/payload", path2="root/new/nested/copy"
+    )
     (
         source_lookup,
         new_lookup,
@@ -4599,6 +4615,263 @@ def test_recursive_get_after_listing_a_file_with_two_parents_looks_it_up(
     assert (tmp_path / "out" / "q" / "a.txt").read_bytes() == b"data"
     paths = [urlsplit(uri).path for uri, *_ in requests]
     assert paths[4] == paths[6] == "/drive/v3/files/A"
+
+
+def _text_file(name, item_id, *parents):
+    item = {"id": item_id, "name": name, "mimeType": "text/plain"}
+    if parents:
+        item["parents"] = list(parents)
+    return item
+
+
+def _posted_copy_ops(requests):
+    return [
+        (urlsplit(uri).path, b["name"], b["parents"], b.get("mimeType"))
+        for uri, verb, body, *_ in requests
+        if verb == "POST"
+        for b in (json.loads(body),)
+    ]
+
+
+@pytest.mark.parametrize("warm", [False, True], ids=["cold", "warm"])
+def test_recursive_copy_prefers_folders_over_lower_id_files(mock_drive, warm):
+    sub = dict(folder("sub", "Z2"), parents=["Z"])
+    drive, requests = mock_drive(
+        listing(_text_file("src", "A"), folder("src", "Z")),
+        listing(_text_file("sub", "A2", "Z"), sub),
+        listing(_text_file("note", "N", "Z2")),
+        listing(),  # isdir("root/dst")
+        listing(),  # makedirs("root/dst")
+        response({"id": "D"}),
+        listing(),  # makedirs("root/dst/sub")
+        response({"id": "DS"}),
+        response({"id": "CN"}),  # copy("root/src/sub/note")
+    )
+    fs = filesystem(drive)
+    if warm:
+        fs.ls("root")
+    fs.copy("root/src", "root/dst", recursive=True)
+
+    assert _posted_copy_ops(requests) == [
+        ("/drive/v3/files", "dst", ["root"], FOLDER_MIME_TYPE),
+        ("/drive/v3/files", "sub", ["D"], FOLDER_MIME_TYPE),
+        ("/drive/v3/files/N/copy", "note", ["DS"], None),
+    ]
+
+
+def test_recursive_copy_between_lists_keeps_the_given_pairs(mock_drive):
+    drive, requests = mock_drive(
+        listing(_text_file("b", "B")),
+        response({"id": "X"}),
+        listing(_text_file("a", "A")),
+        response({"id": "Y"}),
+    )
+    filesystem(drive).copy(
+        ["root/b", "root/a"], ["root/x", "root/y"], recursive=True
+    )
+
+    assert _posted_copy_ops(requests) == [
+        ("/drive/v3/files/B/copy", "x", ["root"], None),
+        ("/drive/v3/files/A/copy", "y", ["root"], None),
+    ]
+
+
+def test_bounded_recursive_copy_filters_start_and_child_folders_beside_lower_id_files(
+    mock_drive,
+):
+    shadow = _text_file("src", "A")
+    src = folder("src", "Z")
+    child_shadow = _text_file("sub", "A2", "Z")
+    child_dir = dict(folder("sub", "Z2"), parents=["Z"])
+    note = _text_file("note", "N", "Z")
+    extra = _text_file("other", "O", "Z")
+    drive, requests = mock_drive(
+        listing(shadow, src),
+        listing(child_shadow, child_dir, note, extra),
+        listing(),  # cp_file creates missing parent "root/dst"
+        response({"id": "D"}),
+        response({"id": "CN"}),
+        response({"id": "CO"}),
+    )
+    filesystem(drive).copy(
+        "root/src/", "root/dst/", recursive=True, maxdepth=1
+    )
+
+    assert _posted_copy_ops(requests) == [
+        ("/drive/v3/files", "dst", ["root"], FOLDER_MIME_TYPE),
+        ("/drive/v3/files/N/copy", "note", ["D"], None),
+        ("/drive/v3/files/O/copy", "other", ["D"], None),
+    ]
+
+
+@pytest.mark.parametrize(
+    "note_parents",
+    [["P", "OUTSIDE"], ["OUTSIDE", "P"]],
+    ids=["tree-parent-first", "external-parent-first"],
+)
+def test_recursive_copy_after_listing_a_file_with_two_parents_keeps_real_folders(
+    mock_drive, note_parents
+):
+    shadow = _text_file("src", "A")
+    src = folder("src", "Z")
+    sub_shadow = _text_file("sub", "A2", "P")
+    sub = dict(folder("sub", "Z2"), parents=["P"])
+    deep_shadow = _text_file("deep", "A3", "Z2")
+    deep = dict(folder("deep", "Z3"), parents=["Z2"])
+    # Second parent outside the copied tree makes the multi-parent batch
+    # listing incomplete without introducing a second path under root/src.
+    note = _text_file("note", "N", *note_parents)
+    other = _text_file("other", "O", "Q")
+    drive, requests = mock_drive(
+        listing(shadow, src),
+        listing(
+            dict(folder("p", "P"), parents=["Z"]),
+            dict(folder("q", "Q"), parents=["Z"]),
+        ),
+        # Multi-parent item with an external parent invalidates listed.ids.
+        listing(sub_shadow, sub, note, other),
+        listing(deep_shadow, deep),  # children of Z2 after invalidation
+        listing(),  # children of Z3 (empty)
+        listing(),  # isdir("root/dst")
+        listing(),  # makedirs("root/dst")
+        response({"id": "D"}),
+        listing(),  # makedirs("root/dst/p")
+        response({"id": "DP"}),
+        listing(note),  # fresh lookup for "root/src/p/note" after invalidation
+        response({"id": "CNP"}),
+        listing(),  # makedirs("root/dst/p/sub")
+        response({"id": "DPS"}),
+        listing(),  # makedirs("root/dst/p/sub/deep")
+        response({"id": "DPSD"}),
+        listing(),  # makedirs("root/dst/q")
+        response({"id": "DQ"}),
+        listing(
+            other
+        ),  # fresh lookup for "root/src/q/other" after invalidation
+        response({"id": "CQO"}),
+    )
+    filesystem(drive).copy("root/src", "root/dst", recursive=True)
+
+    assert _posted_copy_ops(requests) == [
+        ("/drive/v3/files", "dst", ["root"], FOLDER_MIME_TYPE),
+        ("/drive/v3/files", "p", ["D"], FOLDER_MIME_TYPE),
+        ("/drive/v3/files/N/copy", "note", ["DP"], None),
+        ("/drive/v3/files", "sub", ["DP"], FOLDER_MIME_TYPE),
+        ("/drive/v3/files", "deep", ["DPS"], FOLDER_MIME_TYPE),
+        ("/drive/v3/files", "q", ["D"], FOLDER_MIME_TYPE),
+        ("/drive/v3/files/O/copy", "other", ["DQ"], None),
+    ]
+
+
+def test_recursive_copy_from_list_prefers_folders_over_lower_id_files(
+    mock_drive,
+):
+    shadow = _text_file("src", "A")
+    src = folder("src", "Z")
+    sub_shadow = _text_file("sub", "A2", "Z")
+    sub = dict(folder("sub", "Z2"), parents=["Z"])
+    note = _text_file("note", "N", "Z2")
+    note_new = _text_file("note", "N_NEW", "Z2")
+    drive, requests = mock_drive(
+        listing(shadow, src),
+        listing(sub_shadow, sub),
+        listing(note),
+        listing(shadow, src),  # exists("root//src")
+        listing(),  # isdir("root/dst")
+        listing(),  # makedirs("root/dst/src") -> create "dst"
+        response({"id": "D"}),
+        listing(),  # create "src" under "dst"
+        response({"id": "DSRC"}),
+        listing(),  # makedirs("root/dst/sub") -> create "sub" under "dst"
+        response({"id": "DSUB"}),
+        listing(note_new),  # list copy looks files up fresh
+        response({"id": "CN"}),
+    )
+    filesystem(drive).copy(["root//src"], "root/dst", recursive=True)
+
+    assert _posted_copy_ops(requests) == [
+        ("/drive/v3/files", "dst", ["root"], FOLDER_MIME_TYPE),
+        ("/drive/v3/files", "src", ["D"], FOLDER_MIME_TYPE),
+        ("/drive/v3/files", "sub", ["D"], FOLDER_MIME_TYPE),
+        ("/drive/v3/files/N_NEW/copy", "note", ["D"], None),
+    ]
+
+
+def test_recursive_glob_copy_prefers_folders_over_lower_id_files(mock_drive):
+    shadow = _text_file("src", "A")
+    src = folder("src", "Z")
+    sub_shadow = _text_file("sub", "A2", "Z")
+    sub = dict(folder("sub", "Z2"), parents=["Z"])
+    note = _text_file("note", "N", "Z")
+    note_new = _text_file("note", "N_NEW", "Z")
+    drive, requests = mock_drive(
+        listing(shadow, src),  # glob("root/src*")
+        listing(sub_shadow, sub, note),  # find("root/src")
+        listing(),  # empty Z2
+        listing(),  # isdir("root/dst")
+        listing(),  # makedirs("root/dst")
+        response({"id": "D"}),
+        listing(note_new),  # recursive glob looks files up fresh
+        response({"id": "CN"}),
+        listing(),  # makedirs("root/dst/sub")
+        response({"id": "DS"}),
+    )
+    filesystem(drive).copy("root/src*", "root/dst", recursive=True)
+
+    assert _posted_copy_ops(requests) == [
+        ("/drive/v3/files", "dst", ["root"], FOLDER_MIME_TYPE),
+        ("/drive/v3/files/N_NEW/copy", "note", ["D"], None),
+        ("/drive/v3/files", "sub", ["D"], FOLDER_MIME_TYPE),
+    ]
+
+
+@pytest.mark.parametrize("pattern", ["root/src/**/", "root/src*/**"])
+def test_recursive_glob_copy_includes_a_shadowed_empty_folder(
+    mock_drive, pattern
+):
+    shadow = _text_file("src", "A")
+    src = folder("src", "Z")
+    drive, requests = mock_drive(
+        listing(shadow, src),  # expand the glob
+        listing(),  # empty Z during glob
+        listing(),  # empty Z during recursive expand_path
+        listing(),  # isdir("root/dst")
+        listing(),  # makedirs("root/dst/src") -> create "dst"
+        response({"id": "D"}),
+        listing(),  # create "src" under "dst"
+        response({"id": "DS"}),
+    )
+    filesystem(drive).copy(pattern, "root/dst", recursive=True)
+
+    assert _posted_copy_ops(requests) == [
+        ("/drive/v3/files", "dst", ["root"], FOLDER_MIME_TYPE),
+        ("/drive/v3/files", "src", ["D"], FOLDER_MIME_TYPE),
+    ]
+
+
+def test_bounded_recursive_glob_copy_filters_shadowed_folders(mock_drive):
+    shadow = _text_file("src", "A")
+    src = folder("src", "Z")
+    sub_shadow = _text_file("sub", "A2", "Z")
+    sub = dict(folder("sub", "Z2"), parents=["Z"])
+    note = _text_file("note", "N", "Z")
+    drive, requests = mock_drive(
+        listing(shadow, src),  # glob("root/src*", maxdepth=2)
+        listing(sub_shadow, sub, note),  # find("root/src", maxdepth=1)
+        listing(note),  # isdir("root/src/note")
+        listing(note),  # fresh lookup in cp_file
+        listing(),  # create missing parent "root/dst"
+        response({"id": "D"}),
+        response({"id": "CN"}),
+    )
+    filesystem(drive).copy(
+        "root/src*", "root/dst/", recursive=True, maxdepth=2
+    )
+
+    assert _posted_copy_ops(requests) == [
+        ("/drive/v3/files", "dst", ["root"], FOLDER_MIME_TYPE),
+        ("/drive/v3/files/N/copy", "note", ["D"], None),
+    ]
 
 
 def test_recursive_copy_after_a_listed_destination_file_became_a_folder_copies_into_it(
@@ -5538,8 +5811,10 @@ def test_makedirs_creates_empty_drive_folders(mock_drive):
     fs.makedirs("shared/parent/leaf", exist_ok=True)
     with pytest.raises(FileExistsError):
         fs.makedirs("shared/parent/leaf")
-    with pytest.raises(FileExistsError):
+    with pytest.raises(FileExistsError) as error:
         fs.mkdir("shared/parent/leaf")
+    assert error.value.errno == errno.EEXIST
+    assert error.value.filename == "shared/parent/leaf"
     assert len(requests) == cold_requests
     assert [json.loads(req[2]) for req in requests if req[1] == "POST"] == [
         {
@@ -5555,6 +5830,19 @@ def test_makedirs_creates_empty_drive_folders(mock_drive):
             "mimeType": FOLDER_MIME_TYPE,
         },
     ]
+
+
+@pytest.mark.parametrize(
+    "path,replies",
+    [("root", []), ("root/dir", [listing(folder("dir", "D"))])],
+)
+def test_mkdir_reports_the_existing_path(mock_drive, path, replies):
+    drive, _ = mock_drive(*replies)
+    with pytest.raises(FileExistsError) as error:
+        filesystem(drive).mkdir(path)
+    assert error.value.errno == errno.EEXIST
+    assert error.value.strerror == os.strerror(errno.EEXIST)
+    assert error.value.filename == path
 
 
 def test_mkdir_without_missing_parents(mock_drive):
@@ -5744,6 +6032,20 @@ def test_bounded_rm_propagates_folder_listing_errors(mock_drive, reply, error):
     assert all(method == "GET" for _, method, *_ in requests)
 
 
+def test_bounded_rm_propagates_enotempty_from_the_delete_request(mock_drive):
+    def fail_delete(request):
+        if request[1] == "PATCH":
+            raise OSError(errno.ENOTEMPTY, "delete failed")
+
+    metadata = response({"mimeType": FOLDER_MIME_TYPE, "parents": ["root"]})
+    drive, _ = mock_drive(
+        metadata, listing(), metadata, listing(), on_request=fail_delete
+    )
+    fs = filesystem(drive, "FolderID")
+    with pytest.raises(OSError, match="delete failed"):
+        fs.rm("FolderID", recursive=True, maxdepth=1)
+
+
 def test_rm_of_a_folder_this_account_cannot_trash_lists_nothing(mock_drive):
     drive, requests = mock_drive(
         listing(folder("dir", "D")),
@@ -5896,16 +6198,18 @@ def test_makedirs_after_trashing_and_restoring_the_mount(mock_drive):
 
 
 @pytest.mark.parametrize(
-    "failure, error",
+    "failure, error, code",
     [
-        (response({"mimeType": "text/plain"}), FileExistsError),
-        (error_response(404, "notFound"), FileNotFoundError),
+        (response({"mimeType": "text/plain"}), FileExistsError, errno.EEXIST),
+        (error_response(404, "notFound"), FileNotFoundError, errno.ENOENT),
     ],
 )
-def test_makedirs_rejects_invalid_mount_id(mock_drive, failure, error):
+def test_makedirs_rejects_invalid_mount_id(mock_drive, failure, error, code):
     drive, _ = mock_drive(failure)
-    with pytest.raises(error):
+    with pytest.raises(error) as caught:
         filesystem(drive, "FolderID").makedirs("FolderID", exist_ok=True)
+    assert caught.value.errno == code
+    assert caught.value.filename == "FolderID"
 
 
 @pytest.mark.parametrize(
@@ -6242,11 +6546,22 @@ def test_ls_of_a_trashed_file_id_invalidates_it_for_the_next_download(
     ]
 
 
-def test_ls_of_a_missing_bare_id_asks_drive_once(mock_drive):
+@pytest.mark.parametrize("path", ["MissingID", "MissingID/sub"])
+def test_ls_of_a_missing_bare_id_asks_drive_once(mock_drive, path):
     drive, requests = mock_drive(error_response(404, "notFound"))
-    with pytest.raises(PermissionError):
-        filesystem(drive, "MissingID").ls("MissingID")
+    with pytest.raises(PermissionError) as error:
+        filesystem(drive, "MissingID").ls(path)
+    assert error.value.errno == errno.EACCES
+    assert error.value.filename == "MissingID"
     assert len(requests) == 1
+
+
+def test_ls_reports_the_missing_mount_as_the_filename(mock_drive):
+    drive, _ = mock_drive(listing())
+    with pytest.raises(FileNotFoundError) as error:
+        filesystem(drive, "root/missing").ls("root/missing")
+    assert error.value.errno == errno.ENOENT
+    assert error.value.filename == "root/missing"
 
 
 def note_of(content):
@@ -8605,275 +8920,6 @@ def test_rm_refreshes_a_glob_expanded_mount_before_deleting_children(
     with pytest.raises(FileNotFoundError):
         fs.rm("D/**", recursive=recursive, maxdepth=1 if recursive else None)
     assert all(method == "GET" for _, method, *_ in requests)
-
-
-def _text_file(name, item_id, *parents):
-    item = {"id": item_id, "name": name, "mimeType": "text/plain"}
-    if parents:
-        item["parents"] = list(parents)
-    return item
-
-
-def _posted_copy_ops(requests):
-    return [
-        (urlsplit(uri).path, b["name"], b["parents"], b.get("mimeType"))
-        for uri, verb, body, *_ in requests
-        if verb == "POST"
-        for b in (json.loads(body),)
-    ]
-
-
-@pytest.mark.parametrize(
-    "file_first", [True, False], ids=["file-first", "folder-first"]
-)
-def test_recursive_copy_prefers_nested_folder_over_lower_id_file(
-    mock_drive, file_first
-):
-    shadow = _text_file("sub", "A", "S")
-    sub = dict(folder("sub", "Z"), parents=["S"])
-    siblings = [shadow, sub] if file_first else [sub, shadow]
-    note = _text_file("note", "N", "Z")
-    drive, requests = mock_drive(
-        listing(folder("src", "S")),
-        listing(*siblings),
-        listing(note),
-        listing(),  # isdir("root/dst")
-        listing(),  # makedirs("root/dst")
-        response({"id": "D"}),
-        listing(),  # makedirs("root/dst/sub")
-        response({"id": "DS"}),
-        response({"id": "CN"}),  # copy("root/src/sub/note")
-    )
-    filesystem(drive).copy("root/src", "root/dst", recursive=True)
-
-    assert _posted_copy_ops(requests) == [
-        ("/drive/v3/files", "dst", ["root"], FOLDER_MIME_TYPE),
-        ("/drive/v3/files", "sub", ["D"], FOLDER_MIME_TYPE),
-        ("/drive/v3/files/N/copy", "note", ["DS"], None),
-    ]
-
-
-@pytest.mark.parametrize("warm", [False, True], ids=["cold", "warm"])
-def test_recursive_copy_prefers_start_folder_over_lower_id_file(
-    mock_drive, warm
-):
-    shadow = _text_file("src", "A")
-    src = folder("src", "Z")
-    note = _text_file("note", "N", "Z")
-    drive, requests = mock_drive(
-        listing(shadow, src),
-        listing(note),
-        listing(),  # isdir("root/dst")
-        listing(),  # makedirs("root/dst")
-        response({"id": "D"}),
-        response({"id": "CN"}),  # copy("root/src/note")
-    )
-    fs = filesystem(drive)
-    if warm:
-        fs.ls("root")
-    fs.copy("root/src", "root/dst", recursive=True)
-
-    assert _posted_copy_ops(requests) == [
-        ("/drive/v3/files", "dst", ["root"], FOLDER_MIME_TYPE),
-        ("/drive/v3/files/N/copy", "note", ["D"], None),
-    ]
-
-
-def test_bounded_recursive_copy_filters_start_and_child_folders_beside_lower_id_files(
-    mock_drive,
-):
-    shadow = _text_file("src", "A")
-    src = folder("src", "Z")
-    child_shadow = _text_file("sub", "A2", "Z")
-    child_dir = dict(folder("sub", "Z2"), parents=["Z"])
-    note = _text_file("note", "N", "Z")
-    extra = _text_file("other", "O", "Z")
-    drive, requests = mock_drive(
-        listing(shadow, src),
-        listing(child_shadow, child_dir, note, extra),
-        listing(),  # cp_file creates missing parent "root/dst"
-        response({"id": "D"}),
-        response({"id": "CN"}),
-        response({"id": "CO"}),
-    )
-    filesystem(drive).copy(
-        "root/src/", "root/dst/", recursive=True, maxdepth=1
-    )
-
-    assert _posted_copy_ops(requests) == [
-        ("/drive/v3/files", "dst", ["root"], FOLDER_MIME_TYPE),
-        ("/drive/v3/files/N/copy", "note", ["D"], None),
-        ("/drive/v3/files/O/copy", "other", ["D"], None),
-    ]
-
-
-@pytest.mark.parametrize(
-    "note_parents",
-    [["P", "OUTSIDE"], ["OUTSIDE", "P"]],
-    ids=["tree-parent-first", "external-parent-first"],
-)
-def test_recursive_copy_keeps_real_dirs_even_after_listing_invalidation(
-    mock_drive, note_parents
-):
-    shadow = _text_file("src", "A")
-    src = folder("src", "Z")
-    sub_shadow = _text_file("sub", "A2", "P")
-    sub = dict(folder("sub", "Z2"), parents=["P"])
-    deep_shadow = _text_file("deep", "A3", "Z2")
-    deep = dict(folder("deep", "Z3"), parents=["Z2"])
-    # Second parent outside the copied tree makes the multi-parent batch
-    # listing incomplete without introducing a second path under root/src.
-    note = _text_file("note", "N", *note_parents)
-    other = _text_file("other", "O", "Q")
-    drive, requests = mock_drive(
-        listing(shadow, src),
-        listing(
-            dict(folder("p", "P"), parents=["Z"]),
-            dict(folder("q", "Q"), parents=["Z"]),
-        ),
-        # Multi-parent item with an external parent invalidates listed.ids.
-        listing(sub_shadow, sub, note, other),
-        listing(deep_shadow, deep),  # children of Z2 after invalidation
-        listing(),  # children of Z3 (empty)
-        listing(),  # isdir("root/dst")
-        listing(),  # makedirs("root/dst")
-        response({"id": "D"}),
-        listing(),  # makedirs("root/dst/p")
-        response({"id": "DP"}),
-        listing(note),  # fresh lookup for "root/src/p/note" after invalidation
-        response({"id": "CNP"}),
-        listing(),  # makedirs("root/dst/p/sub")
-        response({"id": "DPS"}),
-        listing(),  # makedirs("root/dst/p/sub/deep")
-        response({"id": "DPSD"}),
-        listing(),  # makedirs("root/dst/q")
-        response({"id": "DQ"}),
-        listing(
-            other
-        ),  # fresh lookup for "root/src/q/other" after invalidation
-        response({"id": "CQO"}),
-    )
-    filesystem(drive).copy("root/src", "root/dst", recursive=True)
-
-    assert _posted_copy_ops(requests) == [
-        ("/drive/v3/files", "dst", ["root"], FOLDER_MIME_TYPE),
-        ("/drive/v3/files", "p", ["D"], FOLDER_MIME_TYPE),
-        ("/drive/v3/files/N/copy", "note", ["DP"], None),
-        ("/drive/v3/files", "sub", ["DP"], FOLDER_MIME_TYPE),
-        ("/drive/v3/files", "deep", ["DPS"], FOLDER_MIME_TYPE),
-        ("/drive/v3/files", "q", ["D"], FOLDER_MIME_TYPE),
-        ("/drive/v3/files/O/copy", "other", ["DQ"], None),
-    ]
-
-
-def test_recursive_copy_from_list_prefers_folders_over_lower_id_files(
-    mock_drive,
-):
-    shadow = _text_file("src", "A")
-    src = folder("src", "Z")
-    sub_shadow = _text_file("sub", "A2", "Z")
-    sub = dict(folder("sub", "Z2"), parents=["Z"])
-    note = _text_file("note", "N", "Z2")
-    note_new = _text_file("note", "N_NEW", "Z2")
-    drive, requests = mock_drive(
-        listing(shadow, src),
-        listing(sub_shadow, sub),
-        listing(note),
-        listing(),  # isdir("root/dst")
-        listing(),  # makedirs("root/dst/src") -> create "dst"
-        response({"id": "D"}),
-        listing(),  # create "src" under "dst"
-        response({"id": "DSRC"}),
-        listing(),  # makedirs("root/dst/sub") -> create "sub" under "dst"
-        response({"id": "DSUB"}),
-        listing(note_new),  # list copy looks files up fresh
-        response({"id": "CN"}),
-    )
-    filesystem(drive).copy(["root/src"], "root/dst", recursive=True)
-
-    assert _posted_copy_ops(requests) == [
-        ("/drive/v3/files", "dst", ["root"], FOLDER_MIME_TYPE),
-        ("/drive/v3/files", "src", ["D"], FOLDER_MIME_TYPE),
-        ("/drive/v3/files", "sub", ["D"], FOLDER_MIME_TYPE),
-        ("/drive/v3/files/N_NEW/copy", "note", ["D"], None),
-    ]
-
-
-def test_recursive_glob_copy_prefers_folders_over_lower_id_files(mock_drive):
-    shadow = _text_file("src", "A")
-    src = folder("src", "Z")
-    sub_shadow = _text_file("sub", "A2", "Z")
-    sub = dict(folder("sub", "Z2"), parents=["Z"])
-    note = _text_file("note", "N", "Z")
-    note_new = _text_file("note", "N_NEW", "Z")
-    drive, requests = mock_drive(
-        listing(shadow, src),  # glob("root/src*")
-        listing(sub_shadow, sub, note),  # find("root/src")
-        listing(),  # empty Z2
-        listing(),  # isdir("root/dst")
-        listing(),  # makedirs("root/dst")
-        response({"id": "D"}),
-        listing(note_new),  # recursive glob looks files up fresh
-        response({"id": "CN"}),
-        listing(),  # makedirs("root/dst/sub")
-        response({"id": "DS"}),
-    )
-    filesystem(drive).copy("root/src*", "root/dst", recursive=True)
-
-    assert _posted_copy_ops(requests) == [
-        ("/drive/v3/files", "dst", ["root"], FOLDER_MIME_TYPE),
-        ("/drive/v3/files/N_NEW/copy", "note", ["D"], None),
-        ("/drive/v3/files", "sub", ["D"], FOLDER_MIME_TYPE),
-    ]
-
-
-@pytest.mark.parametrize("pattern", ["root/src/**/", "root/src*/**"])
-def test_recursive_directory_glob_copy_matches_shadowed_empty_folder(
-    mock_drive, pattern
-):
-    shadow = _text_file("src", "A")
-    src = folder("src", "Z")
-    drive, requests = mock_drive(
-        listing(shadow, src),  # expand the glob
-        listing(),  # empty Z during glob
-        listing(),  # empty Z during recursive expand_path
-        listing(),  # isdir("root/dst")
-        listing(),  # makedirs("root/dst/src") -> create "dst"
-        response({"id": "D"}),
-        listing(),  # create "src" under "dst"
-        response({"id": "DS"}),
-    )
-    filesystem(drive).copy(pattern, "root/dst", recursive=True)
-
-    assert _posted_copy_ops(requests) == [
-        ("/drive/v3/files", "dst", ["root"], FOLDER_MIME_TYPE),
-        ("/drive/v3/files", "src", ["D"], FOLDER_MIME_TYPE),
-    ]
-
-
-def test_bounded_recursive_glob_copy_filters_shadowed_folders(mock_drive):
-    shadow = _text_file("src", "A")
-    src = folder("src", "Z")
-    sub_shadow = _text_file("sub", "A2", "Z")
-    sub = dict(folder("sub", "Z2"), parents=["Z"])
-    note = _text_file("note", "N", "Z")
-    drive, requests = mock_drive(
-        listing(shadow, src),  # glob("root/src*", maxdepth=2)
-        listing(sub_shadow, sub, note),  # find("root/src", maxdepth=1)
-        listing(note),  # isdir("root/src/note")
-        listing(note),  # fresh lookup in cp_file
-        listing(),  # create missing parent "root/dst"
-        response({"id": "D"}),
-        response({"id": "CN"}),
-    )
-    filesystem(drive).copy(
-        "root/src*", "root/dst/", recursive=True, maxdepth=2
-    )
-
-    assert _posted_copy_ops(requests) == [
-        ("/drive/v3/files", "dst", ["root"], FOLDER_MIME_TYPE),
-        ("/drive/v3/files/N/copy", "note", ["D"], None),
-    ]
 
 
 def test_exists_rechecks_unqueried_renamed_sibling_ancestor_before_write(
