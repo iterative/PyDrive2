@@ -549,15 +549,13 @@ class KnownFiles:
                 (parent, path.rpartition("/")[2]), path, file_id, mime_type
             )
 
-    def add_replacement(
-        self, parent, path, file_id, mime_type, parents, observed
-    ):
+    def add_replacement(self, parent, path, file_id, mime_type, observed):
         """Remember a replacement unless a concurrent mutation overtook it."""
         with self._dirs.lock:
             if observed != self.removal_state:
-                self.require_lookup(dict.fromkeys((*parents, parent)), path)
-                return
-            self.add(parent, path, file_id, mime_type)
+                self.require_lookup([parent], path)
+            else:
+                self.add(parent, path, file_id, mime_type)
 
     def require_lookup(self, parents, path):
         """Check these parents again before writing to this path."""
@@ -689,7 +687,15 @@ class KnownFiles:
             match_current = self._is_current_removal(
                 item.parent, item.name, item.id, match_observed
             )
-            result = self.discard_item(item, observed=observed)
+            result = self.discard(
+                item.parent,
+                item.name,
+                file_id=item.id,
+                observed=observed,
+                aliases_of=item.id
+                if item.ambiguous or item.parent is None or not match_current
+                else None,
+            )
             if match is None:
                 return result
             survivors = [other for other in match.files if other.id != item.id]
@@ -703,17 +709,6 @@ class KnownFiles:
             else:
                 self.require_lookup(match.searched, path)
             return result
-
-    def discard_item(self, item, *, observed=None):
-        return self.discard(
-            item.parent,
-            item.name,
-            file_id=item.id,
-            aliases_of=item.id
-            if item.ambiguous or item.parent is None
-            else None,
-            observed=observed,
-        )
 
     def discard(
         self,
@@ -739,7 +734,10 @@ class KnownFiles:
                     for k, (cached_id, _, _) in self._files.items()
                     if cached_id == aliases_of and k[1] != keep_name
                 ]:
-                    self._forget(key)
+                    # A concurrent move may have given this file a new name.
+                    self.require_lookup(
+                        [key[0]], self._unplaced.get(key, key[1])
+                    )
             self.revision += 1
             self._last_removal = self.revision
             return self.removal_state if current else None

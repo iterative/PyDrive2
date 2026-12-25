@@ -1,5 +1,5 @@
 try:
-    from pydrive2.fs.spec import GDriveFileSystem
+    from pydrive2.fs.spec import GDriveAuthError, GDriveFileSystem
 except ModuleNotFoundError as exc:
     if exc.name != "fsspec":
         raise
@@ -7,4 +7,4 @@ except ModuleNotFoundError as exc:
         "Install filesystem support with pip install 'PyDrive2[fsspec]'."
     ) from exc
 
-__all__ = ["GDriveFileSystem"]
+__all__ = ["GDriveAuthError", "GDriveFileSystem"]
