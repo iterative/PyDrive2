@@ -672,40 +672,28 @@ def _select_item_id(path, ids):
 
 
 class _ListedItems:
-    """Drive IDs and folder reachability gathered during one transfer listing."""
+    """Drive items gathered while listing the sources of one transfer."""
 
-    def __init__(self, *, download):
+    def __init__(self, *, download, recursive, use_file_ids):
         self.download = download
+        self.recursive = recursive
+        self.use_file_ids = use_file_ids
         self.ids: dict[str, _ListedChild] = {}
-        # A folder's Drive ID identifies it even when display paths collide.
-        self._unreachable: set[str] = set()
-        self.complete = True
 
     def record(self, path: str, item: _ListedChild) -> None:
-        if not self.complete:
-            return
-        reachable = (
-            bool(item.name)
-            and "/" not in item.name
-            and item.parent not in self._unreachable
-        )
-        if not reachable:
-            if item.is_folder:
-                self._unreachable.add(item.id)
+        if not self.use_file_ids and not (self.recursive and item.is_folder):
             return
         known = self.ids.get(path)
         if known is None or item.id < known.id:
             self.ids[path] = item
 
     def invalidate(self) -> None:
-        self.complete = False
-        self.ids.clear()
-        self._unreachable.clear()
-
-    def finish(self, paths=None) -> None:
-        self._unreachable.clear()
-        if paths is not None:
-            self.ids = {p: self.ids[p] for p in paths if p in self.ids}
+        self.use_file_ids = False
+        self.ids = {
+            path: item
+            for path, item in self.ids.items()
+            if self.recursive and item.is_folder
+        }
 
     def lookup(self, path: str) -> _ListedChild | None:
         return self.ids.get(path)
@@ -1318,14 +1306,20 @@ class GDriveFileSystem(AbstractFileSystem):
     def _get_kwargs_from_urls(cls, path):
         # A filesystem caches names relative to a single Drive root.
         root, _, _ = cls._strip_protocol(path).partition("/")
-        return {} if root in {"", "root"} else {"path": root}
+        return {} if root == "root" else {"path": root}
 
-    def split_path(self, path):
-        path = self._strip_protocol(path)
+    @classmethod
+    def _strip_protocol(cls, path):
+        path = super()._strip_protocol(path)
+        if isinstance(path, list):
+            return path  # fsspec already applied this method to each item.
         if "//" in path:
             path = re.sub(r"/{2,}", "/", path)
-        root, _, base = path.partition("/")
-        return root or "root", base
+        return f"root{path}" if not path or path.startswith("/") else path
+
+    def split_path(self, path):
+        root, _, base = self._strip_protocol(path).partition("/")
+        return root, base
 
     def _split_mounted_path(self, path):
         root, base = self.split_path(path)
@@ -2061,11 +2055,50 @@ class GDriveFileSystem(AbstractFileSystem):
             method, "__func__", None
         ) is getattr(GDriveFileSystem, name)
 
+    def expand_path(
+        self,
+        path,
+        recursive=False,
+        maxdepth=None,
+        assume_literal=False,
+        **kwargs,
+    ):
+        if maxdepth is not None and maxdepth < 1:
+            raise ValueError("maxdepth must be at least 1")
+        paths = [path] if isinstance(path, (str, os.PathLike)) else list(path)
+        out = set()
+        for item in paths:
+            raw = os.fspath(item)
+            depth = maxdepth
+            if not assume_literal and has_magic(raw):
+                # fsspec would strip the slash that limits a glob to folders.
+                found = self.glob(raw, maxdepth=maxdepth, **kwargs)
+                out.update(found)
+                if maxdepth == 1:
+                    continue
+                if maxdepth is not None:
+                    depth -= 1
+            else:
+                found = [raw]
+            try:
+                out.update(
+                    super().expand_path(
+                        found, recursive, depth, assume_literal=True, **kwargs
+                    )
+                )
+            except FileNotFoundError as exc:
+                # fsspec sets no errno when an operand matched nothing.
+                if exc.errno:
+                    raise
+        if not out:
+            raise FileNotFoundError(paths)
+        return sorted(out)
+
     def glob(self, path, maxdepth=None, **kwargs):
+        path = os.fspath(path)
         if (
             not kwargs.get("detail")
-            and isinstance(path, str)
-            and has_magic(self._strip_protocol(path))
+            and has_magic(path)
             and self._uses_default("find")
         ):
             # fsspec's path-only glob asks find(detail=True) to identify dirs.
@@ -2188,18 +2221,26 @@ class GDriveFileSystem(AbstractFileSystem):
 
         if call:
             call.real_dirs.add(start)
+        if listed is not None and listed.recursive:
+            start_dir = {
+                "id": min(match.folders),
+                "name": start,
+                "mimeType": FOLDER_MIME_TYPE,
+            }
+            listed.record(start, _ListedChild.from_drive(None, start_dir))
         # Only fsspec consumes this mapping. It sorts the paths itself.
         glob_types: dict[str, dict] | None = (
             {} if detail and glob_types_only else None
         )
         file_type = {"type": "file"}
         dir_type = {"type": "directory"}
+        prefer_dirs = bool(call) or (listed is not None and listed.recursive)
         contents = []
         if withdirs:
             name = start + directory_suffix
             entry = _directory_entry(name) if detail else name
             if (
-                not call
+                not prefer_dirs
                 and not directory_suffix
                 and detail
                 and file is not None
@@ -2226,11 +2267,19 @@ class GDriveFileSystem(AbstractFileSystem):
                 start, match.folders, generation, maxdepth, fields
             )
         )
+        # A folder's Drive ID identifies it even when display paths collide.
+        unreachable: set[str] = set()
         for parent, children, complete in walk:
-            if listed is not None and not complete:
+            if listed is not None and listed.use_file_ids and not complete:
                 # The cache distrusts this listing, so lookups decide.
                 listed.invalidate()
-                listed = None
+            if prefer_dirs and not call:
+                folders = {item.name for item in children if item.is_folder}
+                children[:] = [
+                    item
+                    for item in children
+                    if item.is_folder or item.name not in folders
+                ]
             if children:
                 check_empty_root = False
             preferred = (
@@ -2243,7 +2292,14 @@ class GDriveFileSystem(AbstractFileSystem):
                     continue
                 name = posixpath.join(parent, item.name)
                 if listed is not None:
-                    listed.record(name, item)
+                    if (
+                        bool(item.name)
+                        and "/" not in item.name
+                        and item.parent not in unreachable
+                    ):
+                        listed.record(name, item)
+                    elif item.is_folder:
+                        unreachable.add(item.id)
                     if item.is_folder and not withdirs:
                         continue
                 key = item.name
@@ -2280,23 +2336,26 @@ class GDriveFileSystem(AbstractFileSystem):
     ):
         raw = os.fspath(source) if isinstance(source, os.PathLike) else source
         # Only a recursive literal or a non-recursive glob uses one listing.
-        if not isinstance(raw, str) or bool(recursive) == has_magic(raw):
-            return None
-        target = (
-            posixpath.join(*self._split_mounted_path(raw)).rstrip("/")
-            if recursive
-            else raw
+        single_listing = isinstance(raw, str) and bool(recursive) != has_magic(
+            raw
         )
-        listed = _ListedItems(download=download)
+        if not single_listing and (download or not recursive):
+            return None
+        listed = _ListedItems(
+            download=download,
+            recursive=bool(recursive),
+            use_file_ids=single_listing,
+        )
         token = _TRANSFER_LISTING.set((self, listed))
         try:
             paths = self.expand_path(
-                target, recursive=recursive, maxdepth=maxdepth, **kwargs
+                raw, recursive=recursive, maxdepth=maxdepth, **kwargs
             )
         finally:
             _TRANSFER_LISTING.reset(token)
 
-        listed.finish(None if recursive else paths)
+        if not recursive:
+            listed.ids = {p: listed.ids[p] for p in paths if p in listed.ids}
         if isinstance(source, str) and (not recursive or maxdepth is not None):
             use_listed = self._uses_default("isdir") and self._uses_default(
                 "info"
@@ -2304,13 +2363,6 @@ class GDriveFileSystem(AbstractFileSystem):
 
             def isdir(path):
                 known = listed.lookup(path) if use_listed else None
-                call = kwargs.get("_get_call")
-                if (
-                    call
-                    and use_listed
-                    and (path in call.real_dirs or path in call.linked_dirs)
-                ):
-                    return True
                 return self.isdir(path) if known is None else known.is_folder
 
             paths = [p for p in paths if not trailing_sep(p) and not isdir(p)]
@@ -2410,8 +2462,13 @@ class GDriveFileSystem(AbstractFileSystem):
         on_error=None,
         **kwargs,
     ):
-        plan = self._plan_transfer(
-            path1, recursive, maxdepth, download=False, **kwargs
+        both_lists = isinstance(path1, list) and isinstance(path2, list)
+        plan = (
+            None
+            if both_lists
+            else self._plan_transfer(
+                path1, recursive, maxdepth, download=False, **kwargs
+            )
         )
         if plan is None:
             return super().copy(
@@ -2437,7 +2494,8 @@ class GDriveFileSystem(AbstractFileSystem):
         )
         for p1, p2 in zip(paths1, paths2):
             try:
-                with self._using_listed_item(p1, listed.lookup(p1)):
+                item = listed.lookup(self._canonical_path(p1))
+                with self._using_listed_item(p1, item):
                     self.cp_file(p1, p2, **kwargs)
             except FileNotFoundError:
                 if on_error == "raise":
@@ -3259,14 +3317,8 @@ class GDriveFileSystem(AbstractFileSystem):
             ):
                 checked_root = True
         bounded = maxdepth is not None
-        expanded = self.expand_path(
+        items = self.expand_path(
             operands, recursive=recursive and bounded, maxdepth=maxdepth
-        )
-        items = sorted(
-            {
-                posixpath.join(*self._split_mounted_path(item)).rstrip("/")
-                for item in expanded
-            }
         )
         if not checked_root and items and items[0] == self.root:
             self._refuse_drive_root(self.root, fresh=not recursive or bounded)
