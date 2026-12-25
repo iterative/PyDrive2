@@ -65,28 +65,35 @@ an existing cache from an earlier release, see :doc:`upgrading`.
 Request timeout
 ---------------
 
-Drive requests and token refreshes use a socket timeout of 60 seconds. A
-connect, send or read that makes no progress for that long fails, and a
-Drive call using httplib2 then raises ``TimeoutError``. Streaming downloads
-use Requests, which can raise ``requests.exceptions.Timeout`` or another
-``OSError`` subclass when reading the response. A request that keeps making
-progress can take longer. Change the limit with
-``GoogleAuth(http_timeout=120)``, or pass ``http_timeout=None`` to wait
-without a limit. ``GDriveFileSystem`` takes the same option for the
-sign-in it does itself.
+Drive requests and token refreshes time out after 60 seconds without
+progress. A transfer that keeps making progress can take longer. Set
+``GoogleAuth(http_timeout=120)`` to change the limit or pass
+``http_timeout=None`` to wait indefinitely. ``GDriveFileSystem`` accepts
+the same option when it signs in itself.
 
-The timeout does not cover the browser sign-in: ``LocalWebserverAuth()``
-and ``CommandLineAuth()`` exchange the authorization code over a separate
+A stalled Drive API call can raise ``TimeoutError``. Reads through
+``fs.open()`` and ``fs.get_file()`` use Requests and can raise
+``requests.exceptions.Timeout`` or another
+``OSError`` subclass. Network errors during token refresh can also raise
+``google.auth.exceptions.TransportError``.
+
+The timeout does not cover browser sign-in. ``LocalWebserverAuth()`` and
+``CommandLineAuth()`` exchange the authorization code over a separate
 connection.
 
 CA certificates
 ---------------
 
-Every request checks the server's certificate against the first CA bundle
-set in ``HTTPLIB2_CA_CERTS``, ``REQUESTS_CA_BUNDLE`` or ``CURL_CA_BUNDLE``,
-or against each library's default bundle when none is set. A directory of
-certificates applies only to the downloads of ``fs.open()`` and
-``fs.get_file()``, because httplib2 accepts only a file.
+Drive API requests, token refreshes, and streaming downloads check the
+server's certificate against the first CA bundle set in
+``HTTPLIB2_CA_CERTS``, ``REQUESTS_CA_BUNDLE`` or ``CURL_CA_BUNDLE``, or
+against each library's default bundle when none is set. A directory of
+certificates applies only to Requests (``fs.open()``, ``fs.get_file()``, and
+download token refreshes), because httplib2 accepts only a file.
+
+Interactive sign-in uses Requests for the authorization code exchange.
+It checks ``REQUESTS_CA_BUNDLE`` and then ``CURL_CA_BUNDLE``.
+``HTTPLIB2_CA_CERTS`` has no effect on this step.
 
 Settings reference
 ------------------

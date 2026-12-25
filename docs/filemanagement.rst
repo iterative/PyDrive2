@@ -193,7 +193,8 @@ or :meth:`~pydrive2.files.GoogleDriveFile.SetContentString`, then call
 ``SetContentFile()`` opens the local file. If ``Upload()`` fails, you can call
 ``Upload()`` again to retry with the same open file. PyDrive2 closes the file
 when the upload succeeds or when you replace its content. If you abandon the
-upload after an error, call ``file.content.close()`` to release it immediately.
+upload after an error, set ``file.content = None`` to close the file and clear
+the pending content immediately.
 
 Sample code continues from `Download file metadata from file ID`_:
 
@@ -281,14 +282,16 @@ Sample code continues from above:
     # Uploaded content: '{"firstname": "Claudio", "familyname": "Afshar"}'
 
 Google Drive can `add a byte order mark to plain-text exports`_ of Google
-Docs. To read a Google Doc as text, request ``text/plain`` explicitly.
-To save it to disk, :meth:`~pydrive2.files.GoogleDriveFile.GetContentFile`
-defaults to a plain-text export. Both calls below strip the byte order mark.
+Docs. Both :meth:`~pydrive2.files.GoogleDriveFile.GetContentString` and
+:meth:`~pydrive2.files.GoogleDriveFile.GetContentFile` default to a
+``text/plain`` export for Google Docs (pass ``mimetype`` explicitly to export
+in another format, such as ``text/csv`` for a Google Sheet). Both calls below
+strip the byte order mark.
 
 .. code-block:: python
 
     doc = drive.CreateFile({'id': 'YOUR_GOOGLE_DOC_ID'})
-    text = doc.GetContentString(mimetype='text/plain', remove_bom=True)
+    text = doc.GetContentString(remove_bom=True)
     doc.GetContentFile('document.txt', remove_bom=True)
 
 See the :download:`complete Python example <../examples/strip_bom_example.py>`.
@@ -300,7 +303,10 @@ Abusive files
 
 If Drive flags a file as abusive, the owner or a shared-drive organizer
 can explicitly acknowledge the risk when downloading it. Pass
-``acknowledge_abuse=True`` to ``GetContentFile()`` for that download.
+``acknowledge_abuse=True`` to
+:meth:`~pydrive2.files.GoogleDriveFile.GetContentFile` or
+:meth:`~pydrive2.files.GoogleDriveFile.GetContentIOBuffer` for that download
+(or to :class:`~pydrive2.fs.GDriveFileSystem` for filesystem reads).
 See the `files.get parameters`_ for the access requirements.
 
 .. _files.get parameters: https://developers.google.com/workspace/drive/api/reference/rest/v3/files/get
