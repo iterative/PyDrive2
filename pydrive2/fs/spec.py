@@ -3334,11 +3334,11 @@ class GDriveFileSystem(AbstractFileSystem):
         return item_id, is_folder, file
 
     def rm(self, path, recursive=False, maxdepth=None):
-        """Remove files, and with recursive=True whole folders.
+        """Remove files and empty folders.
 
-        Without a depth limit, check the subtree and remove the folder in
-        one request. With a limit, remove files and empty folders through
-        that depth and leave folders that still contain children.
+        Set ``recursive=True`` to remove a folder and its contents. With
+        ``maxdepth``, remove files and empty folders through that depth,
+        counting the starting folder as depth zero.
         """
         operands = (
             [path] if isinstance(path, (str, os.PathLike)) else list(path)
