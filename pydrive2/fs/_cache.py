@@ -268,7 +268,7 @@ class DirectoryCache:
         parent, _, name = path.rpartition("/")
         return self._known_folder_ids(parent), name
 
-    def invalidate(self, path):
+    def invalidate(self, path, *, folders_only=False):
         with self.lock:
             self.generation += 1
             if not path:
@@ -280,7 +280,8 @@ class DirectoryCache:
                 self.file_collisions.clear()
                 return
             parents, name = self._parents_of_path(path)
-            self.known_files.forget_path(path, parents, name)
+            if not folders_only:
+                self.known_files.forget_path(path, parents, name)
             for parent in parents:
                 self._listed_parents.pop(parent, None)
                 self._drop_subtrees(self._remove_name(parent, name))
@@ -692,7 +693,7 @@ class KnownFiles:
                 and known is not None
                 and known.id != file_id
             ):
-                # A different cached ID may belong to a file renamed away.
+                # The cached file may have moved away before we removed its replacement.
                 self._files[key] = known._replace(id=None)
                 current = False
             else:

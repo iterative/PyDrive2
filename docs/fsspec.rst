@@ -45,51 +45,40 @@ folder that the account can access:
 Removing files and folders
 --------------------------
 
-Use ``fs.rmdir("FOLDER_ID/empty")`` to remove an empty folder. A nonempty
-folder raises ``OSError`` with ``errno.ENOTEMPTY``. If the name is
-ambiguous, open a filesystem at the intended folder ID and remove it by
-ID. In trash mode, already trashed children are ignored. Permanent removal
-also checks for trashed children. For ordinary folders, the credentials
-must grant access to list metadata across Drive. A per-file grant
-(``drive.file``) can hide children. For a folder in the app data space,
-the grant must cover app data. If the granted scopes are unknown,
-``rmdir`` raises ``PermissionError``. Signing in again with PyDrive2 saves
-the granted scopes alongside the token. Drive checks emptiness and performs the
-removal in separate requests, so coordinate concurrent writers when using
-this operation.
+Use ``fs.rm_file(path)`` for a single file with a literal ``[``, ``*`` or ``?``
+in its name. For example, ``fs.rm("root/a[1]")`` matches ``root/a1``, while
+``fs.rm_file("root/a[1]")`` removes ``root/a[1]``.
 
-``fs.rm(path)`` and ``fs.rm_file(path)`` remove a folder the same way: only
-when it is empty. ``fs.rm(path, recursive=True)`` removes a folder and
-everything in it with one request, moving it to the trash or deleting it
-for good as ``trash_only`` says. It first lists the folder's contents and
-raises ``PermissionError``, removing nothing, if this account cannot remove
-some of them, such as files that other people own. With
-``trash_only=False`` the listing includes files already in the trash,
-which the removal deletes too. Like ``rmdir``, it needs credentials that
-can list everything in the folder, and it raises ``FileExistsError`` for a
-path where a folder shares its name with any other item. Drive checks and removes in separate
-requests, so coordinate concurrent writers here too. A Drive root cannot
-be removed.
+If another client moves a file after ``rm()`` selects it, ``rm()`` can still
+remove that file at its new location. A replacement at the old path stays
+in place.
 
-``rm()`` treats every path as a glob pattern, including paths returned by
-``find()``. For example, ``fs.rm("root/a[1]")`` matches ``root/a1``. Use
-``fs.rm_file("root/a[1]")`` to remove a single file whose name contains
-a literal ``[``, ``*`` or ``?``. A pattern that ends with ``/``, such as
-``root/dir/*/``, matches only folders.
+Use ``fs.rmdir(path)`` to remove an empty folder. If the folder contains
+files or subfolders, ``fs.rmdir(path)``, ``fs.rm(path)`` and ``fs.rm_file(path)``
+raise ``OSError`` with ``errno.ENOTEMPTY``.
 
-``rm()`` looks up the files on Drive during the call and then removes them
-by ID. If another client moves or renames a file in between, ``rm()`` can
-remove it at its new location, also with ``trash_only=False``. A new file
-at the old path stays in place.
+Use ``fs.rm(path, recursive=True)`` to remove the folder and its contents.
+If you lack permission to remove any item, PyDrive2 raises
+``PermissionError`` before removing anything. Avoid writing to the folder
+during removal.
 
-With ``recursive=True`` and a finite ``maxdepth``, the starting folder is
-at depth zero. PyDrive2 removes files through the requested depth, then
-removes each folder that becomes empty, including the starting folder.
-For example, given ``dir/a.txt``, ``dir/empty/``, and ``dir/sub/b.txt``,
-``fs.rm("root/dir", recursive=True, maxdepth=1)`` removes ``a.txt`` and
-``empty/`` and returns successfully. It leaves ``sub/b.txt`` and both its
-parent folders in place. Permission, listing, and deletion errors still
-raise, and earlier removals may already have taken effect.
+By default, PyDrive2 moves items to the trash and ignores trashed items
+when checking whether a folder is empty. With ``trash_only=False``, removal
+is permanent and includes items already in the trash.
+
+To limit recursive removal, set ``maxdepth``. The starting folder is at
+depth zero. For example,
+``fs.rm("root/dir", recursive=True, maxdepth=1)`` removes ``dir/a.txt``
+and ``dir/empty/``, but leaves ``dir/sub/b.txt`` and both parent folders.
+PyDrive2 removes folders as they become empty, including ``dir`` itself.
+With a depth limit, an error can occur after some items have been removed.
+
+If several items share a name and you get ``FileExistsError``, mount the
+intended folder by ID and pass that ID to ``rmdir()`` or ``rm()``.
+
+To remove a folder, you need permission to list all its contents.
+The ``drive.file`` scope alone is insufficient. Use the ``drive.appdata`` scope
+for app data. If the saved token lacks scope information, sign in again.
 
 One root per filesystem
 -----------------------
@@ -168,6 +157,7 @@ include file size and checksum when available. For example,
 ``fs.glob("root/*.csv", detail=True)`` maps matching paths to their
 metadata, as ``find()`` does. Detailed ``ls()`` returns a list of entries.
 The second positional argument to ``find()`` specifies traversal depth.
+A glob ending in a slash selects only folders in ``get()``, ``copy()`` and ``rm()``.
 
 Directory names returned by ``ls()`` and ``info()`` end in a slash.
 ``find(withdirs=True)`` returns directory paths without a trailing slash,
@@ -215,8 +205,9 @@ This applies to files discovered in the folder. Explicitly requested files,
 quota or sign-in failures, and local write errors still raise.
 
 If two items get the same local name, such as a Doc named ``summary`` and
-a file named ``summary.docx``, ``get()`` keeps the first and skips the
-other with a warning.
+a file or folder named ``summary.docx``, ``get()`` keeps the first and
+skips the other with a warning. One warning covers everything that would
+be saved below a skipped folder.
 
 Forms, Sites, Maps and other Google types have no export. A recursive
 ``get()`` skips them and logs a warning. Reading one by its path raises
@@ -225,7 +216,8 @@ Forms, Sites, Maps and other Google types have no export. A recursive
 A shortcut to a file reads as its target, under the shortcut's name.
 A recursive ``get()`` follows a folder shortcut and saves its contents
 under the shortcut's name. When a real folder and a file or shortcut
-share a Drive name, a recursive download walks the real folder. If both ``archive/`` and a shortcut to it
+share a Drive name, a recursive ``get()`` or ``copy()`` walks the real
+folder and leaves the other item out. If both ``archive/`` and a shortcut to it
 appear in the source, each local directory gets a copy. A shortcut back
 to an ancestor on the current path is skipped with a warning. The same
 depth limit applies across shortcuts. A shortcut to a missing or
@@ -245,10 +237,6 @@ client moves, trashes, or deletes a folder, call
 ``fs.invalidate_cache("root/empty")`` before looking up its old path again.
 The next lookup checks Drive for all folders with that name, including any
 same-name folder that still exists.
-
-``rm()``, ``rm_file()`` and ``rmdir()`` look up every folder in a named path
-on Drive again before they remove anything, with one request for each. They
-need no ``invalidate_cache()`` first.
 
 For a known named folder, ``info()`` and ``isdir()`` can answer from the
 cached ID without contacting Drive.
