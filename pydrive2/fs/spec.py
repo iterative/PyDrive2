@@ -3459,6 +3459,9 @@ class GDriveFileSystem(AbstractFileSystem):
             items = self.expand_path(
                 operands, recursive=recursive and bounded, maxdepth=maxdepth
             )
+        if capture is None:
+            # Custom expansions may include a protocol or put children first.
+            items = sorted({self._canonical_path(item) for item in items})
         if not checked_root and items and items[0] == self.root:
             self._refuse_drive_root(self.root)
         if not recursive:

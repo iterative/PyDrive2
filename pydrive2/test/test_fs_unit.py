@@ -6099,6 +6099,20 @@ def test_rm_of_a_glob_that_matches_the_root_removes_nothing(mock_drive):
 
 
 @pytest.mark.parametrize(
+    "expanded", [["root/note", "root"], ["gdrive://root", "root/note"]]
+)
+def test_rm_refuses_root_in_custom_expansion(
+    mock_drive, monkeypatch, expanded
+):
+    drive, requests = mock_drive()
+    fs = filesystem(drive)
+    monkeypatch.setattr(fs, "expand_path", lambda *args, **kwargs: expanded)
+    with pytest.raises(PermissionError, match="Drive root"):
+        fs.rm("root/**", recursive=True, maxdepth=1)
+    assert requests == []
+
+
+@pytest.mark.parametrize(
     ("metadata", "alias"),
     [
         ({"driveId": "RootID"}, None),
