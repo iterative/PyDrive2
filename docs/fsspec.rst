@@ -132,6 +132,9 @@ item. This applies in both deletion modes.
   target is the source filename inside that folder. The same replacement
   and protection rules apply there.
 
+Pass ``callback`` to ``fs.copy()`` to follow its progress. As in
+``fs.get()``, folders count as items too.
+
 If several files share the target path, the replacement rules apply to
 the one that reads return. The others stay. Copying or moving a file onto
 itself changes nothing.
