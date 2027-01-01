@@ -5816,11 +5816,13 @@ def test_large_write_after_close_does_not_open_a_tempfile(mock_drive, mocker):
     with fs.open("root/file", "wb") as writer:
         writer.write(b"x")
     with pytest.raises(ValueError, match="closed"):
+        writer.flush()
+    with pytest.raises(ValueError, match="closed"):
         writer.write(b"too large")
     backing_file.assert_not_called()
 
 
-@pytest.mark.parametrize("mode", ["wb", "wt", "w"])
+@pytest.mark.parametrize("mode", ["wb", "wt", "tw", "w"])
 @pytest.mark.parametrize("compression", [None, "gzip"])
 def test_writer_discards_on_context_error(recording_fs, mode, compression):
     fs, uploads = recording_fs
@@ -5853,6 +5855,57 @@ def test_abandoned_writer_discards_its_spool(
         caplog.messages.count("Discarded unclosed Drive writer for root/file")
         == 1
     )
+
+
+@pytest.mark.parametrize("operation", ["write", "flush"])
+def test_failed_binary_writer_cannot_upload_on_later_close(
+    recording_fs, monkeypatch, operation
+):
+    fs, uploads = recording_fs
+    writer = fs.open("root/file", "wb")
+    writer.write(b"first")
+    write = writer.buffer.write
+
+    def fail(*args):
+        if args:
+            write(args[0][:1])
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(writer.buffer, operation, fail)
+        with pytest.raises(OSError, match="disk full"):
+            if operation == "write":
+                writer.write(b"second")
+            else:
+                writer.flush()
+    writer.close()
+    assert writer.buffer.closed
+    assert not uploads
+
+
+@pytest.mark.parametrize("mode", ["wb", "wt"])
+def test_failed_writelines_discards_earlier_lines(recording_fs, mode):
+    fs, uploads = recording_fs
+
+    def lines():
+        yield b"first" if mode == "wb" else "first"
+        raise OSError("source failed")
+
+    with (
+        fs.open("root/file", mode) as writer,
+        pytest.raises(OSError, match="source failed"),
+    ):
+        writer.writelines(lines())
+    assert not uploads
+
+
+def test_caught_encoding_error_discards_earlier_text(recording_fs):
+    fs, uploads = recording_fs
+    with fs.open("root/file", "w", encoding="ascii") as writer:
+        writer.write("first")
+        with pytest.raises(UnicodeEncodeError):
+            writer.write("café")
+    assert not uploads
 
 
 def test_discard_after_spilling_to_disk_prevents_upload(recording_fs):
@@ -5902,32 +5955,39 @@ def test_text_writer_keeps_encoding_newlines_and_compression(recording_fs):
     assert gzip.decompress(upload[1]) == b"caf?\r\n"
 
 
-class BrokenGzip(gzip.GzipFile):
-    def close(self):
-        super().close()
-        raise OSError("compressor failed")
-
-
 @pytest.mark.parametrize("mode", ["wb", "wt"])
-@pytest.mark.parametrize("error", ["compressor failed", "interrupted"])
-def test_failed_compressor_close_keeps_the_first_error_without_uploading(
-    recording_fs, monkeypatch, mode, error
+@pytest.mark.parametrize("failure", ["write", "close", "interrupted"])
+def test_failed_compressor_preserves_the_first_error_and_releases_spool(
+    recording_fs, monkeypatch, mode, failure
 ):
+    class BrokenGzip(gzip.GzipFile):
+        def write(self, data):
+            if data and failure == "write":
+                self.close()
+            return super().write(data)
+
+        def close(self):
+            super().close()
+            raise OSError("compressor failed")
+
     fs, uploads = recording_fs
     monkeypatch.setitem(
         compr, "gzip", lambda file, mode: BrokenGzip(mode=mode, fileobj=file)
     )
     writer = fs.open("root/file", mode, compression="gzip")
+    spool = writer.buffer if mode == "wb" else writer.buffer.buffer
 
     def write():
         with writer:
             writer.write(b"partial" if mode == "wb" else "partial")
-            if error == "interrupted":
-                raise OSError(error)
+            if failure == "interrupted":
+                raise OSError("interrupted")
 
+    error = "interrupted" if failure == "interrupted" else "compressor failed"
     with pytest.raises(OSError, match=error):
         write()
     assert writer.closed
+    assert spool.closed
     assert not uploads
 
 
@@ -5965,32 +6025,35 @@ def test_closing_generator_discards_unfinished_write(
     assert caplog.messages == ["Discarded unclosed Drive writer for root/file"]
 
 
-@pytest.mark.parametrize("method", ["put_file", "put"])
-def test_transaction_refuses_local_uploads(recording_fs, tmp_path, method):
-    fs, uploads = recording_fs
-    src = tmp_path / "src"
-    src.write_bytes(b"content")
+def test_transaction_is_refused_before_the_block_runs(mock_drive):
+    drive, requests = mock_drive()
+    fs = filesystem(drive)
     with (
         pytest.raises(NotImplementedError, match="transactions"),
         fs.transaction,
     ):
-        getattr(fs, method)(
-            str(src), "root/" if method == "put" else "root/file"
-        )
-    assert not uploads
+        pytest.fail("entered an unsupported transaction")
+    assert not requests
 
 
-def test_unsupported_transactions_fail_before_writing(recording_fs):
+def test_failed_start_transaction_leaves_writes_enabled(recording_fs):
     fs, uploads = recording_fs
+    with pytest.raises(NotImplementedError, match="transactions"):
+        fs.start_transaction()
+    fs.pipe_file("root/file", b"ok")
+    assert uploads == [("root/file", b"ok")]
+
+
+def test_writes_refuse_autocommit_false(recording_fs, tmp_path):
+    fs, uploads = recording_fs
+    src = tmp_path / "src"
+    src.write_bytes(b"data")
     with pytest.raises(NotImplementedError, match="transactions"):
         fs.open("root/file", "wb", autocommit=False)
     with pytest.raises(NotImplementedError, match="transactions"):
-        fs.put_file("unused", "root/file", autocommit=False)
-    with (
-        pytest.raises(NotImplementedError, match="transactions"),
-        fs.transaction,
-    ):
-        fs.open("root/file", "wb")
+        fs.put_file(src, "root/file", autocommit=False)
+    with pytest.raises(NotImplementedError, match="transactions"):
+        fs.put(str(src), "root/", autocommit=False)
     assert not uploads
 
 

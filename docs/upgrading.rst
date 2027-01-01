@@ -100,6 +100,9 @@ Close every writer. In 1.x, ``json.dump(data, fs.open(path, "w"))`` still
 uploaded when Python freed the unclosed file. Now it uploads nothing and logs
 a warning.
 
+Remove ``with fs.transaction:`` from Drive code, including read-only blocks.
+Starting a transaction now raises ``NotImplementedError`` immediately.
+
 The :doc:`fsspec filesystem <fsspec>` now caches folders returned by
 ``ls()``. For a known named folder, ``exists()``, ``isdir()``, and ``info()``
 can reuse its ID without sending a Drive request.

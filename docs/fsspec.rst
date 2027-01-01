@@ -106,8 +106,10 @@ in the ``with`` block discards the unfinished file.
 The writer buffers up to ``fs.blocksize`` bytes in memory, then moves the
 file to temporary storage. ``flush()`` only flushes the local buffer.
 A successful exit or an explicit ``close()`` uploads the file and reports
-any upload error. Call ``discard()`` to cancel a pending write. An unclosed
-writer uploads nothing and logs a warning when garbage collected.
+any upload error. If ``write()``, ``writelines()`` or ``flush()`` fails, the writer
+discards the file even if you catch the exception. Call ``discard()`` to
+cancel a pending write yourself. An unclosed writer uploads nothing and
+logs a warning when garbage collected.
 
 A wrapper that closes the writer during exception handling can still upload
 partial data. This includes ``fsspec.open()``, an outer ``io.TextIOWrapper``
@@ -118,8 +120,9 @@ explicitly. Closing only the compressed stream can leave the Drive writer
 open and discard the file. This also applies to compression supplied by
 a caching filesystem such as ``blockcache``.
 
-Drive writes in an fsspec transaction or with ``autocommit=False`` raise
-``NotImplementedError``. This includes ``put()`` and ``put_file()``.
+Drive does not support fsspec transactions. Both ``with fs.transaction:``
+and ``fs.start_transaction()`` raise ``NotImplementedError`` before any work
+begins. Writes with ``autocommit=False`` also raise this error.
 
 A write replaces the content of a file at that path that the filesystem
 knows, and keeps the file, with its ID, type and sharing. The filesystem

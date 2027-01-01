@@ -2721,6 +2721,15 @@ class GDriveFileSystem(AbstractFileSystem):
         )
         return None
 
+    @property
+    def transaction(self):
+        """Drive cannot defer or roll back a group of writes."""
+        raise NotImplementedError("Drive does not support transactions")
+
+    def start_transaction(self):
+        # fsspec's implementation would set _intrans before the error.
+        return self.transaction
+
     def _check_autocommit(self, autocommit):
         if self._intrans or not autocommit:
             raise NotImplementedError(
@@ -3187,7 +3196,8 @@ class GDriveFileSystem(AbstractFileSystem):
         compression=None,
         **kwargs,
     ):
-        if mode not in {"w", "wt", "wb"}:
+        """Open a file. An exception leaving a write block discards the file."""
+        if mode not in {"w", "wt", "tw", "wb"}:
             return super().open(
                 path, mode, block_size, cache_options, compression, **kwargs
             )
