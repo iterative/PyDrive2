@@ -133,25 +133,39 @@ class _SpoolWriter(io.BufferedIOBase):
     def __init__(self, buffer, limit):
         self.buffer = buffer
         self._memory_limit: int | None = limit
+        self.failed = False
 
     def writable(self):
         return self.buffer.writable()
 
     def write(self, data):
         self._checkClosed()
-        # Roll before copying data into BytesIO. Once on disk, skip the size check.
-        if self._memory_limit is not None:
-            size = (
-                len(data) if type(data) is bytes else memoryview(data).nbytes
-            )
-            if self.buffer.tell() + size > self._memory_limit:
-                self.buffer.rollover()
-                self._memory_limit = None
-        return self.buffer.write(data)
+        try:
+            # Roll before copying data into BytesIO. Skip the check on disk.
+            if self._memory_limit is not None:
+                size = (
+                    len(data)
+                    if type(data) is bytes
+                    else memoryview(data).nbytes
+                )
+                if self.buffer.tell() + size > self._memory_limit:
+                    self.buffer.rollover()
+                    self._memory_limit = None
+            return self.buffer.write(data)
+        except BaseException:
+            # Even a codec's seek() or tell() can write to the spool.
+            self.failed = True
+            raise
 
     def flush(self):
         if not self.buffer.closed:
             self.buffer.flush()
+
+
+def _discard_after_error(writer):
+    # Even an interrupt during cleanup must preserve the original error.
+    with suppress(BaseException):
+        writer.discard()
 
 
 def _discard_on_write_error(method):
@@ -162,7 +176,7 @@ def _discard_on_write_error(method):
         try:
             return method(self, data)
         except BaseException:
-            self.discard()
+            _discard_after_error(self)
             raise
 
     return guarded
@@ -179,11 +193,12 @@ class GDriveBufferedWriter(io.BufferedIOBase):
         self.buffer = tempfile.SpooledTemporaryFile(  # noqa: SIM115
             max_size=fs.blocksize
         )
-        sink = _SpoolWriter(self.buffer, fs.blocksize)
+        self._sink = _SpoolWriter(self.buffer, fs.blocksize)
         try:
-            self._stream = compr[compression](sink, mode="w")
+            self._stream = compr[compression](self._sink, mode="w")
         except BaseException:
-            self.buffer.close()
+            with suppress(BaseException):
+                self.buffer.close()
             raise
 
     @property
@@ -213,7 +228,7 @@ class GDriveBufferedWriter(io.BufferedIOBase):
         try:
             self._stream.flush()
         except BaseException:
-            self.discard()
+            _discard_after_error(self)
             raise
 
     def _finish(self, *, upload):
@@ -224,7 +239,7 @@ class GDriveBufferedWriter(io.BufferedIOBase):
         self._closed = True
         with self.buffer:
             self._stream.close()
-            if upload:
+            if upload and not self._sink.failed:
                 self.buffer.seek(0)
                 self.fs.upload_fobj(self.buffer, self.path)
 
@@ -232,13 +247,12 @@ class GDriveBufferedWriter(io.BufferedIOBase):
         self._finish(upload=True)
 
     def discard(self):
-        # An error during cleanup must not mask the original exception.
         with suppress(Exception):
             self._finish(upload=False)
 
     def _discard_unclosed(self):
         if not self.closed:
-            self.discard()
+            _discard_after_error(self)
             logger.warning("Discarded unclosed Drive writer for %s", self.path)
 
     def __exit__(self, exc_type, exc_val, exc_tb):
@@ -247,7 +261,7 @@ class GDriveBufferedWriter(io.BufferedIOBase):
         elif exc_type is GeneratorExit:
             self._discard_unclosed()
         else:
-            self.discard()
+            _discard_after_error(self)
 
     def __del__(self):
         if hasattr(self, "_stream"):
@@ -265,7 +279,7 @@ class GDriveTextWriter(io.TextIOWrapper):
         try:
             super().flush()
         except BaseException:
-            self.discard()
+            _discard_after_error(self)
             raise
 
     def discard(self):

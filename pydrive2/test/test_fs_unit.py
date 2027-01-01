@@ -5940,6 +5940,25 @@ def test_compressed_writer_uploads_once_on_close(recording_fs):
     assert gzip.decompress(upload[1]) == b"payload"
 
 
+def test_failed_spool_write_during_gzip_seek_prevents_upload(
+    recording_fs, monkeypatch
+):
+    fs, uploads = recording_fs
+
+    def fail(data):
+        raise OSError("disk full")
+
+    with fs.open("root/file", "wb", compression="gzip") as writer:
+        writer.write(b"prefix")
+        # Seeking forward writes padding and can flush the compressor.
+        with monkeypatch.context() as patch:
+            patch.setattr(writer.buffer, "write", fail)
+            with pytest.raises(OSError, match="disk full"):
+                writer.seek(8 * 1024 * 1024)
+    assert writer.buffer.closed
+    assert not uploads
+
+
 def test_text_writer_keeps_encoding_newlines_and_compression(recording_fs):
     fs, uploads = recording_fs
     with fs.open(
@@ -5956,9 +5975,20 @@ def test_text_writer_keeps_encoding_newlines_and_compression(recording_fs):
 
 
 @pytest.mark.parametrize("mode", ["wb", "wt"])
-@pytest.mark.parametrize("failure", ["write", "close", "interrupted"])
+@pytest.mark.parametrize(
+    ("failure", "close_error"),
+    [
+        ("write", OSError),
+        ("close", OSError),
+        ("close", KeyboardInterrupt),
+        ("discard", KeyboardInterrupt),
+        ("interrupted", OSError),
+        ("interrupted", KeyboardInterrupt),
+        ("interrupted", SystemExit),
+    ],
+)
 def test_failed_compressor_preserves_the_first_error_and_releases_spool(
-    recording_fs, monkeypatch, mode, failure
+    recording_fs, monkeypatch, mode, failure, close_error
 ):
     class BrokenGzip(gzip.GzipFile):
         def write(self, data):
@@ -5968,7 +5998,7 @@ def test_failed_compressor_preserves_the_first_error_and_releases_spool(
 
         def close(self):
             super().close()
-            raise OSError("compressor failed")
+            raise close_error("compressor failed")
 
     fs, uploads = recording_fs
     monkeypatch.setitem(
@@ -5982,9 +6012,12 @@ def test_failed_compressor_preserves_the_first_error_and_releases_spool(
             writer.write(b"partial" if mode == "wb" else "partial")
             if failure == "interrupted":
                 raise OSError("interrupted")
+            if failure == "discard":
+                writer.discard()
 
     error = "interrupted" if failure == "interrupted" else "compressor failed"
-    with pytest.raises(OSError, match=error):
+    expected = OSError if failure == "interrupted" else close_error
+    with pytest.raises(expected, match=error):
         write()
     assert writer.closed
     assert spool.closed
@@ -6044,8 +6077,11 @@ def test_failed_start_transaction_leaves_writes_enabled(recording_fs):
     assert uploads == [("root/file", b"ok")]
 
 
-def test_writes_refuse_autocommit_false(recording_fs, tmp_path):
-    fs, uploads = recording_fs
+def test_writes_refuse_autocommit_false_before_drive_requests(
+    mock_drive, tmp_path
+):
+    drive, requests = mock_drive()
+    fs = filesystem(drive)
     src = tmp_path / "src"
     src.write_bytes(b"data")
     with pytest.raises(NotImplementedError, match="transactions"):
@@ -6053,8 +6089,10 @@ def test_writes_refuse_autocommit_false(recording_fs, tmp_path):
     with pytest.raises(NotImplementedError, match="transactions"):
         fs.put_file(src, "root/file", autocommit=False)
     with pytest.raises(NotImplementedError, match="transactions"):
-        fs.put(str(src), "root/", autocommit=False)
-    assert not uploads
+        fs.put(str(src), "root/file", autocommit=False)
+    with pytest.raises(NotImplementedError, match="transactions"):
+        fs.upload_fobj(io.BytesIO(b"data"), "root/file", autocommit=False)
+    assert not requests
 
 
 def test_makedirs_creates_empty_drive_folders(mock_drive):

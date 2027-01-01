@@ -2629,6 +2629,7 @@ class GDriveFileSystem(AbstractFileSystem):
 
     def upload_fobj(self, stream, rpath, callback=None, **kwargs):
         """Write a file, replacing one this filesystem knows at the path."""
+        self._check_autocommit(kwargs.get("autocommit", True))
         parent, name = self._split_file_path(rpath)
         _, parent_base = self._split_mounted_path(parent)
         parents = (
@@ -2735,6 +2736,12 @@ class GDriveFileSystem(AbstractFileSystem):
             raise NotImplementedError(
                 "Drive writes do not support transactions"
             )
+
+    @wraps(AbstractFileSystem.put)
+    def put(self, *args, **kwargs):
+        # fsspec checks the destination on Drive before calling put_file.
+        self._check_autocommit(kwargs.get("autocommit", True))
+        return super().put(*args, **kwargs)
 
     def put_file(self, lpath, rpath, callback=None, **kwargs):
         self._check_autocommit(kwargs.get("autocommit", True))
@@ -3216,7 +3223,8 @@ class GDriveFileSystem(AbstractFileSystem):
         try:
             return GDriveTextWriter(writer, **options)
         except BaseException:
-            writer.discard()
+            with suppress(BaseException):
+                writer.discard()
             raise
 
     def _open(self, path, mode, block_size=None, **kwargs):
