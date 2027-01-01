@@ -301,7 +301,7 @@ class DirectoryCache:
             if old := self.parents.get(item_id):
                 self._unlink(old.parent, old.name, (item_id,))
             self._drop_subtrees([item_id])
-            self.known_files.forget_unplaced(path)
+            self.known_files.forget_path(path, *self._parents_of_path(path))
             self._recheck_path(path)
 
     def _recheck_name(self, parent, name):
@@ -697,6 +697,10 @@ class KnownFiles:
                 else None,
             )
             if match is None:
+                # A listed ID bypasses found(). A different cached ID may
+                # belong to a file that moved before its replacement was removed.
+                if (item.parent, item.name) in self._files:
+                    self.require_lookup([item.parent], path)
                 return result
             survivors = [other for other in match.files if other.id != item.id]
             if not survivors:

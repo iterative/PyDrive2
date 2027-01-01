@@ -237,6 +237,9 @@ used it can fetch the metadata at the start of the method:
 The ``revoke_uri`` client setting is no longer read. A settings file that
 still has it keeps working.
 
+A glob that ends in a slash, such as ``root/dir/*/``, now selects only
+folders in ``get()``, ``copy()`` and ``rm()``. It used to select files too.
+
 The filesystem's ``find()`` takes ``maxdepth`` as its second argument, as
 other fsspec filesystems do. Pass ``detail`` by keyword:
 ``fs.find(path, detail=True)``. ``fs.find(path, True)`` raises ``TypeError``.
