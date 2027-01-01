@@ -301,7 +301,7 @@ class DirectoryCache:
             if old := self.parents.get(item_id):
                 self._unlink(old.parent, old.name, (item_id,))
             self._drop_subtrees([item_id])
-            self.known_files.forget_unplaced(path)
+            self.known_files.forget_path(path, *self._parents_of_path(path))
             self._recheck_path(path)
 
     def _recheck_name(self, parent, name):
@@ -693,7 +693,8 @@ class KnownFiles:
                 and known is not None
                 and known.id != file_id
             ):
-                # A later lookup learned a different file or requested a recheck.
+                # The cached file may have moved away before we removed its replacement.
+                self._files[key] = known._replace(id=None)
                 current = False
             else:
                 self._forget(key)
