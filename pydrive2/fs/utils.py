@@ -1,6 +1,14 @@
 import io
+import logging
+import tempfile
+from contextlib import suppress
+from functools import wraps
 from operator import index
 from typing import TYPE_CHECKING
+
+from fsspec.compression import compr
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -117,3 +125,175 @@ class IterStream(io.RawIOBase):
                 # Keep only the joined data in a retained traceback.
                 del chunks
         return bytes(self.leftover[:n])
+
+
+class _SpoolWriter(io.BufferedIOBase):
+    """Let a codec close its output without closing the spool we upload."""
+
+    def __init__(self, buffer, limit):
+        self.buffer = buffer
+        self._memory_limit: int | None = limit
+        self.failed = False
+
+    def writable(self):
+        return self.buffer.writable()
+
+    def write(self, data):
+        self._checkClosed()
+        try:
+            # Roll before copying data into BytesIO. Skip the check on disk.
+            if self._memory_limit is not None:
+                size = (
+                    len(data)
+                    if type(data) is bytes
+                    else memoryview(data).nbytes
+                )
+                if self.buffer.tell() + size > self._memory_limit:
+                    self.buffer.rollover()
+                    self._memory_limit = None
+            return self.buffer.write(data)
+        except BaseException:
+            # Even a codec's seek() or tell() can write to the spool.
+            self.failed = True
+            raise
+
+    def flush(self):
+        if not self.buffer.closed:
+            self.buffer.flush()
+
+
+def _discard_after_error(writer):
+    # Even an interrupt during cleanup must preserve the original error.
+    with suppress(BaseException):
+        writer.discard()
+
+
+def _discard_on_write_error(method):
+    """A later close must never upload the prefix of a failed write."""
+
+    @wraps(method)
+    def guarded(self, data):
+        try:
+            return method(self, data)
+        except BaseException:
+            _discard_after_error(self)
+            raise
+
+    return guarded
+
+
+class GDriveBufferedWriter(io.BufferedIOBase):
+    """Stage a seekable body and upload it only on a successful close."""
+
+    def __init__(self, fs, path, compression=None):
+        self.fs = fs
+        self.path = path
+        self._closed = False
+        # The writer owns the spool until either close or discard.
+        self.buffer = tempfile.SpooledTemporaryFile(  # noqa: SIM115
+            max_size=fs.blocksize
+        )
+        self._sink = _SpoolWriter(self.buffer, fs.blocksize)
+        try:
+            self._stream = compr[compression](self._sink, mode="w")
+        except BaseException:
+            with suppress(BaseException):
+                self.buffer.close()
+            raise
+
+    @property
+    def closed(self):
+        return self._closed or self.buffer.closed
+
+    def writable(self):
+        return self._stream.writable()
+
+    def tell(self):
+        return self._stream.tell()
+
+    def seekable(self):
+        return self._stream.seekable()
+
+    def seek(self, offset, whence=io.SEEK_SET):
+        return self._stream.seek(offset, whence)
+
+    @_discard_on_write_error
+    def write(self, data):
+        return self._stream.write(data)
+
+    writelines = _discard_on_write_error(io.BufferedIOBase.writelines)
+
+    def flush(self):
+        self._checkClosed()
+        try:
+            self._stream.flush()
+        except BaseException:
+            _discard_after_error(self)
+            raise
+
+    def _finish(self, *, upload):
+        if self.closed:
+            return
+        # The codec may already be closed after a failed write. We still
+        # own the spool, and close() must never start a second upload.
+        self._closed = True
+        with self.buffer:
+            self._stream.close()
+            if upload and not self._sink.failed:
+                self.buffer.seek(0)
+                self.fs.upload_fobj(self.buffer, self.path)
+
+    def close(self):
+        self._finish(upload=True)
+
+    def discard(self):
+        with suppress(Exception):
+            self._finish(upload=False)
+
+    def _discard_unclosed(self):
+        if not self.closed:
+            _discard_after_error(self)
+            logger.warning("Discarded unclosed Drive writer for %s", self.path)
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is None:
+            self.close()
+        elif exc_type is GeneratorExit:
+            self._discard_unclosed()
+        else:
+            _discard_after_error(self)
+
+    def __del__(self):
+        if hasattr(self, "_stream"):
+            self._discard_unclosed()
+
+
+class GDriveTextWriter(io.TextIOWrapper):
+    """The default text wrapper closes its buffer even on an exception."""
+
+    write = _discard_on_write_error(io.TextIOWrapper.write)
+    writelines = _discard_on_write_error(io.TextIOWrapper.writelines)
+
+    def flush(self):
+        # TextIOWrapper.close() closes the buffer even when flush fails.
+        try:
+            super().flush()
+        except BaseException:
+            _discard_after_error(self)
+            raise
+
+    def discard(self):
+        if isinstance(self.buffer, GDriveBufferedWriter):
+            self.buffer.discard()
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is None:
+            self.close()
+        elif isinstance(self.buffer, GDriveBufferedWriter):
+            self.buffer.__exit__(exc_type, exc_val, exc_tb)
+
+    def __del__(self):
+        # A failed TextIOWrapper constructor can leave buffer inaccessible.
+        with suppress(ValueError):
+            if isinstance(self.buffer, GDriveBufferedWriter):
+                self.buffer._discard_unclosed()
