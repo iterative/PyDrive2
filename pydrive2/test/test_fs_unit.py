@@ -46,6 +46,7 @@ from requests.exceptions import ConnectionError as RequestsConnectionError
 from requests.exceptions import SSLError as RequestsSSLError
 
 from pydrive2.auth import GoogleAuth, RefreshError
+from pydrive2.drive import GoogleDrive
 from pydrive2.files import (
     SHORTCUT_MIME_TYPE,
     ApiRequestError,
@@ -4363,6 +4364,104 @@ UPLOADED = response({"id": "new-1", "name": "large", "parents": ["root"]})
 def upload_stream(monkeypatch):
     upload_in_parts(monkeypatch, PART)
     return io.BytesIO(b"A" * PART + b"tail")
+
+
+@pytest.fixture
+def upload_transport(mocker):
+    """Exercise google-auth, httplib2 and http.client with scripted sockets."""
+    auth = GoogleAuth(settings_file=None)
+    auth.credentials = Credentials("test-token")
+    mocker.patch.object(auth.credentials, "refresh")
+    auth.Authorize()
+    sockets = []
+    requests = []
+    answers = [response({"ids": ["new-1"]}), SESSION, ACK]
+
+    def receive(*args):
+        answer = answers.pop(0)
+        if answer is None:  # Clean disconnect before the status line.
+            return io.BytesIO()
+        headers, content = answer
+        lines = [f"HTTP/1.1 {headers['status']} reply"]
+        lines.extend(f"{k}: {v}" for k, v in headers.items())
+        lines.append(f"Content-Length: {len(content)}")
+        return io.BytesIO(("\r\n".join(lines) + "\r\n\r\n" + content).encode())
+
+    def send(data):
+        if data.startswith(b"PUT "):
+            requests.append(data)
+        elif data == b"tail" and answers[0] is ConnectionResetError:
+            raise answers.pop(0)
+
+    def connect(connection):
+        connection.sock = mocker.Mock()
+        connection.sock.makefile.side_effect = receive
+        connection.sock.sendall.side_effect = send
+        sockets.append(connection.sock)
+
+    mocker.patch("httplib2.HTTPSConnectionWithTimeout.connect", connect)
+    return filesystem(GoogleDrive(auth)), answers, requests, sockets
+
+
+@pytest.mark.parametrize(
+    "interruption",
+    [[None], [error_response(401, "authError"), ACK]],
+    ids=["eof", "refresh"],
+)
+def test_upload_does_not_replay_a_consumed_chunk(
+    upload_transport, upload_stream, mocker, interruption
+):
+    sleep = mocker.patch("time.sleep")
+    fs, answers, requests, _ = upload_transport
+    answers.extend([*interruption, UPLOADED])
+    fs.upload_fobj(upload_stream, "root/large")
+    assert f"bytes */{PART + 4}".encode() in requests[2]
+    assert not answers
+    sleep.assert_called_once()
+
+
+def test_upload_stops_when_drive_keeps_acknowledging_the_same_offset(
+    upload_transport, upload_stream, mocker
+):
+    sleep = mocker.patch("time.sleep")
+    fs, answers, requests, _ = upload_transport
+    answers.extend([ACK] * 8)
+    with pytest.raises(ConnectionError, match="no progress"):
+        fs.upload_fobj(upload_stream, "root/large")
+    assert sleep.call_count == 3
+    assert sum(b"bytes */" in req for req in requests) == 3
+
+
+def test_upload_resets_cost_one_retry_each(
+    upload_transport, upload_stream, mocker
+):
+    sleep = mocker.patch("time.sleep")
+    fs, answers, requests, sockets = upload_transport
+    answers.extend([ConnectionResetError, ACK] * 2 + [UPLOADED])
+    fs.upload_fobj(upload_stream, "root/large")
+    assert sleep.call_count == 2
+    assert len(requests) == 6
+    metadata, first, second, last = sockets
+    first.close.assert_called_once()
+    second.close.assert_called_once()
+    metadata.close.assert_not_called()
+    last.close.assert_not_called()
+
+
+def test_cancelling_a_chunk_leaves_the_next_upload_usable(
+    upload_transport, upload_stream, mocker
+):
+    fs, answers, _, sockets = upload_transport
+    callback = mocker.Mock()
+    callback.relative_update.side_effect = KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):
+        fs.upload_fobj(upload_stream, "root/large", callback=callback)
+    metadata, interrupted = sockets
+    metadata.close.assert_not_called()
+    interrupted.close.assert_called_once()
+    answers[:] = [response({"ids": ["new-2"]}), SESSION, ACK, UPLOADED]
+    fs.upload_fobj(upload_stream, "root/large")
+    assert not answers
 
 
 @pytest.mark.parametrize(

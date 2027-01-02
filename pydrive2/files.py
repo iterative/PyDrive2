@@ -1012,7 +1012,7 @@ class GoogleDriveFile(ApiResource):
                 body["id"] = new_id
             request = files.create(body=body, **params)
         if retry is not None and request.resumable is not None:
-            metadata = retry(self._Execute, request, file_id or new_id)
+            metadata = retry(self, request, file_id or new_id)
         else:
             metadata = self._Execute(request)
         if (
@@ -1222,9 +1222,11 @@ class GoogleDriveFile(ApiResource):
             )
         return file_id
 
-    def _Execute(self, request):
+    def _Execute(self, request, *, http=None):
         try:
-            return self._AddResourceKeyHeaders(request).execute(http=self.http)
+            return self._AddResourceKeyHeaders(request).execute(
+                http=self.http if http is None else http
+            )
         except errors.HttpError as error:
             raise ApiRequestError(error) from error
 
