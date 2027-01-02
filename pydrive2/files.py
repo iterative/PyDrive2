@@ -974,7 +974,7 @@ class GoogleDriveFile(ApiResource):
         self._Upload(param, media_mime_type)
 
     @LoadAuth
-    def _Upload(self, param, media_mime_type, new_id=None):
+    def _Upload(self, param, media_mime_type, new_id=None, *, retry=None):
         # new_id is an ID from files.generateIds, for a create. Drive answers
         # 409 to a second create with it, so the request is safe to repeat.
         params = dict(param or {}, supportsAllDrives=True)
@@ -1011,7 +1011,10 @@ class GoogleDriveFile(ApiResource):
             if new_id is not None:
                 body["id"] = new_id
             request = files.create(body=body, **params)
-        metadata = self._Execute(request)
+        if retry is not None and request.resumable is not None:
+            metadata = retry(self, request, file_id or new_id)
+        else:
+            metadata = self._Execute(request)
         if (
             "addParents" in params or "removeParents" in params
         ) and "parents" not in metadata:
@@ -1219,9 +1222,11 @@ class GoogleDriveFile(ApiResource):
             )
         return file_id
 
-    def _Execute(self, request):
+    def _Execute(self, request, *, http=None):
         try:
-            return self._AddResourceKeyHeaders(request).execute(http=self.http)
+            return self._AddResourceKeyHeaders(request).execute(
+                http=self.http if http is None else http
+            )
         except errors.HttpError as error:
             raise ApiRequestError(error) from error
 
