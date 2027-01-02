@@ -9037,13 +9037,45 @@ def test_recursive_get_into_a_symlinked_subfolder_saves_nothing_outside(
         listing(folder("source", "S")),
         *sub,
         listing(dict(item, parents=["SUB"])),
-        listing(),
+        # A recursive glob looks up the file after visiting its folder.
+        listing(item) if source == "root/s*" else listing(),
     )
     with pytest.raises(ValueError, match="outside the destination"):
         filesystem(drive).get(
             source, str(dest), recursive=True, maxdepth=maxdepth
         )
     assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("recursive", [False, True])
+def test_get_leaves_an_unused_symlinked_subfolder_alone(
+    mock_drive, tmp_path, recursive
+):
+    outside, dest = tmp_path / "outside", tmp_path / "dest"
+    _link_folder(dest / "sub", outside)
+    drive, _ = mock_drive(
+        listing(folder("source", "S")),
+        listing(TEXT_FILE, folder("sub", "SUB")),
+        listing() if recursive else listing(TEXT_FILE),
+        DOWNLOAD,
+    )
+    source = "root/source/" if recursive else ["root/source/*"]
+    filesystem(drive).get(source, dest, recursive=recursive)
+    assert (dest / "a.txt").read_bytes() == DOWNLOAD[1]
+    assert (dest / "sub").is_symlink()
+    assert list(outside.iterdir()) == []
+
+
+def test_get_does_not_create_a_missing_symlink_target_outside(
+    mock_drive, tmp_path
+):
+    outside, dest = tmp_path / "outside", tmp_path / "dest"
+    _link_folder(dest / "sub", outside)
+    outside.rmdir()
+    drive, _ = mock_drive(listing(folder("source", "S")), *SUB, listing())
+    with pytest.raises(ValueError, match="outside the destination"):
+        filesystem(drive).get("root/source/", dest, recursive=True)
+    assert not outside.exists()
 
 
 def test_recursive_get_follows_a_symlinked_subfolder_inside_the_destination(
@@ -9150,8 +9182,7 @@ def test_get_uses_remote_only_names_below_a_shortcut(mock_drive, tmp_path):
 def test_glob_get_checks_the_parent_before_exporting(mock_drive, tmp_path):
     inner, dest = tmp_path / "outside", tmp_path / "dest"
     _link_folder(dest / "sub", inner)
-    # Non-recursive glob skips makedirs for sub, so _download_path must reject
-    # the symlinked parent after appending .docx to a Google Doc.
+    # This glob visits the files without visiting their parent directories.
     glob_drive, glob_requests = mock_drive(
         listing(folder("source", "S")),
         listing(folder("other", "O"), folder("sub", "SUB")),
@@ -9199,72 +9230,37 @@ def test_get_records_saved_file_using_resolved_destination_path(
 
 
 @pytest.mark.parametrize("source", ["root/tree", "root/tree/"])
-def test_bounded_recursive_get_single_file_anchors_to_source_dir_for_absent_dest(
-    mock_drive, tmp_path, source
+@pytest.mark.parametrize("depth", [1, 2])
+@pytest.mark.parametrize("target", ["missing", "directory", "file"])
+def test_bounded_get_keeps_a_single_file_under_the_destination(
+    mock_drive, tmp_path, source, depth, target
 ):
-    one = dict(NOTE, id="ONE", name="one.txt", parents=["T"])
-    drive, _ = mock_drive(
-        listing(folder("tree", "T")),
-        listing(one),
-        DOWNLOAD,
-    )
     dest = tmp_path / "dest"
-    filesystem(drive).get(source, str(dest), recursive=True, maxdepth=1)
-    assert dest.is_dir()
-    assert (dest / "one.txt").read_bytes() == DOWNLOAD[1]
-
-
-@pytest.mark.parametrize("source", ["root/tree", "root/tree/"])
-@pytest.mark.parametrize("nested", [False, True])
-def test_bounded_recursive_get_single_file_refuses_existing_regular_file(
-    mock_drive, tmp_path, source, nested
-):
     replies = [listing(folder("tree", "T"))]
-    if nested:
+    if depth == 2:
         replies.append(listing(dict(folder("sub", "SUB"), parents=["T"])))
-    replies.append(
-        listing(
-            dict(
-                NOTE,
-                id="ONE",
-                name="one.txt",
-                parents=["SUB" if nested else "T"],
-            )
-        )
-    )
-    drive, requests = mock_drive(*replies)
-    dest = tmp_path / "dest"
-    dest.write_bytes(b"existing")
-    with pytest.raises((NotADirectoryError, FileExistsError)):
-        filesystem(drive).get(
-            source, str(dest), recursive=True, maxdepth=2 if nested else 1
-        )
-    assert dest.is_file()
-    assert dest.read_bytes() == b"existing"
-    assert len(requests) == len(replies)
+    parent = "SUB" if depth == 2 else "T"
+    replies.append(listing(dict(TEXT_FILE, parents=[parent])))
 
+    if target == "file":
+        dest.write_bytes(b"existing")
+        drive, requests = mock_drive(*replies)
+        with pytest.raises((NotADirectoryError, FileExistsError)):
+            filesystem(drive).get(source, dest, recursive=True, maxdepth=depth)
+        assert dest.read_bytes() == b"existing"
+        assert len(requests) == len(replies)
+        return
 
-@pytest.mark.parametrize(
-    ("source", "expected_parts"),
-    [
-        ("root/tree", ("tree", "sub", "one.txt")),
-        ("root/tree/", ("sub", "one.txt")),
-    ],
-)
-def test_bounded_recursive_get_single_nested_file_preserves_relative_path(
-    mock_drive, tmp_path, source, expected_parts
-):
-    one = dict(NOTE, id="ONE", name="one.txt", parents=["SUB"])
-    drive, _ = mock_drive(
-        listing(folder("tree", "T")),
-        listing(dict(folder("sub", "SUB"), parents=["T"])),
-        listing(one),
-        DOWNLOAD,
-    )
-    dest = tmp_path / "dest"
-    dest.mkdir()
-    filesystem(drive).get(source, str(dest), recursive=True, maxdepth=2)
-    assert dest.joinpath(*expected_parts).read_bytes() == DOWNLOAD[1]
+    expected = dest
+    if target == "directory":
+        dest.mkdir()
+        if not source.endswith("/"):
+            expected /= "tree"
+    if depth == 2:
+        expected /= "sub"
+    drive, _ = mock_drive(*replies, DOWNLOAD)
+    filesystem(drive).get(source, dest, recursive=True, maxdepth=depth)
+    assert (expected / "a.txt").read_bytes() == DOWNLOAD[1]
 
 
 def test_get_glob_honors_subclass_directory_types(mock_drive, tmp_path):

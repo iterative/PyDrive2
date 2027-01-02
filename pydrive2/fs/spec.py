@@ -240,10 +240,6 @@ class _GetCall:
     targets: dict[str, "GDriveFileSystem | None"] = field(default_factory=dict)
     real_dirs: set[str] = field(default_factory=set)
 
-    def check_destination(self, resolved: str) -> None:
-        if self.destination_root is not None:
-            check_contained(self.destination_root, [resolved])
-
     def _folder_target(self, fs, path, target, ancestors, *, explicit):
         if target in ancestors:
             logger.warning(
@@ -493,6 +489,9 @@ class _GetCall:
                 yield parent, rows, complete
 
     def is_blocked(self, rpath, directory):
+        # Check the resolved directory before creating it or writing into it.
+        if self.destination_root is not None:
+            check_contained(self.destination_root, [directory])
         path = _blocking_file(directory, self.saved)
         if path is None:
             return False
@@ -3130,11 +3129,10 @@ class GDriveFileSystem(AbstractFileSystem):
     @staticmethod
     def _make_local_dir(rpath, lpath, call):
         directory = os.path.realpath(lpath)
-        if call:
-            call.check_destination(directory)
-            if call.is_blocked(rpath, directory):
+        if not os.path.isdir(directory):
+            if call and call.is_blocked(rpath, directory):
                 return
-        os.makedirs(directory, exist_ok=True)
+            os.makedirs(directory, exist_ok=True)
         if call:
             call.record(directory)
 
@@ -3169,8 +3167,6 @@ class GDriveFileSystem(AbstractFileSystem):
             ):
                 lpath += download.extension
         destination = _download_path(lpath)
-        if call:
-            call.check_destination(destination)
         parent = os.path.dirname(destination)
         if call is None:
             _blocking_file(parent)
