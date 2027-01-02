@@ -280,8 +280,11 @@ Failed requests
 ---------------
 
 The filesystem repeats a request that Drive answers with a server error or
-a rate limit. Every request is also repeated, up to three times, after a
-timeout or a lost connection. A download, or a read from a file opened with
+a rate limit. If Drive asks for a wait of more than two minutes in
+``Retry-After``, the filesystem raises the error immediately. Otherwise,
+it waits at least as long as Drive requests and staggers retries by up to
+one second. It retries up to three times after a timeout or a lost
+connection. A download, or a read from a file opened with
 ``open()``, resumes at the first byte it has not returned yet. If the file
 now has another size, or Drive starts a Google Workspace export over, the
 read raises ``OSError`` with ``errno.EIO``. Catch ``OSError`` for transport

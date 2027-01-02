@@ -4217,13 +4217,19 @@ def test_find_asks_once_for_a_name_shared_by_items_without_parents(
     ("header", "wait"),
     [
         ("5", 5),
+        (" 5\t", 5),
         ("120", 120),
         ("12.5", 12.5),
         ("Tue, 14 Nov 2023 22:15:20 GMT", 120),
+        ("Tuesday, 14-Nov-23 22:15:20 GMT", 120),
         ("Tue Nov 14 22:15:20 2023", 120),
+        ("Fri, 31 Feb 2024 22:15:20 GMT", 0.5),
         ("Wed, 21 Oct 2015 07:28:00 GMT", 0.5),
         ("0", 0.5),
         ("-1", 0.5),
+        ("\x1c120", 0.5),
+        (b"invalid", 0.5),
+        ("2_00", 0.5),
         ("invalid", 0.5),
         ("inf", 0.5),
         ("nan", 0.5),
@@ -4239,6 +4245,48 @@ def test_retry_waits_for_the_longer_of_retry_after_and_backoff(
     drive, _ = mock_drive((headers, body), listing(NOTE))
     assert filesystem(drive).info("root/note")["size"] == 4
     sleep.assert_called_once_with(wait)
+
+
+@pytest.mark.parametrize(
+    ("date", "wait"),
+    [("Tue, 14 Nov 2023 22:14:50 GMT", 30), ("invalid", 120)],
+)
+def test_retry_after_uses_drive_clock_when_available(
+    mock_drive, mocker, date, wait
+):
+    mocker.patch("time.time", return_value=1_700_000_000)
+    sleep = mocker.patch("time.sleep")
+    headers, body = error_response(503, "backendError")
+    headers["Date"] = date
+    headers["Retry-After"] = "Tue, 14 Nov 2023 22:15:20 GMT"
+    drive, _ = mock_drive((headers, body), listing(NOTE))
+    assert filesystem(drive).info("root/note")["size"] == 4
+    sleep.assert_called_once_with(wait)
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "120.1",
+        "1e10",
+        "9" * 400,
+        "Tue, 14 Nov 2023 22:15:21 GMT",
+        "Fri, 31 Dec 9999 23:59:59 GMT",
+    ],
+)
+def test_excessive_retry_after_propagates_drive_error(
+    mock_drive, mocker, header
+):
+    mocker.patch("time.time", return_value=1_700_000_000)
+    sleep = mocker.patch("time.sleep")
+    headers, body = error_response(429, "rateLimitExceeded")
+    headers["Retry-After"] = header
+    drive, requests = mock_drive((headers, body), listing(NOTE))
+    with pytest.raises(ApiRequestError) as raised:
+        filesystem(drive).info("root/note")
+    assert raised.value.args[0].resp["retry-after"] == header
+    assert len(requests) == 1
+    sleep.assert_not_called()
 
 
 def test_jitter_is_redrawn_and_retry_after_cannot_shorten_backoff(
