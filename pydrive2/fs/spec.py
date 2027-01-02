@@ -207,6 +207,20 @@ class _LinkedDirectory:
     parents: dict[str, str | None] = field(default_factory=dict)
 
 
+def _validate_drive_name(
+    name: str, parent: str, *, allow_path: bool = False
+) -> None:
+    for segment in name.split("/") if allow_path else (name,):
+        if (
+            segment in ("", ".", "..")
+            or "\x00" in segment
+            or os.path.basename(segment) != segment
+        ):
+            raise ValueError(
+                f"Cannot represent Drive name {name!r} under {parent}"
+            )
+
+
 @dataclass(slots=True, repr=False)
 class _GetCall:
     """One get() call, which names local files after remote ones."""
@@ -214,6 +228,8 @@ class _GetCall:
     recursive: bool
     explicit_sources: set[str]
     refused_exports: list[str] | None
+    destination_root: str | None = None
+    whole_tree: bool = False
     saved: set[str | tuple[int, int]] = field(default_factory=set)
     blockers: set[str] = field(default_factory=set)
     # Aliases belong to this download. Never publish them in the directory
@@ -427,6 +443,18 @@ class _GetCall:
                     if item.is_folder
                 )
                 children = self._select_children(parent, children)
+                # Only an unfiltered tree maps every child into the destination.
+                # Reject unsafe folders before listing their descendants.
+                if self.whole_tree:
+                    for item in children:
+                        if item.name and (
+                            item.is_folder
+                            or item.folder_target
+                            or "/" in item.name
+                        ):
+                            _validate_drive_name(
+                                item.name, parent, allow_path=True
+                            )
                 if not linked and not any(
                     item.folder_target for item in children
                 ):
@@ -437,10 +465,8 @@ class _GetCall:
                     if not linked and not item.folder_target:
                         rows.append(item)
                         continue
-                    if (
-                        item.name in ("", ".", "..")
-                        or os.path.basename(item.name) != item.name
-                    ):
+                    # A shortcut alias must identify a single remote child.
+                    if not item.name or "/" in item.name:
                         raise ValueError(
                             f"Cannot represent Drive name {item.name!r} under {parent}"
                         )
@@ -472,6 +498,9 @@ class _GetCall:
                 yield parent, rows, complete
 
     def is_blocked(self, rpath, directory):
+        # Check the resolved directory before creating it or writing into it.
+        if self.destination_root is not None:
+            check_contained(self.destination_root, [directory])
         path = _blocking_file(directory, self.saved)
         if path is None:
             return False
@@ -492,31 +521,6 @@ class _GetCall:
             if os.path.normcase(entry) in self.saved:
                 break
             self.saved.update(_local_keys(entry))
-
-
-class _RecursiveDownload(AbstractFileSystem):
-    """Give fsspec's get() this transfer's view of folder shortcuts."""
-
-    cachable = False
-
-    def __init__(self, fs, call):
-        super().__init__()
-        self.fs = fs
-        self.call = call
-
-    def expand_path(self, path, recursive=False, maxdepth=None, **kwargs):
-        return self.fs.expand_path(path, recursive, maxdepth, **kwargs)
-
-    def isdir(self, path):
-        path = self.fs._canonical_path(path)
-        if path in self.call.real_dirs or path in self.call.linked_dirs:
-            return True
-        if path in self.call.linked_files:
-            return False
-        return self.fs.isdir(path)
-
-    def get_file(self, rpath, lpath, **kwargs):
-        return self.fs.get_file(rpath, lpath, **kwargs)
 
 
 class _SkippedDownload(Exception):
@@ -2160,6 +2164,18 @@ class GDriveFileSystem(AbstractFileSystem):
                     raise
         if not out:
             raise FileNotFoundError(paths)
+        call = kwargs.get("_get_call")
+        if call:
+            for src in out:
+                # Expanded paths include the mount. A leading slash in a
+                # Drive name would drop its parent and redirect the lookup.
+                if src.startswith("/"):
+                    raise ValueError(f"Cannot represent Drive name {src!r}")
+                if call.destination_root is not None:
+                    # fsspec flattens lists and individual files.
+                    self._split_mounted_path(src)
+                    parent, name = posixpath.split(src)
+                    _validate_drive_name(name, parent)
         return sorted(out)
 
     def glob(self, path, maxdepth=None, **kwargs):
@@ -2411,8 +2427,6 @@ class GDriveFileSystem(AbstractFileSystem):
         self, source, recursive, maxdepth, *, download, **kwargs
     ):
         single_listing = self._single_listing(source, recursive)
-        if download and not single_listing:
-            return None
         listed = _ListedItems(
             download=download,
             recursive=bool(recursive),
@@ -2431,6 +2445,15 @@ class GDriveFileSystem(AbstractFileSystem):
             )
 
             def isdir(path):
+                if download and not single_listing:
+                    # Recursive globs can include folders reached through shortcuts.
+                    call = kwargs["_get_call"]
+                    path = self._canonical_path(path)
+                    if path in call.real_dirs or path in call.linked_dirs:
+                        return True
+                    if path in call.linked_files:
+                        return False
+                    return self.isdir(path)
                 known = listed.lookup(path) if use_listed else None
                 return self.isdir(path) if known is None else known.is_folder
 
@@ -2487,16 +2510,17 @@ class GDriveFileSystem(AbstractFileSystem):
         **kwargs,
     ):
         rpath = stringify_path(rpath)
-        plan = self._plan_transfer(
-            rpath, recursive, maxdepth, download=True, _get_call=call, **kwargs
+        if isinstance(lpath, (str, os.PathLike)):
+            lpath = make_path_posix(os.fspath(lpath))
+        dest_is_dir = isinstance(lpath, str) and (
+            trailing_sep(lpath) or LocalFileSystem().isdir(lpath)
         )
-        if plan is None:
-            fallback = (
-                _RecursiveDownload(self, call).get
-                if recursive
-                else super().get
-            )
-            return fallback(
+        if not isinstance(rpath, str) or not (recursive or has_magic(rpath)):
+            if isinstance(lpath, str) and (
+                dest_is_dir or not isinstance(rpath, str)
+            ):
+                call.destination_root = os.path.realpath(lpath)
+            return super().get(
                 rpath,
                 lpath,
                 recursive=recursive,
@@ -2505,19 +2529,35 @@ class GDriveFileSystem(AbstractFileSystem):
                 _get_call=call,
                 **kwargs,
             )
-        rpaths, listed = plan
+        # Select paths before validating names when a glob or depth limit
+        # can omit a folder, or when the caller supplies local filenames.
+        call.whole_tree = (
+            recursive
+            and maxdepth is None
+            and not has_magic(rpath)
+            and isinstance(lpath, str)
+        )
+        rpaths, listed = self._plan_transfer(
+            rpath, recursive, maxdepth, download=True, _get_call=call, **kwargs
+        )
         if not rpaths:
             return None
-        if isinstance(lpath, (str, os.PathLike)):
-            lpath = make_path_posix(os.fspath(lpath))
-        dest_is_dir = isinstance(lpath, str) and (
-            trailing_sep(lpath) or LocalFileSystem().isdir(lpath)
-        )
         lpaths = self._transfer_destinations(
             rpath, rpaths, lpath, dest_is_dir=dest_is_dir
         )
         if isinstance(lpath, str):
+            # Validate just the components copied from Drive. The local
+            # root and the remote folders above the source are user input.
+            root = lpath.rstrip("/")
+            for src, dst in zip(rpaths, lpaths):
+                self._split_mounted_path(src)
+                # A nameless Drive folder adds only a trailing slash.
+                relative = dst.removeprefix(root + "/").rstrip("/")
+                if dst != root and relative:
+                    _validate_drive_name(relative, root, allow_path=True)
             check_contained(lpath, lpaths)
+            if dest_is_dir or lpaths != [root]:
+                call.destination_root = os.path.realpath(lpath)
         callback.set_size(len(lpaths))
         for dst, src in callback.wrap(zip(lpaths, rpaths)):
             with (
@@ -3052,9 +3092,16 @@ class GDriveFileSystem(AbstractFileSystem):
         else:
             rpath = list(rpath)
             sources = rpath
+        expand = not (isinstance(rpath, list) and isinstance(lpath, list))
         call = _GetCall(
             recursive,
-            {self._canonical_path(p) for p in sources} if recursive else set(),
+            {
+                self._canonical_path(p)
+                for p in sources
+                if not (expand and has_magic(self.split_path(os.fspath(p))[0]))
+            }
+            if recursive
+            else set(),
             [] if on_error == "raise" else None,
         )
         self._get_with_call(
@@ -3079,9 +3126,10 @@ class GDriveFileSystem(AbstractFileSystem):
     @staticmethod
     def _make_local_dir(rpath, lpath, call):
         directory = os.path.realpath(lpath)
-        if call and call.is_blocked(rpath, directory):
-            return
-        os.makedirs(directory, exist_ok=True)
+        if not os.path.isdir(directory):
+            if call and call.is_blocked(rpath, directory):
+                return
+            os.makedirs(directory, exist_ok=True)
         if call:
             call.record(directory)
 

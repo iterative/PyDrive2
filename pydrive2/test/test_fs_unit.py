@@ -8933,6 +8933,421 @@ def test_invalid_download_destination_requests_no_content(
     assert not (tmp_path / "missing").exists()
 
 
+UNSAFE_LOCAL_NAMES = [".", ".."]
+if os.name == "nt":
+    UNSAFE_LOCAL_NAMES.extend([r"..\evil", "C:evil"])
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        *UNSAFE_LOCAL_NAMES,
+        "bad\x00name",
+        "/evil",
+        "../evil",
+        "sub/..",
+    ],
+)
+@pytest.mark.parametrize("is_folder", [False, True])
+def test_recursive_get_rejects_unsafe_names_in_normal_folders(
+    mock_drive, tmp_path, bad_name, is_folder
+):
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    sibling = dest / "sibling.txt"
+    sibling.write_bytes(b"original")
+    bad = (
+        folder(bad_name, "BAD")
+        if is_folder
+        else dict(NOTE, id="BAD", name=bad_name)
+    )
+    drive, requests = mock_drive(
+        listing(folder("source", "S")),
+        listing(folder("sub", "SUB")),
+        listing(bad),
+    )
+    with pytest.raises(ValueError, match="Cannot represent Drive name"):
+        filesystem(drive).get("root/source/", str(dest), recursive=True)
+    assert sibling.read_bytes() == b"original"
+    assert not (tmp_path / "evil").exists()
+    assert len(requests) == 3
+
+
+@pytest.mark.parametrize("recursive", [False, True])
+def test_get_expands_patterns_without_a_literal_root(
+    mock_drive, tmp_path, recursive
+):
+    drive, _ = mock_drive(
+        listing(dict(TEXT_FILE, parents=["root"])),
+        *([listing(TEXT_FILE), listing(TEXT_FILE)] if recursive else []),
+        DOWNLOAD,
+    )
+    filesystem(drive).get("**/*.txt", str(tmp_path), recursive=recursive)
+    assert (tmp_path / "a.txt").read_bytes() == DOWNLOAD[1]
+
+
+def test_bounded_get_ignores_a_folder_excluded_by_maxdepth(
+    mock_drive, tmp_path
+):
+    drive, requests = mock_drive(
+        listing(folder("source", "S")),
+        listing(folder("..", "SUB"), TEXT_FILE),
+        DOWNLOAD,
+    )
+    filesystem(drive).get("root/source/", tmp_path, recursive=True, maxdepth=1)
+    assert (tmp_path / "a.txt").read_bytes() == DOWNLOAD[1]
+    assert len(requests) == 3
+
+
+def test_bounded_get_rejects_a_name_that_discards_its_parent(
+    mock_drive, tmp_path
+):
+    drive, requests = mock_drive(
+        listing(folder("source", "S")),
+        listing(dict(TEXT_FILE, name="/other.txt")),
+    )
+    with pytest.raises(ValueError, match="Cannot represent Drive name"):
+        filesystem(drive).get(
+            "root/source/", tmp_path, recursive=True, maxdepth=1
+        )
+    # Never look up an unrelated file at the Drive root.
+    assert len(requests) == 2
+    assert not list(tmp_path.iterdir())
+
+
+def test_bounded_get_uses_an_explicit_local_filename(mock_drive, tmp_path):
+    drive, _ = mock_drive(
+        listing(folder("source", "S")),
+        listing(folder("..", "SUB")),
+        listing(TEXT_FILE),
+        DOWNLOAD,
+    )
+    dest = tmp_path / "renamed.txt"
+    filesystem(drive).get("root/source/", [dest], recursive=True, maxdepth=2)
+    assert dest.read_bytes() == DOWNLOAD[1]
+
+
+def test_recursive_get_flattens_a_glob_with_a_remote_only_folder(
+    mock_drive, tmp_path
+):
+    drive, _ = mock_drive(
+        listing(folder("source", "S")),
+        listing(folder("..", "SUB")),
+        listing(TEXT_FILE),
+        listing(TEXT_FILE),
+        listing(TEXT_FILE),
+        DOWNLOAD,
+    )
+    filesystem(drive).get(["root/source/*/*.txt"], tmp_path, recursive=True)
+    assert (tmp_path / "a.txt").read_bytes() == DOWNLOAD[1]
+
+
+@pytest.mark.parametrize(
+    ("source", "depth"), [("root/source/", 2), ("root/source/**/*.txt", None)]
+)
+def test_get_rejects_a_selected_parent_component_before_writing(
+    mock_drive, tmp_path, source, depth
+):
+    nested = dict(TEXT_FILE, id="B", name="b.txt", parents=["SUB"])
+    drive, _ = mock_drive(
+        listing(folder("source", "S")),
+        listing(folder("..", "SUB"), TEXT_FILE),
+        listing(nested),
+        # Recursive globs resolve the matched files individually.
+        listing(nested),
+        listing(TEXT_FILE),
+    )
+    with pytest.raises(ValueError, match="Cannot represent Drive name"):
+        filesystem(drive).get(
+            source, tmp_path / "out", recursive=True, maxdepth=depth
+        )
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    "ignored",
+    [
+        folder("..", "SUB"),
+        dict(GOOGLE_DOC, name=".."),
+        dict(GOOGLE_DOC, name="3:00 PM"),
+    ],
+)
+def test_recursive_glob_get_ignores_unsafe_names_it_does_not_match(
+    mock_drive, tmp_path, ignored
+):
+    drive, _ = mock_drive(
+        listing(folder("source", "S")),
+        listing(TEXT_FILE, ignored),
+        listing(TEXT_FILE),
+        listing(TEXT_FILE),
+        DOWNLOAD,
+    )
+    filesystem(drive).get("root/source/*.txt", str(tmp_path), recursive=True)
+    assert (tmp_path / "a.txt").read_bytes() == DOWNLOAD[1]
+
+
+def _link_folder(link, target):
+    target.mkdir()
+    link.parent.mkdir(exist_ok=True)
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError as error:
+        pytest.skip(f"directory symlinks unavailable: {error}")
+
+
+SUB = [listing(folder("sub", "SUB"))]
+LINKED_SUB = [
+    listing(folder_link("sub", "SUB")),
+    response({"mimeType": FOLDER_MIME_TYPE}),
+]
+
+
+@pytest.mark.parametrize(
+    ("source", "maxdepth", "sub", "item"),
+    [
+        ("root/source/", None, SUB, NOTE),
+        ("root/s*", None, SUB, NOTE),
+        ("root/source/", None, SUB, folder("new", "N")),
+        ("root/source/", None, LINKED_SUB, folder("new", "N")),
+        # A depth limit drops the folders, so only the file is checked.
+        ("root/source/", 2, SUB, GOOGLE_DOC),
+    ],
+)
+def test_recursive_get_into_a_symlinked_subfolder_saves_nothing_outside(
+    mock_drive, tmp_path, source, maxdepth, sub, item
+):
+    outside, dest = tmp_path / "outside", tmp_path / "dest"
+    _link_folder(dest / "sub", outside)
+    drive, _ = mock_drive(
+        listing(folder("source", "S")),
+        *sub,
+        listing(dict(item, parents=["SUB"])),
+        # A recursive glob looks up the file after visiting its folder.
+        listing(item) if source == "root/s*" else listing(),
+    )
+    with pytest.raises(ValueError, match="outside the destination"):
+        filesystem(drive).get(
+            source, str(dest), recursive=True, maxdepth=maxdepth
+        )
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("recursive", [False, True])
+def test_get_leaves_an_unused_symlinked_subfolder_alone(
+    mock_drive, tmp_path, recursive
+):
+    outside, dest = tmp_path / "outside", tmp_path / "dest"
+    _link_folder(dest / "sub", outside)
+    drive, _ = mock_drive(
+        listing(folder("source", "S")),
+        listing(TEXT_FILE, folder("sub", "SUB")),
+        listing() if recursive else listing(TEXT_FILE),
+        DOWNLOAD,
+    )
+    source = "root/source/" if recursive else ["root/source/*"]
+    filesystem(drive).get(source, dest, recursive=recursive)
+    assert (dest / "a.txt").read_bytes() == DOWNLOAD[1]
+    assert (dest / "sub").is_symlink()
+    assert list(outside.iterdir()) == []
+
+
+def test_get_does_not_create_a_missing_symlink_target_outside(
+    mock_drive, tmp_path
+):
+    outside, dest = tmp_path / "outside", tmp_path / "dest"
+    _link_folder(dest / "sub", outside)
+    outside.rmdir()
+    drive, _ = mock_drive(listing(folder("source", "S")), *SUB, listing())
+    with pytest.raises(ValueError, match="outside the destination"):
+        filesystem(drive).get("root/source/", dest, recursive=True)
+    assert not outside.exists()
+
+
+def test_recursive_get_follows_a_symlinked_subfolder_inside_the_destination(
+    mock_drive, tmp_path
+):
+    target = tmp_path / "target"
+    _link_folder(tmp_path / "sub", target)
+    drive, _ = mock_drive(
+        listing(folder("source", "S")), *SUB, listing(NOTE), DOWNLOAD
+    )
+    filesystem(drive).get("root/source/", tmp_path, recursive=True)
+    assert (target / "note").read_bytes() == DOWNLOAD[1]
+
+
+def test_recursive_get_into_a_symlinked_destination_saves_in_its_target(
+    mock_drive, tmp_path
+):
+    _link_folder(tmp_path / "dest", tmp_path / "target")
+    drive, _ = mock_drive(
+        listing(folder("source", "S")), listing(TEXT_FILE), DOWNLOAD
+    )
+    filesystem(drive).get(
+        "root/source/", str(tmp_path / "dest"), recursive=True
+    )
+    assert (tmp_path / "target" / "a.txt").read_bytes() == DOWNLOAD[1]
+
+
+@pytest.mark.parametrize("bad_name", UNSAFE_LOCAL_NAMES)
+@pytest.mark.parametrize("source", ["root/source/*", ["root/source/*"]])
+def test_get_rejects_invalid_local_names_before_download(
+    mock_drive, tmp_path, bad_name, source
+):
+    drive, requests = mock_drive(
+        listing(folder("source", "S")),
+        listing(
+            dict(NOTE, id="A", name="!.txt"), dict(GOOGLE_DOC, name=bad_name)
+        ),
+    )
+    with pytest.raises(ValueError, match="Cannot represent Drive name"):
+        filesystem(drive).get(source, str(tmp_path))
+    assert not list(tmp_path.iterdir())
+    assert len(requests) == 2
+
+
+@pytest.mark.parametrize("bad_name", UNSAFE_LOCAL_NAMES)
+@pytest.mark.parametrize("as_list", [False, True])
+def test_get_rejects_explicit_source_basename_used_locally(
+    mock_drive, tmp_path, bad_name, as_list
+):
+    drive, requests = mock_drive()
+    src = f"root/{bad_name}"
+    with pytest.raises(ValueError, match="Cannot represent Drive name"):
+        filesystem(drive).get([src] if as_list else src, tmp_path)
+    assert not requests
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX filenames")
+@pytest.mark.parametrize("name", ["1:1 notes", r"a\b"])
+def test_recursive_get_keeps_valid_posix_names(mock_drive, tmp_path, name):
+    drive, _ = mock_drive(
+        listing(folder("team", "T")),
+        listing(dict(GOOGLE_DOC, name=name)),
+        DOWNLOAD,
+    )
+    filesystem(drive).get("root/team/", tmp_path, recursive=True)
+    assert (tmp_path / f"{name}.docx").read_bytes() == DOWNLOAD[1]
+
+
+@pytest.mark.parametrize("as_list", [False, True])
+def test_get_renames_a_file_with_a_remote_only_name(
+    mock_drive, tmp_path, as_list
+):
+    note = listing(dict(NOTE, name=".."))
+    drive, _ = mock_drive(*([note] if as_list else [note, note]), DOWNLOAD)
+    dest = tmp_path / "note.txt"
+    src = "root/.."
+    filesystem(drive).get(
+        [src] if as_list else src, [dest] if as_list else dest
+    )
+    assert dest.read_bytes() == DOWNLOAD[1]
+
+
+@pytest.mark.parametrize("mount", ["root", "root/.."])
+def test_get_leaves_remote_parent_out_of_local_names(
+    mock_drive, tmp_path, mount
+):
+    drive, _ = mock_drive(listing(folder("..", "T")), listing(NOTE), DOWNLOAD)
+    filesystem(drive, mount).get("root/../", tmp_path, recursive=True)
+    assert (tmp_path / "note").read_bytes() == DOWNLOAD[1]
+
+
+def test_get_uses_remote_only_names_below_a_shortcut(mock_drive, tmp_path):
+    drive, _ = mock_drive(
+        listing(folder_link("portal", "A")),
+        response({"mimeType": FOLDER_MIME_TYPE}),
+        listing(folder("..", "T")),
+        listing(NOTE),
+        DOWNLOAD,
+    )
+    filesystem(drive).get("root/portal/../", tmp_path, recursive=True)
+    assert (tmp_path / "note").read_bytes() == DOWNLOAD[1]
+
+
+def test_glob_get_checks_the_parent_before_exporting(mock_drive, tmp_path):
+    inner, dest = tmp_path / "outside", tmp_path / "dest"
+    _link_folder(dest / "sub", inner)
+    # This glob visits the files without visiting their parent directories.
+    glob_drive, glob_requests = mock_drive(
+        listing(folder("source", "S")),
+        listing(folder("other", "O"), folder("sub", "SUB")),
+        listing(
+            dict(NOTE, id="OK", name="keep.txt", parents=["O"]),
+            dict(GOOGLE_DOC, parents=["SUB"]),
+        ),
+        DOWNLOAD,
+    )
+    with pytest.raises(ValueError, match="outside the destination"):
+        filesystem(glob_drive).get("root/source/*/*", str(dest))
+    assert not (inner / "doc.docx").exists()
+    assert not any(
+        urlsplit(uri).path.endswith("/export") for uri, *_ in glob_requests
+    )
+
+
+@pytest.mark.parametrize("recursive", [False, True])
+@pytest.mark.parametrize("as_path", [False, True])
+def test_single_file_get_google_doc_appends_extension_without_dir_root(
+    mock_drive, tmp_path, recursive, as_path
+):
+    out = tmp_path / "out"
+    out.mkdir()
+    target = out / "doc"
+    replies = [listing(GOOGLE_DOC), ({"status": "200"}, b"PK")]
+    if not recursive:
+        replies.insert(0, listing(GOOGLE_DOC))
+    drive, _ = mock_drive(*replies)
+    filesystem(drive).get(
+        "root/doc", target if as_path else str(target), recursive=recursive
+    )
+    assert (out / "doc.docx").read_bytes() == b"PK"
+    assert not target.exists()
+
+
+def test_get_records_saved_file_using_resolved_destination_path(
+    mock_drive, tmp_path
+):
+    drive, _ = mock_drive(listing(NOTE), DOWNLOAD)
+    unnormalized = os.path.join(tmp_path, "missing", "..", "note")
+    filesystem(drive).get(["root/note"], [unnormalized])
+    assert (tmp_path / "note").read_bytes() == DOWNLOAD[1]
+    assert not (tmp_path / "missing").exists()
+
+
+@pytest.mark.parametrize("source", ["root/tree", "root/tree/"])
+@pytest.mark.parametrize("depth", [1, 2])
+@pytest.mark.parametrize("target", ["missing", "directory", "file"])
+def test_bounded_get_keeps_a_single_file_under_the_destination(
+    mock_drive, tmp_path, source, depth, target
+):
+    dest = tmp_path / "dest"
+    replies = [listing(folder("tree", "T"))]
+    if depth == 2:
+        replies.append(listing(dict(folder("sub", "SUB"), parents=["T"])))
+    parent = "SUB" if depth == 2 else "T"
+    replies.append(listing(dict(TEXT_FILE, parents=[parent])))
+
+    if target == "file":
+        dest.write_bytes(b"existing")
+        drive, requests = mock_drive(*replies)
+        with pytest.raises((NotADirectoryError, FileExistsError)):
+            filesystem(drive).get(source, dest, recursive=True, maxdepth=depth)
+        assert dest.read_bytes() == b"existing"
+        assert len(requests) == len(replies)
+        return
+
+    expected = dest
+    if target == "directory":
+        dest.mkdir()
+        if not source.endswith("/"):
+            expected /= "tree"
+    if depth == 2:
+        expected /= "sub"
+    drive, _ = mock_drive(*replies, DOWNLOAD)
+    filesystem(drive).get(source, dest, recursive=True, maxdepth=depth)
+    assert (expected / "a.txt").read_bytes() == DOWNLOAD[1]
+
+
 def test_get_glob_honors_subclass_directory_types(mock_drive, tmp_path):
     class PackagesFileSystem(GDriveFileSystem):
         def info(self, path, **kwargs):
