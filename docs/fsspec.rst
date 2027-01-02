@@ -95,23 +95,22 @@ files shared by link.
 Writing files
 -------------
 
-A write replaces the content of a file at that path that the filesystem
-knows, and keeps the file, with its ID, type and sharing. The filesystem
-knows the latest 10,000 files it wrote or copied, or found by their path,
-for example with ``exists()``, ``info()`` or a read. Listings do not count.
-Any other write creates a new file without asking Drive first, even if a
-file with that name exists. To replace a file that another client or an
-earlier process wrote, call ``fs.exists(path)`` before writing.
-If the same filesystem removes a file while a lookup is in progress,
-the lookup still returns its answer and skips updating the overwrite cache.
+Writing to a known file replaces its content and keeps its ID, type and
+sharing. The filesystem remembers up to 10,000 files it wrote, copied,
+moved or found by path, for example with ``exists()``, ``info()`` or a read.
+Listing a folder does not make its files known. Writing to an unknown
+path creates a file, even if one with that name already exists.
+If a lookup overlaps a removal on the same filesystem, the lookup can
+return a file without remembering it for the next write.
 
 Writing to a known folder raises ``IsADirectoryError``. Writing to a known
 Google Workspace file or shortcut raises ``PermissionError``.
 
 PyDrive2 updates a known file by ID without checking its path first. If
 another client moves, renames or trashes it, the original file may receive
-the new content before PyDrive2 detects the change. PyDrive2 then looks for
-another target at the path and creates a file only if none is found.
+the new content before PyDrive2 detects the change. If no other known
+file remains at the path, PyDrive2 can create a new file even if another
+client has already put one there.
 If only the parent folder moves or changes name, PyDrive2 may continue
 writing to the file in that folder without noticing the change.
 
@@ -182,13 +181,13 @@ in ``get()``, ``copy()`` and ``rm()``.
 Directory names returned by ``ls()`` and ``info()`` end in a slash.
 ``find(withdirs=True)`` returns directory paths without a trailing slash,
 like fsspec's other traversal methods.
-When several Drive items share a path, ``ls()`` returns an entry for each.
-``find()`` returns the path once, for the matching file with the lowest
-Drive ID. With ``withdirs=True``, folders
-also participate in that choice, as they do in ``info()``. The search
-visits every matching folder. If a file and a folder both match the
-starting path, the default ``withdirs=False`` lists only files inside
-the folder.
+When several files share a path, listing their parent with ``ls()`` returns
+an entry for each. Listing the file path itself returns just the file with
+the lowest Drive ID. ``find()`` returns the path once, with metadata for that
+same file if requested. With ``withdirs=True``, folders also participate in
+that choice, as they do in ``info()``. The search visits every matching
+folder. If a file and a folder both match the starting path, the default
+``withdirs=False`` lists only files inside the folder.
 
 .. _fsspec-google-files:
 
@@ -261,11 +260,11 @@ the folders seen under that parent. If a listing discovers a folder under
 a new name, its cached children follow the folder's Drive ID.
 
 For a known folder, ``exists()``, ``info()`` and ``isdir()`` can answer
-from the cache.
-To check the current path and its parent folders, pass ``refresh=True``
-to ``exists()``, ``info()`` or ``ls()``. For example, after someone replaces
-``root/data``, use ``fs.ls("root/data/reports", refresh=True)`` to list
-the reports in the new folder.
+from the cache. To check the current path and its parent folders, pass
+``refresh=True`` to ``exists()``, ``info()``, ``ls()``, ``find()``, ``glob()``
+or ``du()``. For example, after someone replaces ``root/data``, use
+``fs.ls("root/data/reports", refresh=True)`` to list the reports in the
+new folder.
 
 Between calls the filesystem keeps folder IDs and the files that writes
 can replace (see `Writing files`_). ``invalidate_cache(path)`` forgets the
@@ -302,10 +301,10 @@ to its export.
 Failed requests
 ---------------
 
-The filesystem repeats a request that Drive answers with a server error or
-a rate limit. Every request is also repeated, up to three times, after a
-timeout or a lost connection. A download, or a read from a file opened with
-``open()``, resumes at the first byte it has not returned yet. If the file
+The filesystem retries rate-limited requests. For operations safe to
+repeat, it also retries server errors and makes up to three retries
+after a timeout or lost connection. Downloads and reads through
+``open()`` resume at the first byte they have yet to return. If the file
 now has another size, or Drive starts a Google Workspace export over, the
 read raises ``OSError`` with ``errno.EIO``. After retries are exhausted,
 transport failures can raise ``OSError`` (including socket and Requests

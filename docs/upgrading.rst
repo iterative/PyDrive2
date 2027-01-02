@@ -31,8 +31,9 @@ After sign-in, ``gauth.credentials`` is a google-auth credentials object.
 If you read the access token directly, change
 ``gauth.credentials.access_token`` to ``gauth.credentials.token``.
 
-PyDrive2 no longer accepts ``oauth2client`` credentials. If you assign
-``gauth.credentials`` yourself, use the corresponding google-auth call.
+PyDrive2 no longer installs ``oauth2client`` or accepts its credentials.
+If you assign ``gauth.credentials`` yourself, use the corresponding
+google-auth call.
 
 - For a service account, replace
   ``ServiceAccountCredentials.from_json_keyfile_name(path, scopes)`` with
@@ -67,9 +68,10 @@ pass must exist. Without a path, ``GoogleAuth()`` still looks for
 ``settings.yaml`` in the working directory and ignores it when it is missing.
 
 The fsspec backend uses a separate default cache for 2.0. Its first
-interactive connection prompts for a login. If you pass an explicit user
-cache path, choose a new path. If you pass user credentials through
-``client_json``, use the newly saved token JSON.
+interactive connection prompts for a login. When signing in through
+``GDriveFileSystem``, pass both ``client_id`` and ``client_secret`` even with
+a saved user token. If you specify a cache path, choose a new
+``client_json_file_path``. For ``client_json``, use the new token JSON.
 
 Service accounts use their configured JSON or PKCS12 signing key. Keep the
 key available to the application. Deployments that relied solely on a
@@ -99,7 +101,8 @@ Filesystem paths and listings
   result was empty.
 - Use ``fs.find(path, detail=True)`` to request metadata. The second
   positional argument now sets ``maxdepth``, so ``fs.find(path, True)``
-  raises ``TypeError``.
+  raises ``TypeError``. ``find()`` now returns sorted, unique paths. To see
+  every item sharing a name, list its parent with ``ls()``.
 - A glob ending in a slash, such as ``root/dir/*/``, now selects only
   folders in ``get()``, ``copy()`` and ``rm()``. It used to select files too.
 - For a trashed file or folder ID, ``exists()`` returns ``False`` and
@@ -135,18 +138,19 @@ Writing, copying and moving files
 ---------------------------------
 
 ``pipe_file()``, ``put_file()`` and ``open(path, "wb")`` now update a file
-the filesystem has written, copied or looked up by path. An unknown path
+the filesystem has written, copied, moved or looked up by path. An unknown path
 still creates a file and can produce a duplicate. To replace a file from
 another process, call ``fs.exists(path, refresh=True)`` before writing.
 
-``flush()`` no longer uploads the file. Use a ``with fs.open(path, "wb")``
-block or call ``close()`` explicitly to upload. Leaving the block with an
-exception discards the unfinished write. The top-level ``fsspec.open()``
-wrapper can still upload partial data on failure. Drive writes do not
-support transactions or ``autocommit=False``. See :doc:`fsspec`.
+``flush()`` no longer uploads the file. Leaving a ``with fs.open(path, "wb")``
+block or calling ``close()`` uploads the file and reports any upload error.
+An exception inside the block can still cause a partial upload. Drive
+writes do not support transactions or ``autocommit=False``.
 
 Call ``fs.cp_file(src, dst)`` to work with both versions. For keyword
 calls, change ``lpath`` and ``rpath`` to ``path1`` and ``path2``.
+The third argument to ``mv()`` is now ``recursive``. If you passed
+``fs.mv(src, dst, None)``, use ``fs.mv(src, dst)``.
 
 ``cp_file()`` can replace a known regular file and ``mv()`` can replace
 an existing regular file. The old file goes to the trash by default.
@@ -191,7 +195,7 @@ Google files in the filesystem
 
 The :doc:`fsspec filesystem <fsspec>` exports Docs, Sheets, Slides and
 Drawings as ``.docx``, ``.xlsx``, ``.pptx`` and ``.svg``, as Drive's web
-app and rclone do. PyDrive2 1.x exported them as plain text, which Drive
+app and rclone do. PyDrive2 1.x requested a plain-text export, which Drive
 offers only for Docs and Slides. ``get()`` adds the extension to local
 names that it takes from Drive. A recursive ``get()`` follows shortcuts
 to files and folders. It skips Forms and shortcuts back to an ancestor
@@ -266,9 +270,9 @@ File objects
 ------------
 
 A :class:`~pydrive2.files.GoogleDriveFile` no longer accepts attributes of
-your own: ``file.note = "x"`` raises ``AttributeError``. This keeps each
-listed file about 30% smaller. Keep such values in a dictionary keyed by the
-file ID. Metadata fields such as ``file["name"]`` work as before.
+your own. Assigning ``file.note = "x"`` raises ``AttributeError``. Keep such
+values in a dictionary keyed by the file ID. Continue to access Drive
+metadata with dictionary keys, for example ``file["name"]``.
 
 ``GoogleDriveFile`` no longer inherits from ``ApiAttributeMixin``. Code that
 accessed its internal ``attr`` or ``dirty`` dictionaries should use file
