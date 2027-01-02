@@ -16,6 +16,8 @@ release = package_version("PyDrive2")
 version = ".".join(release.split(".")[:2])
 
 extensions = ["sphinx.ext.autodoc", "sphinx.ext.githubpages"]
+# Keep third-party fsspec NumPy docstrings out of our strict RST API reference.
+autodoc_inherit_docstrings = False
 root_doc = "index"
 exclude_patterns = ["_build"]
 language = "en"
