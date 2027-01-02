@@ -34,7 +34,7 @@ from fsspec.spec import AbstractFileSystem
 from fsspec.utils import check_contained, other_paths, stringify_path
 from google.auth.exceptions import TransportError
 from google.oauth2 import service_account
-from httplib2 import HttpLib2Error, ServerNotFoundError
+from httplib2 import Http, HttpLib2Error, ServerNotFoundError
 from requests.exceptions import ChunkedEncodingError, Timeout
 from requests.exceptions import ConnectionError as RequestsConnectionError
 
@@ -45,6 +45,7 @@ from pydrive2.auth import (
     GoogleAuth,
     InvalidCredentialsError,
     RefreshError,
+    _AuthorizedHttp,
     _sign_in_if_expired,
 )
 from pydrive2.drive import GoogleDrive
@@ -1037,9 +1038,15 @@ class _Upload:
         _gdrive_retry(_sign_in_if_expired)(item.auth)
         item._Upload(None, None, retry=self)
 
-    def __call__(self, execute, request):
+    def __call__(self, item, request):
         self.request = request
-        return _gdrive_retry(execute, upload=self)(request)
+        http = item.http
+        if isinstance(http, _AuthorizedHttp) and type(http.http) is Http:
+            http = copy.copy(http)
+            http.http = _UploadHttp(http.http)
+        return _gdrive_retry(
+            lambda: item._Execute(request, http=http), upload=self
+        )()
 
     def restart_if_expired(self, exc):
         if self.request.resumable_uri is None or not isinstance(
@@ -1078,6 +1085,62 @@ class _Upload:
         ):
             return self.recover()
         return None
+
+
+class _UploadConnection:
+    """Send each Google client chunk at most once, even across a 401."""
+
+    def __init__(self, connection, upload):
+        self.connection = connection
+        self.upload = upload
+
+    def __getattr__(self, name):
+        return getattr(self.connection, name)
+
+    def request(self, method, uri, body, headers):
+        # httplib2 replays a PUT on a clean disconnect. google-auth does
+        # the same after a refresh. Neither can rewind the chunk stream.
+        if self.upload.last_chunk is body:
+            raise ConnectionError("Drive did not confirm the upload chunk")
+        self.upload.last_chunk = body
+        self.connection.request(method, uri, body, headers)
+
+
+class _UploadHttp(Http):
+    """Reuse this thread's HTTP settings and pool for one upload."""
+
+    def __init__(self, http):
+        # copy.copy(Http) would discard the existing connections.
+        vars(self).update(vars(http))
+        self.last_chunk = None
+        self.last_ack = None
+
+    def _conn_request(self, conn, request_uri, method, body, headers):
+        send = super()._conn_request  # type: ignore[misc]
+        if method == "POST" and body is not None:
+            # Allow an explicit retry after recovery, but never let httplib2
+            # replay a create internally before we can check for success.
+            self.last_chunk = None
+        elif method != "PUT" or not hasattr(body, "read"):
+            return send(conn, request_uri, method, body, headers)
+        try:
+            guarded = _UploadConnection(conn, self)
+            response, content = send(
+                guarded, request_uri, method, body, headers
+            )
+        except BaseException:
+            # A reset or cancellation during a write can leave the connection
+            # half-way through a PUT. The next request needs a fresh socket.
+            conn.close()
+            raise
+        if response.status == 308:
+            # The Google client loops internally on 308. Repeated offsets
+            # need to consume our retry budget just like a dropped chunk.
+            ack = (request_uri, response.get("range"))
+            if ack == self.last_ack:
+                raise ConnectionError("Drive upload made no progress")
+            self.last_ack = ack
+        return response, content
 
 
 def _destination_mode(path):
