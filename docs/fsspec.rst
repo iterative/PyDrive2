@@ -115,11 +115,6 @@ A wrapper that closes the writer during exception handling can still upload
 partial data. This includes ``fsspec.open()``, an outer ``io.TextIOWrapper``
 and ``pyarrow.parquet.ParquetWriter(path, schema, filesystem=fs)``.
 
-If you use ``fsspec.open(...).open()``, keep the ``OpenFile`` and close it
-explicitly. Closing only the compressed stream can leave the Drive writer
-open and discard the file. This also applies to compression supplied by
-a caching filesystem such as ``blockcache``.
-
 Drive does not support fsspec transactions. Both ``with fs.transaction:``
 and ``fs.start_transaction()`` raise ``NotImplementedError`` before any work
 begins. Writes with ``autocommit=False`` also raise this error.
