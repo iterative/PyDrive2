@@ -92,6 +92,9 @@ Workspace file or a Drive shortcut, copy and move raise ``PermissionError``
 before changing either item, including with ``trash_only=False``.
 If the transfer succeeds but removal of the old regular file fails, the
 call returns normally and logs a warning with both Drive IDs.
+``cp_file()`` now raises ``IsADirectoryError`` if the filesystem knows of
+a folder at the final path, even when a file shares that name. Both items
+stay in place.
 Concurrent moves to one filename can leave duplicates. A subsequent
 write through the same filesystem selects the lowest surviving file ID.
 See :ref:`fsspec-writing-files`.

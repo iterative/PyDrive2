@@ -2764,13 +2764,22 @@ class GDriveFileSystem(AbstractFileSystem):
             if self._dirs.known_files.get(parents, name) is not None:
                 # Look again, so only a file still at the path is removed.
                 match, observed = self._lookup_replacement(base)
-                if not match.folders:
-                    replaced = min(
-                        match.files, key=attrgetter("id"), default=None
-                    )
-            if replaced is not None:
-                if replaced.id == source_id:
+                if source_id == min(match.ids, default=None):
                     return
+                replaced = min(match.files, key=attrgetter("id"), default=None)
+            # A newer listing may have found a folder during the lookup.
+            folder_match = match
+            if not match.folders and self._dirs.first_child_folder(
+                parents, name
+            ):
+                # Recheck incomplete folders without selecting a file to remove.
+                folder_match, _ = self._lookup_path(base, folders_only=True)
+            # The new copy's ID could sort after any folder with this name.
+            if folder_match.folders:
+                raise IsADirectoryError(
+                    errno.EISDIR, os.strerror(errno.EISDIR), path2
+                )
+            if replaced is not None:
                 _check_replaceable(path2, replaced.mime_type)
             try:
                 item = self._gdrive_copy_file(source_id, parent_id, name)
