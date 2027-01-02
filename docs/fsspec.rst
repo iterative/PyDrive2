@@ -321,11 +321,12 @@ to the trash returns the first conflict.
 A new upload lets Drive assign the file ID. If a small upload times out,
 loses its connection, or gets a server error, Drive may have already saved
 the file. Before trying again, the filesystem looks in the same folder
-for a file with the exact name, size and MD5 checksum. A match counts as
-success. Another client may have uploaded that file. The next write to the
-path can then replace its content. If no match is visible, the filesystem
-creates a file again, which can leave a duplicate. A rate limit alone
-needs no lookup.
+for a file with the exact name, size and MD5 checksum. It checks matches
+by ID, starting with the lowest, and accepts the first file still in
+that folder with the same name and content. Another client may have
+uploaded that file. The next write to the path can then replace its
+content. If no match is visible, the filesystem creates a file again,
+which can leave a duplicate. A rate limit alone needs no lookup.
 
 During a resumable upload the filesystem continues from the offset Drive
 confirms. If the session expires, it checks for a completed new file in
@@ -333,8 +334,11 @@ the same way before restarting. An upload can restart up to three times.
 Replacements always retry against the known file ID while it exists.
 
 Repeating a folder creation or a server-side copy after a lost response can
-leave duplicates. After an uncertain copy, the next write checks the name
-again so it updates the same file that reads select.
+leave duplicates. After repeating a folder creation, the filesystem
+rechecks the name on the next path lookup so recursive removal can
+detect duplicate folders.
+After an uncertain copy, the next write checks the name again so it updates
+the same file that reads select.
 
 A move, a rename or a move to the trash has the same
 result when Drive receives it twice. A removal that finds the file already

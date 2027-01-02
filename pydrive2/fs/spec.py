@@ -50,7 +50,6 @@ from pydrive2.auth import (
 from pydrive2.drive import GoogleDrive
 from pydrive2.files import (
     _EXPORT_FORMAT_REFUSALS,
-    DEFAULT_FILE_FIELDS,
     FOLDER_MIME_TYPE,
     SHORTCUT_MIME_TYPE,
     ApiRequestError,
@@ -605,7 +604,9 @@ class _PathResolver:
                 match = self.fs._match_children(listing)
                 created = create and not match
                 if created:
-                    item_id = self.fs._gdrive_create_dir(parent, name)["id"]
+                    item_id = self.fs._gdrive_create_dir(
+                        parent, name, listing=listing
+                    )["id"]
                     cache.created(listing, parent, item_id)
                     match.folders.append(item_id)
             self.complete = self.complete and listing.complete
@@ -1862,8 +1863,7 @@ class GDriveFileSystem(AbstractFileSystem):
             logger.warning("Skipping %s: %s", download.path, message)
             raise _SkippedDownload from exc
 
-    @_gdrive_retry
-    def _gdrive_create_dir(self, parent_id, name):
+    def _gdrive_create_dir(self, parent_id, name, *, listing=None):
         item = self.client.CreateFile(
             {
                 "name": name,
@@ -1871,7 +1871,10 @@ class GDriveFileSystem(AbstractFileSystem):
                 "mimeType": FOLDER_MIME_TYPE,
             }
         )
-        item.Upload()
+        upload = _Upload()
+        upload.upload(item)
+        if listing is not None:
+            listing.repeated_create = upload.outcome_unknown
         return item
 
     def mkdir(self, path, create_parents=True, **kwargs):
@@ -2716,11 +2719,11 @@ class GDriveFileSystem(AbstractFileSystem):
 
     def _find_uploaded_file(self, name, parent_id, stream):
         """Return a file with this name and content from the folder, or None."""
-        fields = f"nextPageToken,incompleteSearch,files({DEFAULT_FILE_FIELDS})"
         stream.seek(0, os.SEEK_END)
         size = str(stream.tell())
         checksum = None
-        for item in self._query_children([parent_id], [name], fields=fields):
+        matches = {}
+        for item in self._query_children([parent_id], [name]):
             # Drive matches names case-insensitively.
             if item["name"] != name or item.get("size") != size:
                 continue
@@ -2731,7 +2734,27 @@ class GDriveFileSystem(AbstractFileSystem):
                     digest.update(data)
                 checksum = digest.hexdigest()
             if checksum == item.get("md5Checksum"):
-                return item
+                matches[item["id"]] = item.get("parents")
+
+        # Reads select the lowest ID. A listing can still show a moved,
+        # deleted or edited file, so verify the candidate before caching it.
+        for file_id in sorted(matches):
+            found = self.client.CreateFile({"id": file_id})
+            try:
+                _gdrive_retry(found.FetchMetadata)()
+            except ApiRequestError as exc:
+                if _is_not_found(exc):
+                    continue
+                raise
+            if (
+                not found.get("trashed")
+                and found.get("name") == name
+                and found.get("parents")
+                and found["parents"] == matches[file_id]
+                and found.get("size") == size
+                and found.get("md5Checksum") == checksum
+            ):
+                return found.metadata
 
     def cp_file(self, path1, path2, **kwargs):
         """Copy a file on Drive, replacing a file this filesystem knows there."""
