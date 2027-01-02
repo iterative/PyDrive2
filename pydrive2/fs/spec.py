@@ -1660,8 +1660,10 @@ class GDriveFileSystem(AbstractFileSystem):
 
     @contextmanager
     def _writing_to(self, parent_id, base):
+        name = posixpath.basename(base)
         with (
-            self._creation_lock(parent_id, posixpath.basename(base)),
+            self._creation_lock(parent_id, name),
+            self._dirs.known_files.creating(parent_id, name),
             self._moving_to(posixpath.join(self.root, base)) as move,
         ):
             try:
@@ -2699,17 +2701,16 @@ class GDriveFileSystem(AbstractFileSystem):
                         return item
                     rejected.add(known.id)
                     candidates.remove(known.parent)
-                observed = known_files.observed_at(dir_generation)
                 item = self._gdrive_upload_fobj(name, parent_id, stream)
             self._dirs.file_added(parent_id, name, parent_path=parent_base)
             if parent_id in _ROOT_ALIASES and item.get("parents"):
                 self._alias_ids.setdefault(parent_id, item["parents"][0])
-            known_files.add_replacement(
+            known_files.add_created(
                 parent_id,
                 base,
                 item["id"],
                 item.get("mimeType"),
-                observed,
+                dir_generation,
             )
             return item
 
@@ -2807,8 +2808,9 @@ class GDriveFileSystem(AbstractFileSystem):
         with self._writing_to(parent_id, base):
             replaced = None
             match = _PathMatch([])
-            observed = known_files.observed_at(dir_generation)
-            if known_files.get(parents, name) is not None:
+            observed = None
+            known = known_files.get(parents, name)
+            if known is not None:
                 # Look again, so only a file still at the path is removed.
                 match, observed = self._lookup_replacement(base)
                 if observed is not None and observed[0] != dir_generation:
@@ -2842,13 +2844,22 @@ class GDriveFileSystem(AbstractFileSystem):
                     )
             finally:
                 # A copy that a failed removal left beside the old file counts too.
-                known_files.add_replacement(
-                    parent_id,
-                    base,
-                    item["id"],
-                    item.get("mimeType"),
-                    observed,
-                )
+                if known is None:
+                    known_files.add_created(
+                        parent_id,
+                        base,
+                        item["id"],
+                        item.get("mimeType"),
+                        dir_generation,
+                    )
+                else:
+                    known_files.add_replacement(
+                        parent_id,
+                        base,
+                        item["id"],
+                        item.get("mimeType"),
+                        observed,
+                    )
 
     def _remove_replaced(
         self, path, replaced, replacement_id, match, observed

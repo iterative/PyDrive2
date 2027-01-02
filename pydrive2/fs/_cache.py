@@ -540,7 +540,39 @@ class KnownFiles:
         # File additions and removals share a clock with path lookups.
         self.revision = 0
         self._last_removal = 0
+        self._creating: set[tuple[str, str]] = set()
         self._files: OrderedDict[tuple[str, str], _CachedFile] = OrderedDict()
+
+    @contextmanager
+    def creating(self, parent, name):
+        """Track removals during a create by physical parent, even across renames."""
+        key = (parent, name)
+        with self._dirs.lock:
+            self._creating.add(key)
+        try:
+            yield
+        finally:
+            with self._dirs.lock:
+                self._creating.discard(key)
+
+    def add_created(self, parent, path, file_id, mime_type, generation):
+        key = (parent, path.rpartition("/")[2])
+        with self._dirs.lock:
+            known = self._files.get(key)
+            if (
+                generation != self._dirs.generation
+                or key not in self._creating
+                # A concurrent removal may still be waiting to forget the
+                # lower ID. Don't let it erase all trace of this new file.
+                or (
+                    known is not None
+                    and known.id is not None
+                    and known.id < file_id
+                )
+            ):
+                self.require_lookup([parent], path)
+            else:
+                self.add(parent, path, file_id, mime_type)
 
     def add(self, parent, path, file_id: str, mime_type):
         """Remember the lowest known file ID for a parent and name."""
@@ -664,15 +696,6 @@ class KnownFiles:
         with self._dirs.lock:
             return self._dirs.generation, self._last_removal
 
-    def observed_at(self, generation):
-        """Return removal_state if generation is still current, else None."""
-        with self._dirs.lock:
-            return (
-                self.removal_state
-                if generation == self._dirs.generation
-                else None
-            )
-
     def _is_current_removal(self, parent, name, file_id, observed):
         if observed is None or observed != self.removal_state:
             return False
@@ -684,6 +707,13 @@ class KnownFiles:
     ):
         """Forget a removed or moved file and preserve surviving duplicates."""
         with self._dirs.lock:
+            if item.parent is None or item.ambiguous:
+                # Drive did not identify a unique parent.
+                self._creating.difference_update(
+                    [k for k in self._creating if k[1] == item.name]
+                )
+            else:
+                self._creating.discard((item.parent, item.name))
             match_current = self._is_current_removal(
                 item.parent, item.name, item.id, match_observed
             )

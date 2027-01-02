@@ -10327,6 +10327,52 @@ def test_rm_honors_custom_rm_file(mock_drive, target):
     assert all(method == "GET" for _, method, *_ in requests)
 
 
+@pytest.mark.parametrize("operation", ["pipe_file", "cp_file"])
+@pytest.mark.parametrize("same_name", [True, False])
+def test_write_after_removing_an_older_file_during_create(
+    mock_drive, operation, same_name
+):
+    new = dict(WRITTEN_FILE, id="B", parents=["D"])
+    name = "item" if same_name else "other"
+    old = dict(new, id="A", name=name)
+    source = dict(new, id="S", name="source")
+    remover, _ = mock_drive(listing(old), response(dict(old, trashed=True)))
+    drive, requests = mock_drive(
+        listing(folder("dir", "D")),
+        *([listing(source)] if operation == "cp_file" else []),
+        response(new),
+        *(
+            [response(dict(old, trashed=True)), listing(new)]
+            if same_name
+            else []
+        ),
+        response(new),
+    )
+    fs = filesystem(drive)
+    path = "root/dir/item"
+    removal = f"root/dir/{name}"
+    pending = []
+
+    def start_removal():
+        if same_name:
+            # The removal finds A during the POST but finishes after B is cached.
+            pending.append(fs._lookup_removal_target(removal))
+        else:
+            fs.rm_file(removal)
+
+    run_during(drive, lambda req: req[1] == "POST", remover, start_removal)
+    if operation == "pipe_file":
+        fs.pipe_file(path, b"first")
+    else:
+        fs.cp_file("root/dir/source", path)
+    if pending:
+        fs._remove(pending[0], removal)
+    before = len(requests)
+    fs.pipe_file(path, b"second")
+    expected = [("GET", "files")] if same_name else []
+    assert sent(requests[before:]) == expected + [("PATCH", "B")]
+
+
 @pytest.mark.parametrize(
     "concurrent_op", ["mv", "rm_file", "mv_after_folder_rename"]
 )
