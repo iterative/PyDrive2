@@ -106,9 +106,11 @@ If the same filesystem removes a file while a lookup is in progress,
 the lookup still returns its answer and skips updating the overwrite cache.
 
 Writing to the path of a known folder raises ``IsADirectoryError``, and to
-the path of a known Google Docs file or shortcut ``PermissionError``. If
-the known file was removed, trashed, moved or renamed, the write checks
-the remaining known targets at the path before creating a file. A moved,
+the path of a known Google Docs file or shortcut ``PermissionError``.
+If the known file was removed, trashed, moved or renamed, the write tries
+the other known files at the path, then looks the name up on Drive and
+can replace a regular file that another client put there. It
+creates a file only if none is left. A moved,
 renamed or trashed file may already have received the new content when
 Drive reports its updated metadata. Threads that write one path through
 the same filesystem instance take turns. Other instances and other clients do not wait, so two of them can
