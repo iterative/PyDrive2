@@ -92,6 +92,10 @@ Workspace file or a Drive shortcut, copy and move raise ``PermissionError``
 before changing either item, including with ``trash_only=False``.
 If the transfer succeeds but removal of the old regular file fails, the
 call returns normally and logs a warning with both Drive IDs.
+When moving a file, use a trailing slash only for an existing destination
+folder. A folder at the final filename now blocks replacement.
+Moving a folder into one that already has a folder of that name now raises
+``FileExistsError``. It used to leave two folders with one name.
 Concurrent moves to one filename can leave duplicates. A subsequent
 write through the same filesystem selects the lowest surviving file ID.
 See :ref:`fsspec-writing-files`.
