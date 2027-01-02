@@ -8986,13 +8986,98 @@ def test_get_expands_patterns_without_a_literal_root(
     assert (tmp_path / "a.txt").read_bytes() == DOWNLOAD[1]
 
 
-@pytest.mark.parametrize("name", ["..", "3:00 PM"])
-def test_recursive_glob_get_ignores_unsafe_names_it_does_not_match(
-    mock_drive, tmp_path, name
+def test_bounded_get_ignores_a_folder_excluded_by_maxdepth(
+    mock_drive, tmp_path
+):
+    drive, requests = mock_drive(
+        listing(folder("source", "S")),
+        listing(folder("..", "SUB"), TEXT_FILE),
+        DOWNLOAD,
+    )
+    filesystem(drive).get("root/source/", tmp_path, recursive=True, maxdepth=1)
+    assert (tmp_path / "a.txt").read_bytes() == DOWNLOAD[1]
+    assert len(requests) == 3
+
+
+def test_bounded_get_rejects_a_name_that_discards_its_parent(
+    mock_drive, tmp_path
+):
+    drive, requests = mock_drive(
+        listing(folder("source", "S")),
+        listing(dict(TEXT_FILE, name="/other.txt")),
+    )
+    with pytest.raises(ValueError, match="Cannot represent Drive name"):
+        filesystem(drive).get(
+            "root/source/", tmp_path, recursive=True, maxdepth=1
+        )
+    # Never look up an unrelated file at the Drive root.
+    assert len(requests) == 2
+    assert not list(tmp_path.iterdir())
+
+
+def test_bounded_get_uses_an_explicit_local_filename(mock_drive, tmp_path):
+    drive, _ = mock_drive(
+        listing(folder("source", "S")),
+        listing(folder("..", "SUB")),
+        listing(TEXT_FILE),
+        DOWNLOAD,
+    )
+    dest = tmp_path / "renamed.txt"
+    filesystem(drive).get("root/source/", [dest], recursive=True, maxdepth=2)
+    assert dest.read_bytes() == DOWNLOAD[1]
+
+
+def test_recursive_get_flattens_a_glob_with_a_remote_only_folder(
+    mock_drive, tmp_path
 ):
     drive, _ = mock_drive(
         listing(folder("source", "S")),
-        listing(TEXT_FILE, dict(GOOGLE_DOC, name=name)),
+        listing(folder("..", "SUB")),
+        listing(TEXT_FILE),
+        listing(TEXT_FILE),
+        listing(TEXT_FILE),
+        DOWNLOAD,
+    )
+    filesystem(drive).get(["root/source/*/*.txt"], tmp_path, recursive=True)
+    assert (tmp_path / "a.txt").read_bytes() == DOWNLOAD[1]
+
+
+@pytest.mark.parametrize(
+    ("source", "depth"), [("root/source/", 2), ("root/source/**/*.txt", None)]
+)
+def test_get_rejects_a_selected_parent_component_before_writing(
+    mock_drive, tmp_path, source, depth
+):
+    nested = dict(TEXT_FILE, id="B", name="b.txt", parents=["SUB"])
+    drive, _ = mock_drive(
+        listing(folder("source", "S")),
+        listing(folder("..", "SUB"), TEXT_FILE),
+        listing(nested),
+        # Recursive globs resolve the matched files individually.
+        listing(nested),
+        listing(TEXT_FILE),
+    )
+    with pytest.raises(ValueError, match="Cannot represent Drive name"):
+        filesystem(drive).get(
+            source, tmp_path / "out", recursive=True, maxdepth=depth
+        )
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    "ignored",
+    [
+        folder("..", "SUB"),
+        dict(GOOGLE_DOC, name=".."),
+        dict(GOOGLE_DOC, name="3:00 PM"),
+    ],
+)
+def test_recursive_glob_get_ignores_unsafe_names_it_does_not_match(
+    mock_drive, tmp_path, ignored
+):
+    drive, _ = mock_drive(
+        listing(folder("source", "S")),
+        listing(TEXT_FILE, ignored),
         listing(TEXT_FILE),
         listing(TEXT_FILE),
         DOWNLOAD,
