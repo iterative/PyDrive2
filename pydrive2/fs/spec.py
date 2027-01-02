@@ -4,7 +4,6 @@ import errno
 import hashlib
 import io
 import logging
-import ntpath
 import os
 import posixpath
 import re
@@ -204,25 +203,18 @@ class _LinkedDirectory:
     parents: dict[str, str | None] = field(default_factory=dict)
 
 
-def _unsafe_drive_segment(segment: str) -> bool:
-    # ntpath.basename rejects "/", "\\" and Windows drive prefixes on all OSes.
-    return (
-        segment in ("", ".", "..")
-        or "\x00" in segment
-        or ntpath.basename(segment) != segment
-    )
-
-
 def _validate_drive_name(
-    name: str, parent: str, *, allow_unreachable: bool = False
+    name: str, parent: str, *, allow_path: bool = False
 ) -> None:
-    if allow_unreachable and name == "":
-        return
-    segments = name.split("/") if allow_unreachable else (name,)
-    if any(_unsafe_drive_segment(segment) for segment in segments):
-        raise ValueError(
-            f"Cannot represent Drive name {name!r} under {parent}"
-        )
+    for segment in name.split("/") if allow_path else (name,):
+        if (
+            segment in ("", ".", "..")
+            or "\x00" in segment
+            or os.path.basename(segment) != segment
+        ):
+            raise ValueError(
+                f"Cannot represent Drive name {name!r} under {parent}"
+            )
 
 
 @dataclass(slots=True, repr=False)
@@ -306,7 +298,6 @@ class _GetCall:
         branches = {first.id: first}
         destination = posixpath.join(root, base)
         for name in base[len(last) + 1 :].split("/"):
-            _validate_drive_name(name, path)
             children: list[tuple[_ListedChild, _LinkedDirectory]] = []
             for branch in branches.values():
                 mount = branch.fs
@@ -452,13 +443,13 @@ class _GetCall:
                 )
                 children = self._select_children(parent, children)
                 for item in children:
-                    # expand_path validates matched files. Check names used
-                    # to traverse folders before joining them to their parent.
+                    # Check folder names before traversal and slash-containing
+                    # names before joining. A glob can exclude ordinary files.
                     if linked or item.folder_target:
                         _validate_drive_name(item.name, parent)
-                    elif item.is_folder or "/" in item.name:
+                    elif (item.is_folder and item.name) or "/" in item.name:
                         _validate_drive_name(
-                            item.name, parent, allow_unreachable=True
+                            item.name, parent, allow_path=True
                         )
                 if not linked and not any(
                     item.folder_target for item in children
@@ -2186,11 +2177,15 @@ class GDriveFileSystem(AbstractFileSystem):
                     raise
         if not out:
             raise FileNotFoundError(paths)
-        expanded = sorted(out)
-        if kwargs.get("_get_call") is not None:
-            for src in expanded:
-                self._validate_remote_path(src)
-        return expanded
+        call = kwargs.get("_get_call")
+        if call and call.destination_root is not None:
+            # In fsspec's get() fallback, lists are flattened and the
+            # recursive glob walk has already checked the folders.
+            for src in out:
+                self._split_mounted_path(src)
+                parent, name = posixpath.split(src)
+                _validate_drive_name(name, parent)
+        return sorted(out)
 
     def glob(self, path, maxdepth=None, **kwargs):
         path = os.fspath(path)
@@ -2506,26 +2501,6 @@ class GDriveFileSystem(AbstractFileSystem):
         finally:
             _TRANSFER_ITEM.reset(token)
 
-    def _validate_remote_path(
-        self, path: str, *, allow_magic: bool = False
-    ) -> None:
-        if allow_magic and has_magic(self.split_path(path)[0]):
-            # The expanded paths below are checked against the mount.
-            return
-        root, base = self._split_mounted_path(path)
-        base = base.rstrip("/")
-        if not base:
-            return
-        parent = root
-        for segment in base.split("/"):
-            if not (allow_magic and has_magic(segment)):
-                _validate_drive_name(segment, parent)
-            elif "\\" in segment or "\x00" in segment:
-                raise ValueError(
-                    f"Cannot represent Drive name {segment!r} under {parent}"
-                )
-            parent = posixpath.join(parent, segment)
-
     def _get_with_call(
         self,
         rpath,
@@ -2571,8 +2546,17 @@ class GDriveFileSystem(AbstractFileSystem):
             rpath, rpaths, lpath, dest_is_dir=dest_is_dir
         )
         if isinstance(lpath, str):
+            # Validate just the components copied from Drive. The local
+            # root and the remote folders above the source are user input.
+            root = lpath.rstrip("/")
+            for src, dst in zip(rpaths, lpaths):
+                self._split_mounted_path(src)
+                # A nameless Drive folder adds only a trailing slash.
+                relative = dst.removeprefix(root + "/").rstrip("/")
+                if dst != root and relative:
+                    _validate_drive_name(relative, root, allow_path=True)
             check_contained(lpath, lpaths)
-            if dest_is_dir or lpaths != [lpath.rstrip("/")]:
+            if dest_is_dir or lpaths != [root]:
                 call.destination_root = os.path.realpath(lpath)
         callback.set_size(len(lpaths))
         for dst, src in callback.wrap(zip(lpaths, rpaths)):
@@ -3086,8 +3070,6 @@ class GDriveFileSystem(AbstractFileSystem):
             rpath = list(rpath)
             sources = rpath
         expand = not (isinstance(rpath, list) and isinstance(lpath, list))
-        for source in sources:
-            self._validate_remote_path(os.fspath(source), allow_magic=expand)
         call = _GetCall(
             recursive,
             {
@@ -3132,7 +3114,6 @@ class GDriveFileSystem(AbstractFileSystem):
     def _get_readable_file(self, rpath, lpath, callback, block_size, call):
         if call:
             rpath = self._canonical_path(rpath)
-            self._validate_remote_path(rpath)
         discovered = (
             call
             if call and call.recursive and rpath not in call.explicit_sources

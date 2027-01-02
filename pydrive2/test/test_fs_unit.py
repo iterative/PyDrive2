@@ -8648,13 +8648,15 @@ def test_invalid_download_destination_requests_no_content(
     assert not (tmp_path / "missing").exists()
 
 
+UNSAFE_LOCAL_NAMES = [".", ".."]
+if os.name == "nt":
+    UNSAFE_LOCAL_NAMES.extend([r"..\evil", "C:evil"])
+
+
 @pytest.mark.parametrize(
     "bad_name",
     [
-        "..",
-        ".",
-        "..\\evil",
-        "C:evil",
+        *UNSAFE_LOCAL_NAMES,
         "bad\x00name",
         "/evil",
         "../evil",
@@ -8759,6 +8761,18 @@ def test_recursive_get_into_a_symlinked_subfolder_saves_nothing_outside(
     assert list(outside.iterdir()) == []
 
 
+def test_recursive_get_follows_a_symlinked_subfolder_inside_the_destination(
+    mock_drive, tmp_path
+):
+    target = tmp_path / "target"
+    _link_folder(tmp_path / "sub", target)
+    drive, _ = mock_drive(
+        listing(folder("source", "S")), *SUB, listing(NOTE), DOWNLOAD
+    )
+    filesystem(drive).get("root/source/", tmp_path, recursive=True)
+    assert (target / "note").read_bytes() == DOWNLOAD[1]
+
+
 def test_recursive_get_into_a_symlinked_destination_saves_in_its_target(
     mock_drive, tmp_path
 ):
@@ -8772,51 +8786,80 @@ def test_recursive_get_into_a_symlinked_destination_saves_in_its_target(
     assert (tmp_path / "target" / "a.txt").read_bytes() == DOWNLOAD[1]
 
 
-@pytest.mark.parametrize("bad_name", ["..", ".", "..\\evil", "C:evil"])
-@pytest.mark.parametrize("rpath", ["root/source/*", ["root/source/*"]])
-def test_non_recursive_glob_and_explicit_get_reject_unsafe_names(
-    mock_drive, tmp_path, bad_name, rpath
+@pytest.mark.parametrize("bad_name", UNSAFE_LOCAL_NAMES)
+@pytest.mark.parametrize("source", ["root/source/*", ["root/source/*"]])
+def test_get_rejects_invalid_local_names_before_download(
+    mock_drive, tmp_path, bad_name, source
 ):
-    dest = tmp_path / "dest"
-    dest.mkdir()
-    bad = dict(NOTE, id="BAD", name=bad_name)
     drive, requests = mock_drive(
         listing(folder("source", "S")),
-        listing(dict(NOTE, id="A", name="!.txt"), bad),
+        listing(
+            dict(NOTE, id="A", name="!.txt"), dict(GOOGLE_DOC, name=bad_name)
+        ),
     )
     with pytest.raises(ValueError, match="Cannot represent Drive name"):
-        filesystem(drive).get(rpath, str(dest))
-    assert list(dest.iterdir()) == []
+        filesystem(drive).get(source, str(tmp_path))
+    assert not list(tmp_path.iterdir())
     assert len(requests) == 2
 
-    explicit_sources = (
-        ([f"root/{bad_name}"], [f"root/{bad_name}/*"])
-        if isinstance(rpath, list)
-        else (f"root/{bad_name}", f"root/{bad_name}/*")
-    )
-    for explicit in explicit_sources:
-        explicit_drive, explicit_requests = mock_drive()
-        with pytest.raises(ValueError, match="Cannot represent Drive name"):
-            filesystem(explicit_drive).get(explicit, str(dest) + "/")
-        assert not explicit_requests
 
-    if isinstance(rpath, list) and bad_name in ("..\\evil", "C:evil"):
-        literal_drive, literal_requests = mock_drive()
-        with pytest.raises(ValueError, match="Cannot represent Drive name"):
-            filesystem(literal_drive).get(
-                [f"root/{bad_name}*"], [str(dest / "out")]
-            )
-        assert not literal_requests
-
-
-def test_get_rejects_invalid_export_name_before_download(mock_drive, tmp_path):
-    drive, requests = mock_drive(
-        listing(folder("source", "S")), listing(dict(GOOGLE_DOC, name=".."))
-    )
+@pytest.mark.parametrize("bad_name", UNSAFE_LOCAL_NAMES)
+@pytest.mark.parametrize("as_list", [False, True])
+def test_get_rejects_explicit_source_basename_used_locally(
+    mock_drive, tmp_path, bad_name, as_list
+):
+    drive, requests = mock_drive()
+    src = f"root/{bad_name}"
     with pytest.raises(ValueError, match="Cannot represent Drive name"):
-        filesystem(drive).get("root/source/*", str(tmp_path))
-    assert sent(requests) == [("GET", "files"), ("GET", "files")]
-    assert not list(tmp_path.iterdir())
+        filesystem(drive).get([src] if as_list else src, tmp_path)
+    assert not requests
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX filenames")
+@pytest.mark.parametrize("name", ["1:1 notes", r"a\b"])
+def test_recursive_get_keeps_valid_posix_names(mock_drive, tmp_path, name):
+    drive, _ = mock_drive(
+        listing(folder("team", "T")),
+        listing(dict(GOOGLE_DOC, name=name)),
+        DOWNLOAD,
+    )
+    filesystem(drive).get("root/team/", tmp_path, recursive=True)
+    assert (tmp_path / f"{name}.docx").read_bytes() == DOWNLOAD[1]
+
+
+@pytest.mark.parametrize("as_list", [False, True])
+def test_get_renames_a_file_with_a_remote_only_name(
+    mock_drive, tmp_path, as_list
+):
+    note = listing(dict(NOTE, name=".."))
+    drive, _ = mock_drive(*([note] if as_list else [note, note]), DOWNLOAD)
+    dest = tmp_path / "note.txt"
+    src = "root/.."
+    filesystem(drive).get(
+        [src] if as_list else src, [dest] if as_list else dest
+    )
+    assert dest.read_bytes() == DOWNLOAD[1]
+
+
+@pytest.mark.parametrize("mount", ["root", "root/.."])
+def test_get_leaves_remote_parent_out_of_local_names(
+    mock_drive, tmp_path, mount
+):
+    drive, _ = mock_drive(listing(folder("..", "T")), listing(NOTE), DOWNLOAD)
+    filesystem(drive, mount).get("root/../", tmp_path, recursive=True)
+    assert (tmp_path / "note").read_bytes() == DOWNLOAD[1]
+
+
+def test_get_uses_remote_only_names_below_a_shortcut(mock_drive, tmp_path):
+    drive, _ = mock_drive(
+        listing(folder_link("portal", "A")),
+        response({"mimeType": FOLDER_MIME_TYPE}),
+        listing(folder("..", "T")),
+        listing(NOTE),
+        DOWNLOAD,
+    )
+    filesystem(drive).get("root/portal/../", tmp_path, recursive=True)
+    assert (tmp_path / "note").read_bytes() == DOWNLOAD[1]
 
 
 def test_glob_get_checks_the_parent_before_exporting(mock_drive, tmp_path):

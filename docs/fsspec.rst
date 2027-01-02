@@ -309,10 +309,14 @@ destination is a symlink, the downloaded file replaces the link and its
 target stays untouched. Other hard links keep the previous contents.
 Directories and special files cannot be replaced by a downloaded file.
 
-If a subfolder of the destination is a symlink that leads outside it,
-``get()`` raises ``ValueError`` instead of saving files there. It also
-refuses Drive names, such as ``..``, that cannot be a local file name.
-The destination itself may be a symlink to a directory.
+The destination itself may be a symlink to a directory. If a subfolder
+selected for download is a symlink that leads outside that directory,
+``get()`` raises ``ValueError``.
+
+When ``get()`` takes a local name from Drive, it rejects path components
+such as ``..`` with ``ValueError``. Windows drive prefixes and backslashes
+are allowed in local names on POSIX systems. You can give a file a
+different local name by passing an explicit destination filename.
 
 Drive can return HTTP 409 with reason ``conflict`` when a file is
 permanently deleted just after a write. The filesystem retries the delete
