@@ -23,7 +23,7 @@ from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import pairwise
 from pathlib import PurePosixPath
-from threading import Barrier, Event, Lock, Thread
+from threading import Event, Lock, Thread
 from urllib.parse import parse_qs, urlsplit
 
 import certifi
@@ -8828,11 +8828,13 @@ def test_move_to_own_folder_skips_update(mock_drive):
     assert [r[1] for r in requests] == ["GET"]
 
 
-def test_move_into_folder_refuses_child_directory(mock_drive):
+@pytest.mark.parametrize("existing", [[], [dict(WRITTEN_FILE, id="B")]])
+def test_move_into_folder_refuses_child_directory(mock_drive, existing):
+    # B sorts before the folder. Replacing it with a later ID would hide the file.
     drive, requests = mock_drive(
         listing(folder("dest", "D")),
-        listing(WRITTEN_FILE),
-        listing(folder("item", "Z")),
+        listing(dict(WRITTEN_FILE, id="Z")),
+        listing(folder("item", "F"), *existing),
     )
     with pytest.raises(IsADirectoryError) as exc:
         filesystem(drive).mv("root/item", "root/dest")
@@ -10173,9 +10175,9 @@ def test_rm_honors_custom_rm_file(mock_drive, target):
         ),
         pytest.param(
             [dict(WRITTEN_FILE, name="dir", id="A"), folder("dir", "Z")],
-            NotADirectoryError,
-            errno.ENOTDIR,
-            id="file-beats-folder",
+            FileExistsError,
+            errno.EEXIST,
+            id="file-sorts-first",
         ),
         pytest.param(
             [folder("dir", "E")],
@@ -10187,7 +10189,7 @@ def test_rm_honors_custom_rm_file(mock_drive, target):
             [folder("dir", "B"), dict(WRITTEN_FILE, name="dir", id="F")],
             FileExistsError,
             errno.EEXIST,
-            id="folder-beats-file",
+            id="folder-sorts-first",
         ),
     ],
 )
@@ -10208,11 +10210,12 @@ def test_mv_folder_into_dir_with_existing_target_raises(
     assert all(method == "GET" for _, method, *_ in requests)
 
 
-def test_mv_of_a_folder_to_a_longer_name_renames_it(mock_drive):
+@pytest.mark.parametrize("target", ["root/dir2", "root/dir2/"])
+def test_mv_of_a_folder_to_a_longer_name_renames_it(mock_drive, target):
     drive, requests = mock_drive(
         listing(), listing(folder("dir", "D")), response(folder("dir2", "D"))
     )
-    filesystem(drive).mv("root/dir", "root/dir2")
+    filesystem(drive).mv("root/dir", target)
     assert sent(requests)[-1] == ("PATCH", "D")
 
 
@@ -10308,6 +10311,18 @@ def test_mv_of_a_bare_file_id_onto_itself_changes_nothing(mock_drive):
     assert sent(requests) == [("GET", "FileID")]
 
 
+def test_mv_to_a_bare_file_id_with_trailing_slash_refuses_self_move(
+    mock_drive,
+):
+    drive, requests = mock_drive(
+        response({"id": "FileID", "mimeType": "text/plain"})
+    )
+    with pytest.raises(NotADirectoryError) as exc:
+        filesystem(drive, "FileID").mv("FileID", "FileID/")
+    assert exc.value.filename == "FileID"
+    assert sent(requests) == [("GET", "FileID")]
+
+
 def test_mv_of_a_missing_bare_file_id_onto_itself_raises_file_not_found(
     mock_drive,
 ):
@@ -10392,6 +10407,14 @@ def test_mv_trailing_slash_refuses_file_destination(mock_drive, target):
         filesystem(drive, trash_only=False).mv("root/a.txt", target)
     assert exc.value.filename == target.rstrip("/")
     assert sent(requests) == [("GET", "files")]
+
+
+def test_mv_file_to_missing_directory_with_slash_keeps_source(mock_drive):
+    drive, requests = mock_drive(listing(), listing(TEXT_FILE))
+    with pytest.raises(NotADirectoryError) as exc:
+        filesystem(drive).mv("root/a.txt", "root/new/")
+    assert exc.value.filename == "root/new"
+    assert sent(requests) == [("GET", "files"), ("GET", "files")]
 
 
 def test_mv_to_bare_file_id_raises_not_a_directory(mock_drive):
@@ -10592,6 +10615,26 @@ def test_mv_404_for_missing_destination_parent_rechecks_the_folder(mock_drive):
     ]
 
 
+def test_mv_404_on_retry_rechecks_source_before_next_write(
+    mock_drive, monkeypatch
+):
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    drive, requests = mock_drive(
+        *INTO_SUB,
+        response({"parents": ["canonical-root"]}),
+        error_response(500, "backendError"),
+        error_response(404, "notFound"),
+        response({"id": "A"}),
+        listing(),
+        response(dict(TEXT_FILE, id="new")),
+    )
+    fs = filesystem(drive)
+    with pytest.raises(FileNotFoundError):
+        fs.mv("root/a.txt", "root/sub")
+    fs.pipe_file("root/a.txt", b"new")
+    assert sent(requests)[-2:] == [("GET", "files"), ("POST", "files")]
+
+
 def test_mv_404_on_cached_folder_evicts_stale_directory_cache(mock_drive):
     drive, requests = mock_drive(
         listing(folder("dir", "D")),
@@ -10718,45 +10761,73 @@ def _stateful_fs(
 def _run_during_replacement_cleanup(
     fs, drive, http, monkeypatch, operation, during_cleanup
 ):
-    before_cleanup = Barrier(2)
-    after_concurrent = Barrier(2)
-    real_remove_replaced = fs._remove_replaced
-
-    def pause_before_cleanup(path, replaced, *args, **kwargs):
-        if replaced.id == "A":
-            before_cleanup.wait(timeout=5)
-            after_concurrent.wait(timeout=5)
-        return real_remove_replaced(path, replaced, *args, **kwargs)
-
-    monkeypatch.setattr(fs, "_remove_replaced", pause_before_cleanup)
+    request = http.request
 
     def run_concurrent():
         drive.auth.thread_local.http = http
-        before_cleanup.wait(timeout=5)
-        try:
-            during_cleanup()
-        finally:
-            after_concurrent.wait(timeout=5)
+        during_cleanup()
 
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(run_concurrent)
-        getattr(fs, operation)("root/dir/src", "root/dir/dst")
-        future.result(timeout=5)
+    def pause_after_write(uri, method="GET", **kwargs):
+        result = request(uri, method, **kwargs)
+        if (
+            method in {"POST", "PATCH"}
+            and json.loads(result[1]).get("name") == "dst"
+        ):
+            # Drive has accepted the replacement but the caller has not
+            # received the reply. A competing move can still save the old ID.
+            monkeypatch.setattr(http, "request", request)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(run_concurrent).result(timeout=5)
+        return result
+
+    monkeypatch.setattr(http, "request", pause_after_write)
+    getattr(fs, operation)("root/dir/src", "root/dir/dst")
+
+
+@pytest.mark.parametrize("operation", ["mv", "cp_file"])
+def test_replacement_in_a_different_parent_preserves_old_target(
+    mock_drive, monkeypatch, operation
+):
+    fs, _, http = _stateful_fs(mock_drive, trash_only=False)
+    lookup = fs._lookup_replacement
+
+    def replace_parent(path):
+        # mv looks up the target first. cp_file selects the parent first.
+        if operation == "mv":
+            match = lookup(path)
+        fs.invalidate_cache("root/dir")
+        http.items["D"]["name"] = "former"
+        http.items["N"] = dict(folder("dir", "N"), parents=["root"])
+        http.items["S"] = dict(WRITTEN_FILE, name="src", id="S", parents=["N"])
+        http.items["T"] = dict(WRITTEN_FILE, name="dst", id="T", parents=["N"])
+        return match if operation == "mv" else lookup(path)
+
+    monkeypatch.setattr(fs, "_lookup_replacement", replace_parent)
+    getattr(fs, operation)("root/dir/src", "root/dir/dst")
+    assert "A" in http.items and "T" in http.items
 
 
 @pytest.mark.parametrize("operation", ["mv", "cp_file"])
 @pytest.mark.parametrize("trash_only", [True, False])
+@pytest.mark.parametrize("rename_parent", [False, True])
 def test_replacement_cleanup_coordinates_with_concurrent_move_of_old_target(
-    mock_drive, monkeypatch, operation, trash_only
+    mock_drive, monkeypatch, operation, trash_only, rename_parent
 ):
     fs, drive, http = _stateful_fs(mock_drive, trash_only=trash_only)
+    parent = "root/renamed" if rename_parent else "root/dir"
+
+    def save_old_target():
+        if rename_parent:
+            fs.mv("root/dir", parent)
+        fs.mv(f"{parent}/dst", f"{parent}/saved")
+
     _run_during_replacement_cleanup(
         fs,
         drive,
         http,
         monkeypatch,
         operation,
-        lambda: fs.mv("root/dir/dst", "root/dir/saved"),
+        save_old_target,
     )
 
     # The moved file A must survive under its new name and never be deleted.
@@ -10770,22 +10841,22 @@ def test_replacement_cleanup_coordinates_with_concurrent_move_of_old_target(
 
     # Verify cache consistency for both paths BEFORE any fresh lookup.
     before_saved_write = len(http.requests)
-    fs.pipe_file("root/dir/saved", b"saved-v2")
+    fs.pipe_file(f"{parent}/saved", b"saved-v2")
     assert [
         (m, p.rsplit("/", 1)[-1])
         for m, p, _ in http.requests[before_saved_write:]
     ] == [("PATCH", "A")]
 
     before_dst_write = len(http.requests)
-    fs.pipe_file("root/dir/dst", b"dst-v2")
+    fs.pipe_file(f"{parent}/dst", b"dst-v2")
     assert [
         (m, p.rsplit("/", 1)[-1])
         for m, p, _ in http.requests[before_dst_write:]
         if m != "GET"
     ] == [("PATCH", expected_dst_id)]
 
-    assert fs._get_item_id("root/dir/saved") == "A"
-    assert fs._get_item_id("root/dir/dst") == expected_dst_id
+    assert fs._get_item_id(f"{parent}/saved") == "A"
+    assert fs._get_item_id(f"{parent}/dst") == expected_dst_id
     assert not fs._item_busy
     assert not fs._item_left
     assert not fs._item_scopes
@@ -10794,7 +10865,7 @@ def test_replacement_cleanup_coordinates_with_concurrent_move_of_old_target(
 @pytest.mark.parametrize("operation", ["mv", "cp_file"])
 @pytest.mark.parametrize("trash_only", [True, False])
 def test_replacement_cleanup_waits_for_earlier_in_flight_move_of_old_target(
-    mock_drive, monkeypatch, operation, trash_only
+    mock_drive, operation, trash_only
 ):
     move_in_flight = Event()
     release_move = Event()
@@ -10807,24 +10878,12 @@ def test_replacement_cleanup_waits_for_earlier_in_flight_move_of_old_target(
         ):
             move_in_flight.set()
             assert release_move.wait(timeout=5)
+        elif payload and payload.get("name") == "dst":
+            release_move.set()
 
     fs, drive, http = _stateful_fs(
         mock_drive, trash_only=trash_only, on_request=on_request
     )
-    real_claim = fs._claim_item
-
-    @contextmanager
-    def release_when_cleanup_waits(
-        item_id, path, since_seq, *, allow_reentrant=False
-    ):
-        if item_id == "A" and not allow_reentrant:
-            release_move.set()
-        with real_claim(
-            item_id, path, since_seq, allow_reentrant=allow_reentrant
-        ) as claim:
-            yield claim
-
-    monkeypatch.setattr(fs, "_claim_item", release_when_cleanup_waits)
 
     def move_old_target():
         drive.auth.thread_local.http = http
@@ -10913,27 +10972,21 @@ def test_concurrent_move_waits_for_in_flight_cleanup_and_moves_replacement(
     fs, drive, http = _stateful_fs(mock_drive, trash_only=trash_only)
 
     cleanup_started = Event()
-    claim_reached = Barrier(2)
-    real_delete = fs._gdrive_delete_file
-    real_claim = fs._claim_item
+    source_listed = Event()
+    request = http.request
 
-    def pause_in_cleanup(item_id, *args, **kwargs):
-        if item_id == "A":
+    def pause_during_removal(uri, method="GET", **kwargs):
+        if method in {"PATCH", "DELETE"} and urlsplit(uri).path.endswith("/A"):
             cleanup_started.set()
-            claim_reached.wait(timeout=5)
-        return real_delete(item_id, *args, **kwargs)
+            assert source_listed.wait(timeout=5)
+        result = request(uri, method, **kwargs)
+        if cleanup_started.is_set() and method == "GET":
+            files = json.loads(result[1]).get("files", [])
+            if any(item["id"] == "A" for item in files):
+                source_listed.set()
+        return result
 
-    @contextmanager
-    def sync_move_claim(item_id, path, since_seq, *, allow_reentrant=False):
-        if item_id == "A" and allow_reentrant:
-            claim_reached.wait(timeout=5)
-        with real_claim(
-            item_id, path, since_seq, allow_reentrant=allow_reentrant
-        ) as claim:
-            yield claim
-
-    monkeypatch.setattr(fs, "_gdrive_delete_file", pause_in_cleanup)
-    monkeypatch.setattr(fs, "_claim_item", sync_move_claim)
+    monkeypatch.setattr(http, "request", pause_during_removal)
 
     def move_from_dst():
         drive.auth.thread_local.http = http
@@ -10991,21 +11044,18 @@ def test_replacement_does_not_recache_replacement_moved_before_cache_update(
     assert http.items["0"]["name"] == "saved"
 
 
-def test_reentrant_mv_during_replacement_cleanup_does_not_livelock(
-    mock_drive, monkeypatch
-):
-    fs, _, http = _stateful_fs(mock_drive, trash_only=False)
+def test_reentrant_mv_during_replacement_cleanup_does_not_livelock(mock_drive):
     reentered = False
-    real_delete = fs._gdrive_delete_file
 
-    def delete_with_reentrant_mv(item_id, *args, **kwargs):
+    def delete_with_reentrant_mv(method, path, payload):
         nonlocal reentered
-        if item_id == "A" and not reentered:
+        if method == "DELETE" and path.endswith("/A") and not reentered:
             reentered = True
             fs.mv("root/dir/dst", "root/dir/saved")
-        return real_delete(item_id, *args, **kwargs)
 
-    monkeypatch.setattr(fs, "_gdrive_delete_file", delete_with_reentrant_mv)
+    fs, _, http = _stateful_fs(
+        mock_drive, trash_only=False, on_request=delete_with_reentrant_mv
+    )
     fs.mv("root/dir/src", "root/dir/dst")
     assert reentered
     assert "A" not in http.items
@@ -11026,15 +11076,17 @@ def test_replacement_cleans_up_file_moved_into_destination_before_lookup(
 
     before_lookup = Event()
     moved_in = Event()
-    real_lookup_replacement = fs._lookup_replacement
+    request = http.request
 
-    def pause_first_dst_lookup(path):
-        if path == "dir/dst" and not before_lookup.is_set():
-            before_lookup.set()
-            assert moved_in.wait(timeout=5)
-        return real_lookup_replacement(path)
+    def pause_first_dst_lookup(uri, method="GET", **kwargs):
+        if method == "GET" and not before_lookup.is_set():
+            query = parse_qs(urlsplit(uri).query).get("q", [""])[0]
+            if "name='dst'" in query:
+                before_lookup.set()
+                assert moved_in.wait(timeout=5)
+        return request(uri, method, **kwargs)
 
-    monkeypatch.setattr(fs, "_lookup_replacement", pause_first_dst_lookup)
+    monkeypatch.setattr(http, "request", pause_first_dst_lookup)
 
     def move_into_dst():
         drive.auth.thread_local.http = http

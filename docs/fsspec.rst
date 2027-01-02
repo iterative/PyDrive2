@@ -134,8 +134,10 @@ item. This applies in both deletion modes.
 - A folder never replaces anything. ``mv()`` raises ``FileExistsError`` if
   the folder it moves into already has a folder of that name, and
   ``NotADirectoryError`` if a file has the name.
-- ``fs.mv("root/a", "root/b/")`` raises ``NotADirectoryError`` if ``b`` is a
-  file. Without the slash it replaces ``b``.
+- A file move fails with ``IsADirectoryError`` when a folder shares the
+  final filename, even if a file with that name also exists.
+- When ``a`` is a file, ``fs.mv("root/a", "root/b/")`` requires an existing
+  folder ``b``. To rename the file to ``b``, omit the trailing slash.
 
 Pass ``callback`` to ``fs.copy()`` to follow its progress. As in
 ``fs.get()``, folders count as items too.
