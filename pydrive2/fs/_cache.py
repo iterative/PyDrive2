@@ -25,6 +25,7 @@ class FolderListing:
         }
         self.files: set[tuple[str, str]] = set()
         self.complete = True
+        self.repeated_create = False
 
     def overlaps(self, parents, name):
         return (
@@ -453,7 +454,12 @@ class DirectoryCache:
                 for item_id in ids:
                     self.parents[item_id] = location
                 edge = (parent, key)
-                self.incomplete.discard(edge)
+                # A lost folder-create response may hide a same-name sibling.
+                # Keep the folder we know about, but recheck before resolving it.
+                if listing.repeated_create and ids:
+                    self.incomplete.add(edge)
+                else:
+                    self.incomplete.discard(edge)
                 if edge in listing.files:
                     self.file_collisions.add(edge)
                 else:
