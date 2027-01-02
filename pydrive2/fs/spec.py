@@ -6,6 +6,7 @@ import io
 import logging
 import os
 import posixpath
+import random
 import re
 import ssl
 import stat
@@ -18,6 +19,8 @@ from collections.abc import Callable
 from contextlib import closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from datetime import UTC
+from email.utils import parsedate_to_datetime
 from functools import wraps
 from glob import has_magic
 from http.client import HTTPException, IncompleteRead
@@ -75,6 +78,7 @@ _WORKSPACE_TYPE_PREFIX = "application/vnd.google-apps."
 _NAME_FIELDS = "nextPageToken,incompleteSearch,files(id,name,parents,mimeType)"
 _MAX_QUERY_TERMS = 50
 _CONNECTION_RETRIES = 3
+_MAX_RETRY_AFTER = 120
 # One request for IDs covers this many new files and folders.
 _NEW_ID_BATCH = 100
 # Writes replace only these latest files, about 350 bytes each.
@@ -953,6 +957,48 @@ def _is_connection_failure(exc):
     return True
 
 
+def _http_timestamp(value):
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        date = parsedate_to_datetime(value)
+    except (ValueError, OverflowError):
+        return None
+    if date.tzinfo is None:  # The obsolete asctime format also means GMT.
+        date = date.replace(tzinfo=UTC)
+    return date.timestamp()
+
+
+def _retry_after_seconds(exc):
+    """Read Drive's requested delay, given as seconds or an HTTP date."""
+    if not isinstance(exc, ApiRequestError):
+        return 0
+    # ApiRequestError keeps the original HttpError. httplib2 lowercases headers.
+    headers = exc.args[0].resp
+    value = headers.get("retry-after")
+    if not isinstance(value, str) or not value:
+        return 0
+    value = value.strip(" \t")
+    if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", value):
+        return float(value)
+    retry_at = _http_timestamp(value)
+    if retry_at is None:
+        return 0
+    # Prefer Drive's clock when the client and server disagree.
+    sent_at = _http_timestamp(headers.get("date"))
+    return retry_at - (sent_at if sent_at is not None else time.time())
+
+
+def _retry_delay(retries, exc):
+    retry_after = _retry_after_seconds(exc)
+    if retry_after > _MAX_RETRY_AFTER:
+        # Let the caller decide instead of retrying before Drive allows.
+        return None
+    backoff = min(0.5 * 1.618**retries, 20)
+    # Stagger workers even when Drive gives them all the same minimum.
+    return max(backoff, retry_after) + random.random()
+
+
 def _gdrive_retry(
     func,
     *,
@@ -974,7 +1020,6 @@ def _gdrive_retry(
 
     @wraps(func)
     def retrying(*args, **kwargs):
-        # 16 tries, start at 0.5s, multiply by golden ratio, cap at 20s
         drive_retries = 15
         connection_retries = _CONNECTION_RETRIES if connection_failures else 0
         conflict_retries = delete_conflict_retries
@@ -1002,8 +1047,13 @@ def _gdrive_retry(
                     drive_retries -= 1
                 else:
                     raise
-                logger.debug(f"Retrying GDrive API call, error: {exc}.")
-                time.sleep(min(0.5 * 1.618**retries, 20))
+                delay = _retry_delay(retries, exc)
+                if delay is None:
+                    raise
+                logger.debug(
+                    "Retrying GDrive API call in %.2fs: %s", delay, exc
+                )
+                time.sleep(delay)
                 retries += 1
 
     return retrying

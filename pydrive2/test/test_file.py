@@ -863,8 +863,8 @@ def test_GFile_Conversion_Remove_BOM(temp_file, uploaded_document):
     file1, original_file_content = uploaded_document
     downloaded_file_name = temp_file("export")
     # Download as string.
-    downloaded_content_no_bom = file1.GetContentString(
-        mimetype="text/plain", remove_bom=True
+    downloaded_content_no_bom = pydrive_retry(
+        file1.GetContentString, mimetype="text/plain", remove_bom=True
     )
     downloaded_content_no_bom = test_util.StripNewlines(
         downloaded_content_no_bom
@@ -881,11 +881,13 @@ def test_GFile_Conversion_Remove_BOM(temp_file, uploaded_document):
 def test_Gfile_Conversion_Add_Remove_BOM(uploaded_document):
     """Switch between the exported text with and without the BOM."""
     file1, _ = uploaded_document
-    content_bom = file1.GetContentString(mimetype="text/plain")
-    content_no_bom = file1.GetContentString(
-        mimetype="text/plain", remove_bom=True
+    content_bom = pydrive_retry(file1.GetContentString, mimetype="text/plain")
+    content_no_bom = pydrive_retry(
+        file1.GetContentString, mimetype="text/plain", remove_bom=True
     )
-    content_bom_2 = file1.GetContentString(mimetype="text/plain")
+    content_bom_2 = pydrive_retry(
+        file1.GetContentString, mimetype="text/plain"
+    )
 
     assert content_bom == content_bom_2
     assert content_bom == "\ufeff" + content_no_bom
