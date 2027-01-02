@@ -121,13 +121,13 @@ is a native Google Workspace file (such as a Doc or Sheet) or a Drive
 shortcut, both operations raise ``PermissionError`` before changing either
 item. This applies in both deletion modes.
 
-- ``cp_file()`` replaces a file that the filesystem knows at the path, by
-  the same rule as writes, and looks the path up once more before removing
-  it. For an unknown path it copies without a destination lookup, which
-  can leave two files with the same name. The copy has its own ID, so the
-  old file's sharing and links do not carry over.
-  Onto a known folder it raises ``IsADirectoryError``. ``copy()`` places the
-  file inside the folder instead.
+- ``cp_file()`` checks the path again before replacing a known file. If
+  the filesystem knows of any folder at the final path, ``cp_file()`` raises
+  ``IsADirectoryError`` even if a read would return a file there. A copy
+  gets a new ID that might sort after the folder's ID. The old file's
+  sharing and links do not carry over. For an unknown path the copy skips
+  the destination lookup, which can leave two files with the same name.
+  Use ``copy()`` to put the file inside a directory.
 - ``mv()`` looks the path up even if the target is unknown. It
   moves the source first, so a failed move leaves the target as it was. The
   moved file keeps its ID. When moving a file into a folder, the final

@@ -2760,31 +2760,26 @@ class GDriveFileSystem(AbstractFileSystem):
         with self._writing_to(parent_id, base):
             replaced = None
             match = _PathMatch([])
-            with self._dirs.lock:
-                observed = self._dirs.known_files.removal_state
-                folder = self._dirs.first_child_folder(parents, name)
-                needs_lookup = self._dirs.known_files.get(
-                    parents, name
-                ) is not None or (
-                    folder is not None
-                    and not self._dirs.has_directory(
-                        base, self.base, folders_only=False
-                    )
-                )
-            if needs_lookup:
+            observed = self._dirs.known_files.removal_state
+            if self._dirs.known_files.get(parents, name) is not None:
                 # Look again, so only a file still at the path is removed.
                 match, observed = self._lookup_replacement(base)
-                folder = min(match.folders, default=None)
+                if source_id == min(match.ids, default=None):
+                    return
                 replaced = min(match.files, key=attrgetter("id"), default=None)
-            if folder is not None and (
-                replaced is None or folder < replaced.id
+            # A newer listing may have found a folder during the lookup.
+            folder_match = match
+            if not match.folders and self._dirs.first_child_folder(
+                parents, name
             ):
+                # Recheck incomplete folders without selecting a file to remove.
+                folder_match, _ = self._lookup_path(base, folders_only=True)
+            # The new copy's ID could sort after any folder with this name.
+            if folder_match.folders:
                 raise IsADirectoryError(
                     errno.EISDIR, os.strerror(errno.EISDIR), path2
                 )
             if replaced is not None:
-                if replaced.id == source_id:
-                    return
                 _check_replaceable(path2, replaced.mime_type)
             try:
                 item = self._gdrive_copy_file(source_id, parent_id, name)
